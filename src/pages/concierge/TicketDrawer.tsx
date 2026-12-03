@@ -13,6 +13,7 @@ import {
 import { useAuthStore } from '../../store/useAuthStore';
 import { resolveTicketAccount, useTicketAccountOptions, ticketAccountValue } from '../../lib/ticketAccountOptions';
 import { EmailBody } from './EmailBody';
+import { IncidentAnalysisPanel } from './IncidentAnalysisPanel';
 import { Clock, Mail, StickyNote, Check, RotateCcw, Trash2, Loader2, Paperclip, Download, UploadCloud } from 'lucide-react';
 
 interface Props {
@@ -318,6 +319,9 @@ export function TicketDrawer({ ticket, onClose }: Props) {
           </div>
           {uploadError && <div className="mt-1 text-xs text-red-600">{uploadError}</div>}
         </section>
+
+        {/* ADLC Incident skill — diagnose the issue from the thread + attachments above */}
+        <IncidentAnalysisPanel key={ticket.id} ticketId={ticket.id} ticketNumber={ticket.ticketNumber} />
 
         {/* Resolution — free-text write-up, editable on any ticket and committed on blur */}
         <section>

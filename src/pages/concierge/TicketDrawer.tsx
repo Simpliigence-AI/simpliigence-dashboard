@@ -14,6 +14,7 @@ import { useAuthStore } from '../../store/useAuthStore';
 import { resolveTicketAccount, useTicketAccountOptions, ticketAccountValue } from '../../lib/ticketAccountOptions';
 import { EmailBody } from './EmailBody';
 import { IncidentAnalysisPanel } from './IncidentAnalysisPanel';
+import { FixReviewPanel } from './FixReviewPanel';
 import { Clock, Mail, StickyNote, Check, RotateCcw, Trash2, Loader2, Paperclip, Download, UploadCloud } from 'lucide-react';
 
 interface Props {
@@ -84,6 +85,7 @@ export function TicketDrawer({ ticket, onClose }: Props) {
   const [showResolve, setShowResolve] = useState(false);
   const [busy, setBusy] = useState<'note' | 'hours' | 'resolve' | 'delete' | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [acceptedVersion, setAcceptedVersion] = useState(0);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const attachInput = useRef<HTMLInputElement>(null);
 
@@ -321,7 +323,12 @@ export function TicketDrawer({ ticket, onClose }: Props) {
         </section>
 
         {/* ADLC Incident skill — diagnose the issue from the thread + attachments above */}
-        <IncidentAnalysisPanel key={ticket.id} ticketId={ticket.id} ticketNumber={ticket.ticketNumber} />
+        <IncidentAnalysisPanel key={ticket.id} ticketId={ticket.id} ticketNumber={ticket.ticketNumber}
+          onAcceptedChange={() => setAcceptedVersion((v) => v + 1)} />
+
+        {/* ADLC Incident Review — independent review of the fix, against the accepted diagnosis */}
+        <FixReviewPanel key={`fix-${ticket.id}`} ticketId={ticket.id} ticketNumber={ticket.ticketNumber}
+          attachments={fileAttachments} acceptedVersion={acceptedVersion} />
 
         {/* Resolution — free-text write-up, editable on any ticket and committed on blur */}
         <section>

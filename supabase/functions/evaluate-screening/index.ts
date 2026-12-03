@@ -18,7 +18,7 @@
 // @ts-expect-error Deno global
 const env = (name: string) => Deno.env.get(name);
 const ANTHROPIC_API_KEY = env('ANTHROPIC_API_KEY');
-const CLAUDE_MODEL = 'claude-sonnet-4-5';
+const CLAUDE_MODEL = 'claude-sonnet-4-6';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',

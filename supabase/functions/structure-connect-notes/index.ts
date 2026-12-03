@@ -43,7 +43,7 @@ const OPENAI_API_KEY = env('OPENAI_API_KEY');
 const SUPABASE_URL = env('SUPABASE_URL')!;
 const SUPABASE_SERVICE_ROLE_KEY = env('SUPABASE_SERVICE_ROLE_KEY')!;
 
-const CLAUDE_MODEL = 'claude-sonnet-4-5';
+const CLAUDE_MODEL = 'claude-sonnet-4-6';
 const ANTHROPIC_API_URL = 'https://api.anthropic.com/v1/messages';
 const DEEPGRAM_API_URL = 'https://api.deepgram.com/v1/listen?model=nova-3&smart_format=true&punctuate=true';
 const WHISPER_API_URL = 'https://api.openai.com/v1/audio/transcriptions';

@@ -31,7 +31,7 @@ import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 const ANTHROPIC_API_KEY = env('ANTHROPIC_API_KEY');
 const SUPABASE_URL = env('SUPABASE_URL')!;
 const SUPABASE_ANON_KEY = env('SUPABASE_ANON_KEY')!;
-const MODEL = 'claude-sonnet-4-5';
+const MODEL = 'claude-sonnet-4-6';
 const BUCKET = 'delivery-documents';
 const MAX_DOC_BYTES = 20 * 1024 * 1024;
 

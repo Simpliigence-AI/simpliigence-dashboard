@@ -36,7 +36,7 @@ const SUPABASE_URL = env('SUPABASE_URL')!;
 const SUPABASE_SERVICE_ROLE_KEY = env('SUPABASE_SERVICE_ROLE_KEY')!;
 const SKIP_SIG = env('DIALER_SKIP_TWILIO_SIG') === 'true';
 
-const CLAUDE_MODEL = 'claude-sonnet-4-5';
+const CLAUDE_MODEL = 'claude-sonnet-4-6';
 const jsonHeaders = { 'Content-Type': 'application/json' };
 
 async function validSignature(req: Request, form: URLSearchParams): Promise<boolean> {

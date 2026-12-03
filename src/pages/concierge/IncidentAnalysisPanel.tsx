@@ -5,7 +5,7 @@ import { Button } from '../../components/ui/Button';
 import { Textarea } from '../../components/ui/Input';
 import { useConciergeStore } from '../../store/useConciergeStore';
 import { useAuthStore } from '../../store/useAuthStore';
-import { Sparkles, Loader2, RotateCcw, StickyNote, Copy, ChevronDown, ChevronUp } from 'lucide-react';
+import { Sparkles, Loader2, RotateCcw, StickyNote, Copy, ChevronDown, ChevronUp, CheckCircle2 } from 'lucide-react';
 
 /**
  * "Analyze incident" on a Concierge ticket. Calls the
@@ -22,11 +22,15 @@ interface Analysis {
   created_by: string | null;
   model: string | null;
   inputs: { messages?: number; files_used?: string[]; files_skipped?: string[] } | null;
+  accepted_by?: string | null;
+  accepted_at?: string | null;
 }
 
 const fmt = (iso: string) => new Date(iso).toLocaleString();
 
-export function IncidentAnalysisPanel({ ticketId, ticketNumber }: { ticketId: string; ticketNumber: string }) {
+export function IncidentAnalysisPanel({ ticketId, ticketNumber, onAcceptedChange }: {
+  ticketId: string; ticketNumber: string; onAcceptedChange?: () => void;
+}) {
   const addInternalNote = useConciergeStore((s) => s.addInternalNote);
   const loadMessages = useConciergeStore((s) => s.loadMessages);
   const currentUser = useAuthStore((s) => s.currentUser);
@@ -45,7 +49,7 @@ export function IncidentAnalysisPanel({ ticketId, ticketNumber }: { ticketId: st
   useEffect(() => {
     let live = true;
     void supabase.from('ticket_incident_analyses')
-      .select('id, analysis_md, created_at, created_by, model, inputs')
+      .select('id, analysis_md, created_at, created_by, model, inputs, accepted_by, accepted_at')
       .eq('ticket_id', ticketId).order('created_at', { ascending: false }).limit(20)
       .then(({ data }) => { if (live) setRuns((data ?? []) as Analysis[]); });
     return () => { live = false; };
@@ -79,6 +83,23 @@ export function IncidentAnalysisPanel({ ticketId, ticketNumber }: { ticketId: st
     await addInternalNote(ticketId, `ADLC Incident analysis (#${ticketNumber}, ${fmt(current.created_at)})\n\n${current.analysis_md}`,
       currentUser?.email ?? 'unknown');
     setNoteState('posted');
+  };
+
+  /* Accepting a diagnosis is the human gate: only an accepted diagnosis is
+   * passed to "Review fix" as the design the fix is judged against. */
+  const [accepting, setAccepting] = useState(false);
+  const toggleAccept = async () => {
+    if (!current) return;
+    setAccepting(true);
+    const accept = !current.accepted_at;
+    const patch = accept
+      ? { accepted_by: currentUser?.email ?? 'unknown', accepted_at: new Date().toISOString() }
+      : { accepted_by: null, accepted_at: null };
+    const { error: err } = await supabase.from('ticket_incident_analyses').update(patch).eq('id', current.id);
+    setAccepting(false);
+    if (err) { setError(`Could not ${accept ? 'accept' : 'withdraw'} the diagnosis: ${err.message}`); return; }
+    setRuns((rs) => rs.map((r) => (r.id === current.id ? { ...r, ...patch } : r)));
+    onAcceptedChange?.();
   };
 
   const copy = async () => {
@@ -141,7 +162,17 @@ export function IncidentAnalysisPanel({ ticketId, ticketNumber }: { ticketId: st
                 {runs.map((r, i) => <option key={r.id} value={i}>{i === 0 ? 'Latest' : fmt(r.created_at)}</option>)}
               </select>
             )}
+            {current.accepted_at && (
+              <span className="inline-flex items-center gap-1 rounded border border-emerald-300 bg-emerald-50 px-1.5 py-0.5 font-semibold text-emerald-800">
+                <CheckCircle2 size={11} /> Accepted by {current.accepted_by} · {fmt(current.accepted_at)}
+              </span>
+            )}
             <span className="ml-auto flex items-center gap-3">
+              <button type="button" className="inline-flex items-center gap-1 font-semibold text-emerald-800 hover:text-emerald-900 disabled:opacity-50"
+                disabled={accepting} onClick={() => { void toggleAccept(); }}
+                title="Only an accepted diagnosis is used when reviewing the fix">
+                <CheckCircle2 size={12} /> {current.accepted_at ? 'Withdraw acceptance' : 'Accept diagnosis'}
+              </button>
               <button type="button" className="inline-flex items-center gap-1 hover:text-ink" onClick={() => { void copy(); }}>
                 <Copy size={12} /> {copied ? 'Copied' : 'Copy'}
               </button>

@@ -29,7 +29,7 @@ import { ADLC_INCIDENT_SKILL, ADLC_INCIDENT_SKILL_NAME } from './skill.ts';
 const ANTHROPIC_API_KEY = env('ANTHROPIC_API_KEY');
 const SUPABASE_URL = env('SUPABASE_URL')!;
 const SUPABASE_ANON_KEY = env('SUPABASE_ANON_KEY')!;
-const MODEL = 'claude-sonnet-4-5';
+const MODEL = 'claude-sonnet-5-5';
 const BUCKET = 'ticket-attachments';
 
 /* Input caps — keep one run well inside the request size and token budget. */

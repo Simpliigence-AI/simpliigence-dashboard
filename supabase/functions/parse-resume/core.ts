@@ -23,7 +23,7 @@ import { getDocumentProxy } from 'npm:unpdf@0.12.1';
 /** Bump when extraction/prompt changes so the hash cache doesn't serve stale parses. */
 export const PARSER_VERSION = 'v41';
 export const HAIKU = 'claude-haiku-4-5';
-export const SONNET = 'claude-sonnet-4-5';
+export const SONNET = 'claude-sonnet-4-6';
 const ANTHROPIC_API_URL = 'https://api.anthropic.com/v1/messages';
 const MAX_TEXT_CHARS = 24000;
 

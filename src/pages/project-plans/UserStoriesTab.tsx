@@ -1,6 +1,6 @@
 /**
  * User Stories: AI-written, build-ready user stories from the project's
- * documents (migration 051, delivery-ai actions stories-generate,
+ * documents (migration 051, delivery-ai actions stories-plan / -write / -save,
  * story-design, stories-export).
  *
  * Every generation is a new version; the previous one is archived and can be
@@ -368,6 +368,7 @@ function GenerateDialog({ projectId, mode, current, onClose, onDone }: {
   const [context, setContext] = useState('');
   const [busy, setBusy] = useState(false);
   const [elapsed, setElapsed] = useState(0);
+  const [step, setStep] = useState('');
   useEffect(() => { if (!busy) return; const t = setInterval(() => setElapsed((n) => n + 1), 1000); return () => clearInterval(t); }, [busy]);
   if (!mode) return null;
   const allPicked = docs.every((d) => pick[d.id] !== false);
@@ -376,14 +377,47 @@ function GenerateDialog({ projectId, mode, current, onClose, onDone }: {
 
   const run = async () => {
     setBusy(true); setElapsed(0);
+    const ai = useDeliveryStore.getState().ai;
+    const base = { projectId, refine, context: context.trim() || undefined, sourceIds: allPicked ? undefined : ids };
     try {
-      const out = await useDeliveryStore.getState().ai<{ setId: string; count: number; epics: number }>('stories-generate', {
-        projectId, refine, context: context.trim() || undefined, sourceIds: allPicked ? undefined : ids,
+      // 1. Review the documents and list every story title by epic.
+      setStep('Reviewing documents and planning epics…');
+      type Title = { key: string; title: string };
+      type Epic = { name: string; description: string; feature_id: string | null; stories: Title[] };
+      const plan = await ai<{ review: Record<string, unknown>; epics: Epic[]; sources: unknown[] }>('stories-plan', base);
+      // 2. Write the full stories in small batches (each request stays well under the server's time limit).
+      const batches = plan.epics.flatMap((e) => Array.from({ length: Math.ceil(e.stories.length / 5) }, (_, i) => ({ epic: e, titles: e.stories.slice(i * 5, i * 5 + 5) })));
+      const all = plan.epics.flatMap((e) => e.stories.map((t) => `${t.key === 'NEW' ? '' : `${t.key} `}${t.title}`));
+      const total = plan.epics.reduce((n, e) => n + e.stories.length, 0);
+      let done = 0;
+      setStep(`Writing ${total} stories in ${plan.epics.length} epics… 0/${total}`);
+      const results: Record<string, unknown>[][] = new Array(batches.length);
+      let nextIdx = 0;
+      const worker = async () => {
+        while (nextIdx < batches.length) {
+          const k = nextIdx++;
+          const { epic, titles } = batches[k];
+          const mine = new Set(titles.map((t) => `${t.key === 'NEW' ? '' : `${t.key} `}${t.title}`));
+          const body = { ...base, epic: epic.name, epicDescription: epic.description, titles, otherTitles: all.filter((x) => !mine.has(x)) };
+          let out: { stories: Record<string, unknown>[] };
+          try { out = await ai('stories-write', body); } catch { out = await ai('stories-write', body); }
+          results[k] = out.stories.map((st, i) => ({ ...st, key: titles[i]?.key ?? st.key, epic: epic.name, feature_id: epic.feature_id }));
+          done += titles.length;
+          setStep(`Writing ${total} stories in ${plan.epics.length} epics… ${Math.min(done, total)}/${total}`);
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(4, batches.length) }, worker));
+      // 3. Save as a new version (the current one is archived).
+      setStep('Saving the new version…');
+      const saved = await ai<{ setId: string; count: number }>('stories-save', {
+        projectId, refine, context: context.trim() || undefined, review: plan.review,
+        epics: plan.epics.map((e) => ({ name: e.name, description: e.description, feature_id: e.feature_id })),
+        sources: plan.sources, stories: results.flat(),
       });
-      toast(`${out.count} stories in ${out.epics} epics — v${(current?.version ?? 0) + 1}${current ? `; v${current.version} archived` : ''}`, 'ok');
+      toast(`${saved.count} stories in ${plan.epics.length} epics — v${(current?.version ?? 0) + 1}${current ? `; v${current.version} archived` : ''}`, 'ok');
       setContext('');
-      await onDone(out.setId);
-    } catch (e) { alertError(e); } finally { setBusy(false); }
+      await onDone(saved.setId);
+    } catch (e) { alertError(e); } finally { setBusy(false); setStep(''); }
   };
 
   return (
@@ -423,7 +457,7 @@ function GenerateDialog({ projectId, mode, current, onClose, onDone }: {
         </div>
         {busy && (
           <div className="flex items-center gap-2 rounded-lg bg-surface-2/60 px-3 py-2 text-muted">
-            <Loader2 size={14} className="animate-spin" /> Reviewing documents and writing stories… {elapsed}s (usually 1–3 minutes)
+            <Loader2 size={14} className="animate-spin" /> {step || 'Working…'} {elapsed}s · usually 2–4 minutes; keep this panel open
           </div>
         )}
         <div className="flex justify-end gap-2">

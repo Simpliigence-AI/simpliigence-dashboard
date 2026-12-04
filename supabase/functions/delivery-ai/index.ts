@@ -15,10 +15,11 @@
  *   generate-doc   { projectId, kind, instructions?, sourceIds? } → user stories / test cases /
  *                                                process flows / status report as Markdown, saved to
  *                                                Documents; reads the project's documents (all, or sourceIds)
- *   stories-generate { projectId, context?, sourceIds?, refine? } → reviews the project's documents and
- *                                                writes a new version of detailed user stories (User Stories
- *                                                tab), archiving the previous one. refine=true revises the
- *                                                current version with the PM's extra context.
+ *   stories-plan   { projectId, context?, sourceIds?, refine? } → document review + epics with story titles
+ *   stories-write  { projectId, context?, sourceIds?, refine?, epic, epicDescription, titles, otherTitles }
+ *                                              → full detail for up to 6 titles (browser runs these in parallel)
+ *   stories-save   { projectId, context?, refine?, review, epics, sources, stories } → new version saved,
+ *                                                previous one archived (User Stories tab)
  *   story-design   { storyId, notes? }        → solution design for one story, saved on the story
  *   stories-export { setId }                  → the story set as a Markdown User Stories document
  *
@@ -500,9 +501,20 @@ const STORY_TOOLS = [
               description: { type: 'string' },
               feature_id: { type: 'string', description: 'id of the matching heatmap feature, or "" if none fits.' },
               scope_refs: { type: 'array', items: { type: 'string' }, description: 'In-scope item numbers it covers.' },
-              story_count: { type: 'integer' },
+              stories: {
+                type: 'array',
+                description: 'Every story this epic needs, one line each.',
+                items: {
+                  type: 'object',
+                  properties: {
+                    key: { type: 'string', description: 'Previous story key (e.g. US-004) if it continues a story from the previous version, else "NEW".' },
+                    title: { type: 'string', description: 'Short story title, specific enough that no two stories overlap.' },
+                  },
+                  required: ['key', 'title'],
+                },
+              },
             },
-            required: ['name', 'description', 'feature_id', 'story_count'],
+            required: ['name', 'description', 'feature_id', 'stories'],
           },
         },
       },
@@ -519,15 +531,6 @@ const STORY_TOOLS = [
     },
   },
 ];
-
-async function pool<T, R>(items: T[], n: number, fn: (x: T) => Promise<R>): Promise<R[]> {
-  const out = new Array<R>(items.length);
-  let i = 0;
-  await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => {
-    while (i < items.length) { const k = i++; out[k] = await fn(items[k]); }
-  }));
-  return out;
-}
 
 async function currentSet(db: Db, projectId: string) {
   const { data: set } = await db.from('delivery_story_sets').select('*').eq('project_id', projectId).eq('state', 'current').maybeSingle();
@@ -547,7 +550,15 @@ const storyMd = (s: Row) => [
   list(s.sources).length ? `Source: ${list(s.sources).join('; ')}` : '',
 ].filter(Boolean).join('\n');
 
-async function storiesGenerate(db: Db, b: Row, email: string | null) {
+/**
+ * The shared prompt block for every step of a generation. Built the same way on each
+ * request so the steps share one prompt cache entry (5 minutes).
+ *
+ * Generation runs as several short requests the browser drives, because Supabase cuts a
+ * request off at 150 s: stories-plan (review + story titles per epic), stories-write
+ * (full detail for up to 5 titles, run in parallel), stories-save (keys + save).
+ */
+async function storyShared(db: Db, b: Row) {
   const { project, text } = await projectContext(db, b.projectId);
   const [{ data: feats }, prev, sources] = await Promise.all([
     db.from('delivery_features').select('id, name, description').eq('project_id', b.projectId).order('order_index'),
@@ -565,50 +576,74 @@ async function storiesGenerate(db: Db, b: Row, email: string | null) {
     : '';
   const contextText = [prev.set?.context && refine ? `Earlier context notes (v${prev.set.version}):\n${prev.set.context}` : '', context ? `New context from the PM — apply all of it:\n${context}` : ''].filter(Boolean).join('\n\n');
   const shared = `${text}\n\nHeatmap features (map each epic to one of these ids where it fits):\n${featureList}${sources.text}${prevText}${contextText ? `\n\n${contextText}` : ''}`;
+  return { shared, feats: (feats ?? []) as Row[], prev, sources, refine, context };
+}
 
+async function storiesPlan(db: Db, b: Row) {
+  const { shared, feats, sources, refine } = await storyShared(db, b);
   const review = await claudeCached({
-    system: STORY_SYSTEM, shared, tools: STORY_TOOLS, tool: 'record_review', maxTokens: 6000,
-    ask: `Step 1. Review all the documents against the scope${refine ? ', the previous version and the new context' : ''}. Record the review and break the work into epics (usually 4–14; one per heatmap feature where possible, plus epics for scope no feature covers). Estimate how many stories each epic needs to cover its scope fully. Call record_review once.`,
+    system: STORY_SYSTEM, shared, tools: STORY_TOOLS, tool: 'record_review', maxTokens: 8000,
+    ask: `Step 1. Review all the documents against the scope${refine ? ', the previous version and the new context' : ''}. Record the review, then break the work into epics (usually 4–14; one per heatmap feature where possible, plus epics for scope no feature covers). For each epic list every story it needs as a key and a short title — cover the scope fully, with no overlaps between stories or epics.${refine ? ' Reuse the previous key for a story that continues; "NEW" otherwise.' : ' Use "NEW" as every key.'} Call record_review once.`,
   });
   if (!review?.epics?.length) throw new UserError('Claude did not return an epic breakdown. Try again.', 502);
-  const featIds = new Set(((feats ?? []) as Row[]).map((f) => f.id));
-  const epics = (review.epics as Row[]).slice(0, 20);
-
-  const perEpic = await pool(epics, 8, async (e) => {
-    const out = await claudeCached({
-      system: STORY_SYSTEM, shared, tools: STORY_TOOLS, tool: 'record_stories', maxTokens: 12000,
-      ask: `Step 2. Write every user story for the epic "${e.name}" (${e.description}). Covers scope items: ${list(e.scope_refs).join(', ') || 'see description'}. Aim for about ${e.story_count} stories; write as many as the scope needs. Other epics (don't duplicate their stories): ${epics.filter((x) => x !== e).map((x) => x.name).join('; ')}.${refine ? ' Reuse previous keys for stories that continue; use "NEW" for new ones.' : ' Use "NEW" as every key.'} Call record_stories once.`,
-    });
-    return (out?.stories ?? []) as Row[];
-  });
-
-  // Keys: keep valid previous keys (refine), number the rest after the highest.
-  const prevKeys = new Set(prev.stories.map((s) => s.story_key));
-  let next = Math.max(0, ...prev.stories.map((s) => parseInt(String(s.story_key).replace(/\D/g, ''), 10) || 0)) + 1;
-  if (!refine) next = 1;
-  const seen = new Set<string>();
-  const stories: Row[] = [];
-  epics.forEach((e, i) => {
-    for (const s of perEpic[i]) {
-      let key = refine && prevKeys.has(s.key) && !seen.has(s.key) ? s.key : '';
-      if (!key) { key = `US-${String(next++).padStart(3, '0')}`; s.unchanged = false; }
-      seen.add(key);
-      stories.push({ ...s, story_key: key, epic: e.name, feature_id: featIds.has(e.feature_id) ? e.feature_id : null });
-    }
-  });
-  if (!stories.length) throw new UserError('Claude returned no stories. Try again.', 502);
-
-  const reviewOut = {
-    summary: review.summary, gaps: list(review.gaps), conflicts: list(review.conflicts), open_questions: list(review.open_questions),
-    uncovered_scope: list(review.uncovered_scope),
-    epics: epics.map((e) => ({ name: e.name, description: e.description, feature_id: featIds.has(e.feature_id) ? e.feature_id : null })),
-    mode: refine ? 'refine' : 'generate',
+  const featIds = new Set(feats.map((f) => f.id));
+  const epics = (review.epics as Row[]).slice(0, 20).map((e) => ({
+    name: String(e.name), description: String(e.description ?? ''), feature_id: featIds.has(e.feature_id) ? e.feature_id : null,
+    scope_refs: list(e.scope_refs),
+    stories: (Array.isArray(e.stories) ? e.stories : []).filter((x: Row) => x?.title).map((x: Row) => ({ key: String(x.key ?? 'NEW'), title: String(x.title) })),
+  })).filter((e) => e.stories.length);
+  if (!epics.length) throw new UserError('Claude did not list any stories. Try again.', 502);
+  return {
+    review: {
+      summary: review.summary, gaps: list(review.gaps), conflicts: list(review.conflicts), open_questions: list(review.open_questions),
+      uncovered_scope: list(review.uncovered_scope), mode: refine ? 'refine' : 'generate',
+    },
+    epics, sources: sources.used,
   };
+}
+
+async function storiesWrite(db: Db, b: Row) {
+  const titles = (Array.isArray(b.titles) ? b.titles : []).slice(0, 6) as Row[];
+  if (!titles.length || !b.epic) throw new UserError('Nothing to write.');
+  const { shared } = await storyShared(db, b);
+  const others = list(b.otherTitles).slice(0, 300);
+  const out = await claudeCached({
+    system: STORY_SYSTEM, shared, tools: STORY_TOOLS, tool: 'record_stories', maxTokens: 8000,
+    ask: `Step 2. Write the full user stories for these titles in the epic "${b.epic}" (${b.epicDescription ?? ''}), one story per title, in this order, keeping each key exactly as given:
+${titles.map((t) => `- ${t.key}: ${t.title}`).join('\n')}
+${others.length ? `Other stories in this version (write only the ones above; don't repeat these):\n${others.map((t) => `- ${t}`).join('\n')}\n` : ''}Call record_stories once.`,
+  });
+  const stories = (out?.stories ?? []) as Row[];
+  if (!stories.length) throw new UserError(`Claude returned no stories for "${b.epic}". Try again.`, 502);
+  return { stories };
+}
+
+async function storiesSave(db: Db, b: Row, email: string | null) {
+  const projectId = String(b.projectId ?? '');
+  const [{ data: feats }, prev] = await Promise.all([
+    db.from('delivery_features').select('id').eq('project_id', projectId),
+    currentSet(db, projectId),
+  ]);
+  const featIds = new Set(((feats ?? []) as Row[]).map((f) => f.id));
+  const refine = !!b.refine && prev.stories.length > 0;
+  const prevKeys = new Set(prev.stories.map((s) => s.story_key));
+  let next = refine ? Math.max(0, ...prev.stories.map((s) => parseInt(String(s.story_key).replace(/\D/g, ''), 10) || 0)) + 1 : 1;
+  const seen = new Set<string>();
+  const stories = ((Array.isArray(b.stories) ? b.stories : []) as Row[]).filter((s) => s?.title).map((s) => {
+    let key = refine && prevKeys.has(s.key) && !seen.has(s.key) ? String(s.key) : '';
+    const unchanged = !!key && !!s.unchanged;
+    if (!key) key = `US-${String(next++).padStart(3, '0')}`;
+    seen.add(key);
+    return { ...s, story_key: key, unchanged, feature_id: featIds.has(s.feature_id) ? s.feature_id : null };
+  });
+  if (!stories.length) throw new UserError('No stories to save.');
+  const review = { ...(b.review ?? {}), epics: Array.isArray(b.epics) ? b.epics : [] };
   const { data: setId, error } = await db.rpc('delivery_save_story_set', {
-    p_project_id: b.projectId, p_context: context || null, p_review: reviewOut, p_sources: sources.used, p_stories: stories, p_actor: email,
+    p_project_id: projectId, p_context: String(b.context ?? '').trim() || null, p_review: review,
+    p_sources: Array.isArray(b.sources) ? b.sources : [], p_stories: stories, p_actor: email,
   });
   if (error) throw new UserError(`Could not save the stories: ${error.message}`, 403);
-  return { setId, count: stories.length, epics: epics.length };
+  return { setId, count: stories.length };
 }
 
 async function storyDesign(db: Db, b: Row, email: string | null) {
@@ -702,7 +737,9 @@ Deno.serve(async (req: Request) => {
       case 'checkin-draft': out = await checkinDraft(db, b); break;
       case 'summary': out = await summary(db, b); break;
       case 'generate-doc': out = await generateDoc(db, b, email); break;
-      case 'stories-generate': out = await storiesGenerate(db, b, email); break;
+      case 'stories-plan': out = await storiesPlan(db, b); break;
+      case 'stories-write': out = await storiesWrite(db, b); break;
+      case 'stories-save': out = await storiesSave(db, b, email); break;
       case 'story-design': out = await storyDesign(db, b, email); break;
       case 'stories-export': out = await storiesExport(db, b, email); break;
       default: throw new UserError(`Unknown action "${b.action}".`);

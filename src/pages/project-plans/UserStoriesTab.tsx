@@ -19,6 +19,7 @@ import { useDeliveryStore } from '../../store/useDeliveryStore';
 import { alertError, toast } from '../../lib/planToast';
 import { fmtDate } from '../../lib/deliveryPlan';
 import { markdownToHtml, proseClass } from '../../lib/markdown';
+import { runAiJob } from '../../lib/userStories';
 
 type Priority = 'must' | 'should' | 'could' | 'wont';
 type StoryStatus = 'draft' | 'ready' | 'in_progress' | 'done';
@@ -30,7 +31,7 @@ interface StorySet {
   createdBy: string | null; createdAt: string; archivedAt: string | null;
 }
 interface Story {
-  id: string; setId: string; key: string; epic: string | null; title: string; role: string | null; want: string | null; soThat: string | null;
+  id: string; setId: string; projectId: string; key: string; epic: string | null; title: string; role: string | null; want: string | null; soThat: string | null;
   description: string | null; acceptanceCriteria: string[]; priority: Priority | null; storyPoints: number | null; sfNotes: string | null;
   dependencies: string | null; sources: string[]; sowRef: string | null; featureId: string | null; status: StoryStatus;
   solutionDesign: string | null; designAt: string | null; designBy: string | null;
@@ -42,7 +43,7 @@ const toSet = (r: any): StorySet => ({
   createdBy: r.created_by, createdAt: r.created_at, archivedAt: r.archived_at,
 });
 const toStory = (r: any): Story => ({
-  id: r.id, setId: r.set_id, key: r.story_key, epic: r.epic, title: r.title, role: r.role, want: r.want, soThat: r.so_that,
+  id: r.id, setId: r.set_id, projectId: r.project_id, key: r.story_key, epic: r.epic, title: r.title, role: r.role, want: r.want, soThat: r.so_that,
   description: r.description, acceptanceCriteria: Array.isArray(r.acceptance_criteria) ? r.acceptance_criteria : [], priority: r.priority,
   storyPoints: r.story_points, sfNotes: r.sf_notes, dependencies: r.dependencies, sources: Array.isArray(r.sources) ? r.sources : [],
   sowRef: r.sow_ref, featureId: r.feature_id, status: r.status, solutionDesign: r.solution_design, designAt: r.design_at, designBy: r.design_by,
@@ -380,11 +381,15 @@ function GenerateDialog({ projectId, mode, current, onClose, onDone }: {
     const ai = useDeliveryStore.getState().ai;
     const base = { projectId, refine, context: context.trim() || undefined, sourceIds: allPicked ? undefined : ids };
     try {
-      // 1. Review the documents and list every story title by epic.
+      // 1. Review the documents and outline every story title by epic (two background jobs, side by side).
       setStep('Reviewing documents and planning epics…');
       type Title = { key: string; title: string };
       type Epic = { name: string; description: string; feature_id: string | null; stories: Title[] };
-      const plan = await ai<{ review: Record<string, unknown>; epics: Epic[]; sources: unknown[] }>('stories-plan', base);
+      const [rev, outline] = await Promise.all([
+        runAiJob<{ review: Record<string, unknown>; sources: unknown[] }>('stories-review', base),
+        runAiJob<{ epics: Epic[] }>('stories-outline', base),
+      ]);
+      const plan = { review: rev.review, sources: rev.sources, epics: outline.epics };
       // 2. Write the full stories in small batches (each request stays well under the server's time limit).
       const batches = plan.epics.flatMap((e) => Array.from({ length: Math.ceil(e.stories.length / 5) }, (_, i) => ({ epic: e, titles: e.stories.slice(i * 5, i * 5 + 5) })));
       const all = plan.epics.flatMap((e) => e.stories.map((t) => `${t.key === 'NEW' ? '' : `${t.key} `}${t.title}`));
@@ -400,7 +405,7 @@ function GenerateDialog({ projectId, mode, current, onClose, onDone }: {
           const mine = new Set(titles.map((t) => `${t.key === 'NEW' ? '' : `${t.key} `}${t.title}`));
           const body = { ...base, epic: epic.name, epicDescription: epic.description, titles, otherTitles: all.filter((x) => !mine.has(x)) };
           let out: { stories: Record<string, unknown>[] };
-          try { out = await ai('stories-write', body); } catch { out = await ai('stories-write', body); }
+          try { out = await runAiJob('stories-write', body); } catch { out = await runAiJob('stories-write', body); }
           results[k] = out.stories.map((st, i) => ({ ...st, key: titles[i]?.key ?? st.key, epic: epic.name, feature_id: epic.feature_id }));
           done += titles.length;
           setStep(`Writing ${total} stories in ${plan.epics.length} epics… ${Math.min(done, total)}/${total}`);
@@ -480,7 +485,7 @@ function DesignDrawer({ story, canEdit, onClose, onSaved }: { story: Story | nul
   const run = async () => {
     setBusy(true); setElapsed(0);
     try {
-      const out = await useDeliveryStore.getState().ai<{ story: unknown }>('story-design', { storyId: story.id, notes: notes.trim() || undefined });
+      const out = await runAiJob<{ story: unknown }>('story-design', { projectId: story.projectId, storyId: story.id, notes: notes.trim() || undefined });
       onSaved(toStory(out.story)); setNotes('');
       toast('Solution design saved', 'ok');
     } catch (e) { alertError(e); } finally { setBusy(false); }

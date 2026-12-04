@@ -256,7 +256,7 @@ export interface DeliveryDocument {
 
 export type DocTextStatus = 'pending' | 'reading' | 'ok' | 'none' | 'error';
 
-export type DocGenerator = 'user_stories' | 'test_cases' | 'process_flows' | 'status_report';
+export type DocGenerator = 'user_stories' | 'test_cases' | 'process_flows' | 'status_report' | 'story_set';
 
 export interface DocFeedback {
   id: string;

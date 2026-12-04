@@ -19,3 +19,25 @@ export function useStoryCounts(projectId: string) {
   return counts;
 }
 
+
+/**
+ * Run a long delivery-ai step as a background job: the edge function answers with a job id
+ * at once (no 150 s request limit) and we poll delivery_ai_jobs until it finishes.
+ */
+export async function runAiJob<T>(job: string, body: Record<string, unknown>, timeoutMs = 9 * 60_000): Promise<T> {
+  const { data, error } = await supabase.functions.invoke<{ ok?: boolean; error?: string; jobId?: string }>('delivery-ai', { body: { action: 'job-start', job, ...body } });
+  if (error || !data?.ok || !data.jobId) {
+    let msg = data?.error ?? error?.message ?? 'Could not start the AI job';
+    try { const ctx = (error as { context?: Response } | null)?.context; if (ctx) msg = (await ctx.json())?.error ?? msg; } catch { /* keep msg */ }
+    throw new Error(msg);
+  }
+  const started = Date.now();
+  for (;;) {
+    await new Promise((r) => setTimeout(r, 3000));
+    const { data: row, error: e } = await supabase.from('delivery_ai_jobs').select('status, result, error').eq('id', data.jobId).maybeSingle();
+    if (e) throw e;
+    if (row?.status === 'done') return row.result as T;
+    if (row?.status === 'error') throw new Error(row.error ?? 'The AI job failed');
+    if (Date.now() - started > timeoutMs) throw new Error('The AI job is taking too long. Try again with fewer documents selected.');
+  }
+}

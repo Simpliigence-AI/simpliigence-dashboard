@@ -15,9 +15,10 @@
  *   generate-doc   { projectId, kind, instructions?, sourceIds? } → user stories / test cases /
  *                                                process flows / status report as Markdown, saved to
  *                                                Documents; reads the project's documents (all, or sourceIds)
- *   stories-plan   { projectId, context?, sourceIds?, refine? } → document review + epics with story titles
- *   stories-write  { projectId, context?, sourceIds?, refine?, epic, epicDescription, titles, otherTitles }
- *                                              → full detail for up to 6 titles (browser runs these in parallel)
+ *   job-start      { job, ...args }            → runs a long AI step in the background (delivery_ai_jobs row,
+ *                                                polled by the browser). Jobs: stories-review (document review),
+ *                                                stories-outline (epics + story titles), stories-write (full
+ *                                                detail for up to 6 titles), story-design.
  *   stories-save   { projectId, context?, refine?, review, epics, sources, stories } → new version saved,
  *                                                previous one archived (User Stories tab)
  *   story-design   { storyId, notes? }        → solution design for one story, saved on the story
@@ -482,8 +483,8 @@ const STORY_PROPS = {
 };
 const STORY_TOOLS = [
   {
-    name: 'record_review',
-    description: 'Record the document review and the epic breakdown.',
+    name: 'record_findings',
+    description: 'Record the document review.',
     input_schema: {
       type: 'object',
       properties: {
@@ -492,15 +493,24 @@ const STORY_TOOLS = [
         conflicts: { type: 'array', items: { type: 'string' }, description: 'Places where documents disagree, naming both.' },
         open_questions: { type: 'array', items: { type: 'string' }, description: 'Questions to put to the client.' },
         uncovered_scope: { type: 'array', items: { type: 'string' }, description: 'In-scope items with no supporting detail in any document.' },
+      },
+      required: ['summary', 'gaps', 'conflicts', 'open_questions', 'uncovered_scope'],
+    },
+  },
+  {
+    name: 'record_outline',
+    description: 'Record the epics and the story titles in each.',
+    input_schema: {
+      type: 'object',
+      properties: {
         epics: {
           type: 'array',
           items: {
             type: 'object',
             properties: {
               name: { type: 'string' },
-              description: { type: 'string' },
+              description: { type: 'string', description: 'One sentence.' },
               feature_id: { type: 'string', description: 'id of the matching heatmap feature, or "" if none fits.' },
-              scope_refs: { type: 'array', items: { type: 'string' }, description: 'In-scope item numbers it covers.' },
               stories: {
                 type: 'array',
                 description: 'Every story this epic needs, one line each.',
@@ -518,7 +528,7 @@ const STORY_TOOLS = [
           },
         },
       },
-      required: ['summary', 'gaps', 'conflicts', 'open_questions', 'uncovered_scope', 'epics'],
+      required: ['epics'],
     },
   },
   {
@@ -555,8 +565,9 @@ const storyMd = (s: Row) => [
  * request so the steps share one prompt cache entry (5 minutes).
  *
  * Generation runs as several short requests the browser drives, because Supabase cuts a
- * request off at 150 s: stories-plan (review + story titles per epic), stories-write
- * (full detail for up to 5 titles, run in parallel), stories-save (keys + save).
+ * request off at 150 s: stories-review and stories-outline (in parallel), stories-write
+ * (full detail for up to 5 titles, run in parallel), stories-save (keys + save). The AI
+ * steps run as background jobs (job-start).
  */
 async function storyShared(db: Db, b: Row) {
   const { project, text } = await projectContext(db, b.projectId);
@@ -579,27 +590,61 @@ async function storyShared(db: Db, b: Row) {
   return { shared, feats: (feats ?? []) as Row[], prev, sources, refine, context };
 }
 
-async function storiesPlan(db: Db, b: Row) {
-  const { shared, feats, sources, refine } = await storyShared(db, b);
-  const review = await claudeCached({
-    system: STORY_SYSTEM, shared, tools: STORY_TOOLS, tool: 'record_review', maxTokens: 8000,
-    ask: `Step 1. Review all the documents against the scope${refine ? ', the previous version and the new context' : ''}. Record the review, then break the work into epics (usually 4–14; one per heatmap feature where possible, plus epics for scope no feature covers). For each epic list every story it needs as a key and a short title — cover the scope fully, with no overlaps between stories or epics.${refine ? ' Reuse the previous key for a story that continues; "NEW" otherwise.' : ' Use "NEW" as every key.'} Call record_review once.`,
+async function storiesReview(db: Db, b: Row) {
+  const { shared, sources, refine } = await storyShared(db, b);
+  const r = await claudeCached({
+    system: STORY_SYSTEM, shared, tools: STORY_TOOLS, tool: 'record_findings', maxTokens: 4000,
+    ask: `Review all the documents against the scope${refine ? ', the previous version and the new context' : ''}: summary, gaps, conflicts between documents, open questions for the client, and in-scope items no document details. Be specific and brief. Call record_findings once.`,
   });
-  if (!review?.epics?.length) throw new UserError('Claude did not return an epic breakdown. Try again.', 502);
+  if (!r) throw new UserError('Claude did not return a review. Try again.', 502);
+  return {
+    review: { summary: r.summary, gaps: list(r.gaps), conflicts: list(r.conflicts), open_questions: list(r.open_questions), uncovered_scope: list(r.uncovered_scope), mode: refine ? 'refine' : 'generate' },
+    sources: sources.used,
+  };
+}
+
+async function storiesOutline(db: Db, b: Row) {
+  const { shared, feats, refine } = await storyShared(db, b);
+  const r = await claudeCached({
+    system: STORY_SYSTEM, shared, tools: STORY_TOOLS, tool: 'record_outline', maxTokens: 6000,
+    ask: `Break the in-scope work into epics (usually 4–14; one per heatmap feature where possible, plus epics for scope no feature covers). For each epic list every story it needs as a key and a short title — cover the scope fully, with no overlaps between stories or epics.${refine ? ' Reuse the previous key for a story that continues; "NEW" otherwise.' : ' Use "NEW" as every key.'} Call record_outline once.`,
+  });
+  if (!r?.epics?.length) throw new UserError('Claude did not return an epic breakdown. Try again.', 502);
   const featIds = new Set(feats.map((f) => f.id));
-  const epics = (review.epics as Row[]).slice(0, 20).map((e) => ({
+  const epics = (r.epics as Row[]).slice(0, 20).map((e) => ({
     name: String(e.name), description: String(e.description ?? ''), feature_id: featIds.has(e.feature_id) ? e.feature_id : null,
-    scope_refs: list(e.scope_refs),
     stories: (Array.isArray(e.stories) ? e.stories : []).filter((x: Row) => x?.title).map((x: Row) => ({ key: String(x.key ?? 'NEW'), title: String(x.title) })),
   })).filter((e) => e.stories.length);
   if (!epics.length) throw new UserError('Claude did not list any stories. Try again.', 502);
-  return {
-    review: {
-      summary: review.summary, gaps: list(review.gaps), conflicts: list(review.conflicts), open_questions: list(review.open_questions),
-      uncovered_scope: list(review.uncovered_scope), mode: refine ? 'refine' : 'generate',
-    },
-    epics, sources: sources.used,
-  };
+  return { epics };
+}
+
+/**
+ * Background jobs: AI steps that can run past the 150 s request limit. job-start saves a
+ * row in delivery_ai_jobs, answers at once with its id, and keeps working; the browser
+ * polls the row for the result.
+ */
+const JOBS: Record<string, (db: Db, b: Row, email: string | null) => Promise<unknown>> = {
+  'stories-review': (db, b) => storiesReview(db, b),
+  'stories-outline': (db, b) => storiesOutline(db, b),
+  'stories-write': (db, b) => storiesWrite(db, b),
+  'story-design': (db, b, email) => storyDesign(db, b, email),
+};
+async function jobStart(db: Db, b: Row, email: string | null) {
+  const run = JOBS[b.job];
+  if (!run) throw new UserError(`Unknown job "${b.job}".`);
+  const { data: job, error } = await db.from('delivery_ai_jobs')
+    .insert({ project_id: b.projectId ?? null, action: b.job, created_by: email }).select('id').single();
+  if (error || !job) throw new UserError(`Could not start the job — you may only have view access. ${error?.message ?? ''}`, 403);
+  const work = run(db, b, email)
+    .then((result) => db.from('delivery_ai_jobs').update({ status: 'done', result, finished_at: new Date().toISOString() }).eq('id', job.id))
+    .catch((e: Error) => {
+      console.error('[delivery-ai job]', b.job, e?.message);
+      return db.from('delivery_ai_jobs').update({ status: 'error', error: e?.message ?? String(e), finished_at: new Date().toISOString() }).eq('id', job.id);
+    });
+  // @ts-expect-error Supabase edge runtime global
+  if (typeof EdgeRuntime !== 'undefined') EdgeRuntime.waitUntil(work); else await work;
+  return { jobId: job.id };
 }
 
 async function storiesWrite(db: Db, b: Row) {
@@ -737,7 +782,7 @@ Deno.serve(async (req: Request) => {
       case 'checkin-draft': out = await checkinDraft(db, b); break;
       case 'summary': out = await summary(db, b); break;
       case 'generate-doc': out = await generateDoc(db, b, email); break;
-      case 'stories-plan': out = await storiesPlan(db, b); break;
+      case 'job-start': out = await jobStart(db, b, email); break;
       case 'stories-write': out = await storiesWrite(db, b); break;
       case 'stories-save': out = await storiesSave(db, b, email); break;
       case 'story-design': out = await storyDesign(db, b, email); break;

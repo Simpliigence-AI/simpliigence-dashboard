@@ -15,6 +15,7 @@ import { resolveTicketAccount, useTicketAccountOptions, ticketAccountValue } fro
 import { EmailBody } from './EmailBody';
 import { IncidentAnalysisPanel } from './IncidentAnalysisPanel';
 import { FixReviewPanel } from './FixReviewPanel';
+import { OrgDeepDivePanel } from './OrgDeepDivePanel';
 import { Clock, Mail, StickyNote, Check, RotateCcw, Trash2, Loader2, Paperclip, Download, UploadCloud } from 'lucide-react';
 
 interface Props {
@@ -325,6 +326,10 @@ export function TicketDrawer({ ticket, onClose }: Props) {
         {/* ADLC Incident skill — diagnose the issue from the thread + attachments above */}
         <IncidentAnalysisPanel key={ticket.id} ticketId={ticket.id} ticketNumber={ticket.ticketNumber}
           onAcceptedChange={() => setAcceptedVersion((v) => v + 1)} />
+
+        {/* Deep Dive Analysis — log in to the client's org and read it against the ticket */}
+        <OrgDeepDivePanel key={`org-${ticket.id}`} ticketId={ticket.id} ticketNumber={ticket.ticketNumber}
+          accountName={ticket.account ?? ''} />
 
         {/* ADLC Incident Review — independent review of the fix, against the accepted diagnosis */}
         <FixReviewPanel key={`fix-${ticket.id}`} ticketId={ticket.id} ticketNumber={ticket.ticketNumber}

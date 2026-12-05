@@ -1,0 +1,27 @@
+# ADLC deep dive worker
+
+Runs the ADLC engine for the Concierge ticket panel "Deep Dive from code". The cockpit records
+what a person asked for (`ticket_code_dives.pending_action`); this worker claims it, runs that one
+step with the engine's own commands, and writes the result to `ticket_code_dive_events`. Gate
+decisions are made by the assigned person in the cockpit (checked by `code_dive_decide`); the
+worker only applies them.
+
+## Render
+Background worker, Docker, this folder. A disk at `/data` keeps the engine's state.
+
+| Setting | Value |
+|---|---|
+| `SUPABASE_URL` | the cockpit's project URL |
+| `SUPABASE_SERVICE_ROLE_KEY` | service role key (secret) |
+| `ANTHROPIC_API_KEY` | model key (secret) |
+| `ADLC_ENGINE_TOKEN` | read-only token for `Simpliigence/adlc-accelerator` (secret) |
+| `ADLC_ENGINE_REF` | engine branch or tag, default `main` |
+| `CODE_REPO_TOKEN` | optional, read-only token for private client repositories |
+
+## Rules the worker keeps
+- A client's code goes to the model only when the account's written consent is recorded
+  (`concierge_accounts.dd_consent_*`); a demo account (name ending "-demo") is exempt.
+- No word-by-word code search: the incident is judged as written; impact uses the names the
+  architect / tech lead gives.
+- The BA's context goes into the incident; the architect's goes into a field the design reads,
+  so it does not change what the BA approved.

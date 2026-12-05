@@ -1,0 +1,28 @@
+# Render Blueprint for the ADLC deep dive worker (Concierge "Deep Dive from code").
+# Secrets are not in this file: Render asks for them when the Blueprint is applied.
+services:
+  - type: worker
+    name: adlc-deep-dive-worker
+    runtime: docker
+    plan: starter
+    region: oregon
+    dockerfilePath: ./workers/adlc-deep-dive/Dockerfile
+    dockerContext: ./workers/adlc-deep-dive
+    buildFilter:
+      paths:
+        - workers/adlc-deep-dive/**
+    disk:
+      name: adlc-data
+      mountPath: /data
+      sizeGB: 5
+    envVars:
+      - key: SUPABASE_URL
+        value: https://mhmxlubithnidopmkwgt.supabase.co
+      - key: ADLC_ENGINE_REF
+        value: main
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: ADLC_ENGINE_TOKEN
+        sync: false

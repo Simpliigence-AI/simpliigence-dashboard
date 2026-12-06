@@ -16,6 +16,7 @@ import { EmailBody } from './EmailBody';
 import { IncidentAnalysisPanel } from './IncidentAnalysisPanel';
 import { FixReviewPanel } from './FixReviewPanel';
 import { OrgDeepDivePanel } from './OrgDeepDivePanel';
+import { CodeDeepDivePanel } from './CodeDeepDivePanel';
 import { Clock, Mail, StickyNote, Check, RotateCcw, Trash2, Loader2, Paperclip, Download, UploadCloud } from 'lucide-react';
 
 interface Props {
@@ -330,6 +331,10 @@ export function TicketDrawer({ ticket, onClose }: Props) {
         {/* Deep Dive Analysis — log in to the client's org and read it against the ticket */}
         <OrgDeepDivePanel key={`org-${ticket.id}`} ticketId={ticket.id} ticketNumber={ticket.ticketNumber}
           accountName={ticket.account ?? ''} />
+
+        {/* Deep Dive from code — the ADLC engine reads the client's code through BA and architect gates */}
+        <CodeDeepDivePanel key={`code-${ticket.id}`} ticketId={ticket.id} ticketNumber={ticket.ticketNumber}
+          accountName={ticket.account ?? ''} attachments={fileAttachments} />
 
         {/* ADLC Incident Review — independent review of the fix, against the accepted diagnosis */}
         <FixReviewPanel key={`fix-${ticket.id}`} ticketId={ticket.id} ticketNumber={ticket.ticketNumber}

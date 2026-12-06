@@ -1,0 +1,556 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { supabase } from '../../lib/supabase';
+import { markdownToHtml, proseClass } from '../../lib/markdown';
+import { Button } from '../../components/ui/Button';
+import { Input, Select, Textarea } from '../../components/ui/Input';
+import { useAuthStore } from '../../store/useAuthStore';
+import type { ConciergeAttachment } from '../../store/useConciergeStore';
+import {
+  Code2, Loader2, Check, X, MessageSquarePlus, PencilLine, ChevronDown, ChevronUp, Bot, User, Cog,
+  RotateCcw, ShieldCheck, AlertTriangle,
+} from 'lucide-react';
+
+/**
+ * "Deep Dive from code" on a Concierge ticket: the ADLC engine reads the client's code (an
+ * attached zip, or a repository) through gates that people decide. Nothing runs in the browser:
+ * each button records what a person asked for through a database function (which checks it is
+ * the person assigned to that gate) and the hosted ADLC worker picks it up. This panel polls the
+ * deep dive while a step is running.
+ *
+ * Stages: code check -> readiness -> BA -> scope -> analysis -> architect / tech lead -> developer.
+ */
+
+type Stage = 'code_check' | 'readiness' | 'ba_gate' | 'scope' | 'analysis' | 'architect_gate' | 'developer' | 'rejected' | 'error';
+
+interface Dive {
+  id: string;
+  stage: Stage;
+  pending_action: string | null;
+  progress: string | null;
+  error: string | null;
+  code_source: string | null;
+  code_same: boolean | null;
+  code_diff_files: number | null;
+  code_summary: string | null;
+  incident_fingerprint: string | null;
+  project_fingerprint: string | null;
+  incident_repo_url: string | null;
+  project_repo_url: string | null;
+  project_repo_branch: string | null;
+  ba_email: string | null;
+  architect_email: string | null;
+  developer_email: string | null;
+  scope_objects: string[];
+  scope_components: string[];
+  readiness_verdict: string | null;
+  result_md: string | null;
+  cost_usd: number | null;
+  version: number;
+  created_by: string | null;
+  created_at: string;
+}
+
+interface DiveEvent {
+  id: string;
+  version: number;
+  kind: string;
+  actor_type: 'ai' | 'human' | 'system';
+  actor: string | null;
+  role: string | null;
+  body_md: string | null;
+  data: Record<string, unknown>;
+  created_at: string;
+}
+
+interface AccountDefaults {
+  name: string;
+  code_repo_url: string | null;
+  code_repo_branch: string | null;
+  dd_ba_email: string | null;
+  dd_architect_email: string | null;
+  dd_developer_email: string | null;
+  dd_consent_by: string | null;
+  dd_consent_on: string | null;
+  dd_consent_ref: string | null;
+}
+
+const STEPS: { stage: Stage[]; label: string }[] = [
+  { stage: ['code_check', 'readiness'], label: 'Code and readiness' },
+  { stage: ['ba_gate'], label: 'BA' },
+  { stage: ['scope', 'analysis'], label: 'Scope and analysis' },
+  { stage: ['architect_gate'], label: 'Architect / tech lead' },
+  { stage: ['developer'], label: 'Developer' },
+];
+const ROLE: Record<string, string> = { ba: 'BA', architect: 'Architect / tech lead', developer: 'Developer', worker: 'ADLC worker' };
+const KIND: Record<string, string> = {
+  code_check: 'Code check', readiness: 'Readiness', context: 'Context', gate: 'Gate', scope: 'Scope',
+  impact: 'Impact', investigation: 'Investigation', design: 'Design', report: 'Report', error: 'Error',
+};
+const fmt = (iso: string) => new Date(iso).toLocaleString();
+const splitList = (s: string) => s.split(/[\n,]+/).map((x) => x.trim()).filter(Boolean);
+const isDemo = (name: string) => name.trim().toLowerCase().endsWith('-demo');
+
+export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachments }: {
+  ticketId: string; ticketNumber: string; accountName: string; attachments: ConciergeAttachment[];
+}) {
+  const me = (useAuthStore((s) => s.currentUser)?.email ?? '').toLowerCase();
+  const [dive, setDive] = useState<Dive | null>(null);
+  const [events, setEvents] = useState<DiveEvent[]>([]);
+  const [account, setAccount] = useState<AccountDefaults | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [formOpen, setFormOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+
+  const zips = useMemo(() => attachments.filter((a) => a.fileName.toLowerCase().endsWith('.zip')), [attachments]);
+
+  const load = useCallback(async () => {
+    const { data: rows } = await supabase.from('ticket_code_dives').select('*')
+      .eq('ticket_id', ticketId).order('created_at', { ascending: false }).limit(1);
+    const d = (rows?.[0] as Dive | undefined) ?? null;
+    setDive(d);
+    if (d) {
+      const { data: evs } = await supabase.from('ticket_code_dive_events').select('*')
+        .eq('dive_id', d.id).order('created_at');
+      setEvents((evs ?? []) as DiveEvent[]);
+    } else setEvents([]);
+  }, [ticketId]);
+
+  const loadAccount = useCallback(async () => {
+    if (!accountName.trim()) { setAccount(null); return; }
+    const { data } = await supabase.from('concierge_accounts')
+      .select('name, code_repo_url, code_repo_branch, dd_ba_email, dd_architect_email, dd_developer_email, dd_consent_by, dd_consent_on, dd_consent_ref')
+      .ilike('name', accountName.trim()).limit(1);
+    setAccount((data?.[0] as AccountDefaults | undefined) ?? null);
+  }, [accountName]);
+
+  // Load once the panel is shown (in a callback, so the first render is not redone at once).
+  useEffect(() => {
+    const t = window.setTimeout(() => { void load(); void loadAccount(); }, 0);
+    return () => window.clearTimeout(t);
+  }, [load, loadAccount]);
+
+  // Poll while the worker is on a step.
+  useEffect(() => {
+    if (!dive?.pending_action) return;
+    const t = setInterval(() => { void load(); }, 4000);
+    return () => clearInterval(t);
+  }, [dive?.pending_action, load]);
+
+  const call = async (fn: string, args: Record<string, unknown>) => {
+    setBusy(true); setError(null);
+    const { error: err } = await supabase.rpc(fn, args);
+    setBusy(false);
+    if (err) { setError(err.message); return false; }
+    await load();
+    return true;
+  };
+
+  const open = dive && !['developer', 'rejected', 'error'].includes(dive.stage);
+  const running = !!dive?.pending_action;
+  const latest = (kind: string) => [...events].reverse().find((e) => e.kind === kind);
+
+  return (
+    <section className="rounded-lg border border-violet-200 bg-violet-50/40 p-4">
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="flex items-center gap-2 text-sm font-semibold text-violet-900">
+          <Code2 size={16} /> Deep Dive from code
+        </div>
+        <span className="text-[11px] text-violet-900/70">ADLC engine · reads the client's code, no org login</span>
+        <div className="ml-auto">
+          {!open && !formOpen && (
+            <Button size="sm" onClick={() => { setFormOpen(true); setError(null); }}>
+              {dive ? <RotateCcw size={14} /> : <Code2 size={14} />} {dive ? 'New deep dive' : 'Start deep dive'}
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {formOpen && !open && (
+        <StartForm ticketId={ticketId} accountName={accountName} account={account} zips={zips}
+          onCancel={() => setFormOpen(false)}
+          onStarted={async () => { setFormOpen(false); await load(); await loadAccount(); }} />
+      )}
+
+      {dive && (
+        <div className="mt-3 space-y-3">
+          <Stepper stage={dive.stage} />
+          <CodeSource dive={dive} />
+
+          {running && (
+            <div className="flex items-center gap-2 rounded border border-violet-200 bg-surface px-3 py-2 text-sm text-ink">
+              <Loader2 size={14} className="animate-spin text-violet-700" />
+              {dive.progress ?? 'Waiting for the ADLC worker…'}
+            </div>
+          )}
+
+          {dive.error && !running && (
+            <div className="rounded border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800">
+              <div className="flex items-center gap-2 font-medium"><AlertTriangle size={14} /> The last step failed</div>
+              <div className="mt-1 whitespace-pre-wrap text-xs">{dive.error}</div>
+              <Button size="sm" variant="secondary" className="mt-2" disabled={busy}
+                onClick={() => void call('code_dive_retry', { p_dive_id: dive.id })}>
+                <RotateCcw size={12} /> Retry
+              </Button>
+            </div>
+          )}
+
+          {!running && !dive.error && dive.stage === 'ba_gate' && (
+            <GateCard title="BA: incident accepted" role="ba" owner={dive.ba_email} me={me} busy={busy}
+              summary={<Readiness ev={latest('readiness')} verdict={dive.readiness_verdict} />}
+              onDecide={(approve, note) => call('code_dive_decide', { p_dive_id: dive.id, p_approve: approve, p_note: note })}
+              onContext={(text, replace) => call('code_dive_add_context', { p_dive_id: dive.id, p_text: text, p_replace: replace })} />
+          )}
+
+          {!running && !dive.error && dive.stage === 'scope' && (
+            <ScopeCard dive={dive} me={me} busy={busy}
+              onSubmit={(objects, components) => call('code_dive_set_scope', { p_dive_id: dive.id, p_objects: objects, p_components: components })} />
+          )}
+
+          {!running && !dive.error && dive.stage === 'architect_gate' && (
+            <GateCard title="Architect / tech lead: fix approach approved" role="architect" owner={dive.architect_email} me={me} busy={busy}
+              summary={<Markdown md={dive.result_md ?? latest('design')?.body_md ?? ''} />}
+              onDecide={(approve, note) => call('code_dive_decide', { p_dive_id: dive.id, p_approve: approve, p_note: note })}
+              onContext={(text, replace) => call('code_dive_add_context', { p_dive_id: dive.id, p_text: text, p_replace: replace })} />
+          )}
+
+          {dive.stage === 'developer' && (
+            <div className="rounded border border-emerald-200 bg-emerald-50/60 p-3">
+              <div className="flex items-center gap-2 text-sm font-semibold text-emerald-900">
+                <ShieldCheck size={14} /> Approved by the BA and the architect / tech lead: handed to {dive.developer_email ?? 'the developer'}
+              </div>
+              <div className="mt-2"><Markdown md={dive.result_md ?? ''} /></div>
+            </div>
+          )}
+
+          {dive.stage === 'rejected' && (
+            <div className="rounded border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+              Rejected. {String([...events].reverse().find((e) => e.kind === 'gate' && e.actor_type === 'human')?.body_md ?? '')}
+            </div>
+          )}
+
+          <Owners dive={dive} disabled={!open || running || busy}
+            onSave={(ba, arch, dev) => call('code_dive_set_owners', { p_dive_id: dive.id, p_ba_email: ba, p_architect_email: arch, p_developer_email: dev })} />
+
+          <div>
+            <button type="button" className="flex items-center gap-1 text-xs font-medium text-violet-900"
+              onClick={() => setHistoryOpen((v) => !v)}>
+              {historyOpen ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+              History ({events.length}) · version {dive.version}
+              {dive.cost_usd != null && <span className="text-muted"> · model cost ${dive.cost_usd.toFixed(2)}</span>}
+            </button>
+            {historyOpen && <History events={events} />}
+          </div>
+        </div>
+      )}
+
+      {error && <div className="mt-2 text-xs text-red-600">{error}</div>}
+      {!dive && !formOpen && (
+        <p className="mt-2 text-xs text-muted">
+          Attach the client's code as a .zip on this ticket (or give its repository), then start. #{ticketNumber}
+        </p>
+      )}
+    </section>
+  );
+}
+
+function StartForm({ ticketId, accountName, account, zips, onCancel, onStarted }: {
+  ticketId: string; accountName: string; account: AccountDefaults | null; zips: ConciergeAttachment[];
+  onCancel: () => void; onStarted: () => Promise<void>;
+}) {
+  const [source, setSource] = useState<string>(zips[0]?.id ?? (account?.code_repo_url ? 'project' : 'repo'));
+  const [repoUrl, setRepoUrl] = useState('');
+  const [repoBranch, setRepoBranch] = useState('');
+  const [ba, setBa] = useState(account?.dd_ba_email ?? '');
+  const [arch, setArch] = useState(account?.dd_architect_email ?? '');
+  const [dev, setDev] = useState(account?.dd_developer_email ?? '');
+  const [projUrl, setProjUrl] = useState(account?.code_repo_url ?? '');
+  const [projBranch, setProjBranch] = useState(account?.code_repo_branch ?? '');
+  const [saveDefaults, setSaveDefaults] = useState(!account?.dd_ba_email);
+  const [consentOn, setConsentOn] = useState('');
+  const [consentRef, setConsentRef] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const needsConsent = !isDemo(accountName) && !account?.dd_consent_by;
+
+  const start = async () => {
+    setErr(null);
+    if (!ba.trim() || !arch.trim()) { setErr('Name the BA and the architect / tech lead.'); return; }
+    if (source === 'repo' && !repoUrl.trim()) { setErr('Give the incident repository URL, or pick a zip.'); return; }
+    if (source === 'project' && !projUrl.trim()) { setErr('Give the project repository URL.'); return; }
+    if (needsConsent && !consentOn) { setErr('Record the date of the client\'s written consent to send its code to the model provider.'); return; }
+    setBusy(true);
+    try {
+      if (saveDefaults || source === 'project') {
+        const { error } = await supabase.rpc('code_dive_set_account_defaults', {
+          p_account_name: accountName, p_repo_url: projUrl, p_repo_branch: projBranch,
+          p_ba_email: ba, p_architect_email: arch, p_developer_email: dev,
+        });
+        if (error) throw error;
+      }
+      if (needsConsent) {
+        const { error } = await supabase.rpc('code_dive_record_consent', { p_account_name: accountName, p_on: consentOn, p_ref: consentRef });
+        if (error) throw error;
+      }
+      const zip = source !== 'repo' && source !== 'project' ? source : null;
+      const { error } = await supabase.rpc('code_dive_start', {
+        p_ticket_id: ticketId, p_attachment_id: zip,
+        p_repo_url: source === 'repo' ? repoUrl : (source === 'project' ? projUrl : null),
+        p_repo_branch: source === 'repo' ? repoBranch : (source === 'project' ? projBranch : null),
+        p_ba_email: ba, p_architect_email: arch, p_developer_email: dev,
+      });
+      if (error) throw error;
+      await onStarted();
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally { setBusy(false); }
+  };
+
+  const options = [
+    ...zips.map((z) => ({ value: z.id, label: `Attached zip: ${z.fileName}` })),
+    { value: 'repo', label: 'Incident repository (URL)' },
+    { value: 'project', label: 'Project repository only' },
+  ];
+
+  return (
+    <div className="mt-3 space-y-3 rounded border border-violet-200 bg-surface p-3 text-sm">
+      <div className="flex items-center justify-between">
+        <span className="font-medium text-ink">Start a deep dive from code</span>
+        <button type="button" onClick={onCancel} aria-label="Close" className="text-muted hover:text-ink"><X size={14} /></button>
+      </div>
+      <Select label="Incident code" value={source} onChange={(e) => setSource(e.target.value)} options={options} />
+      {source === 'repo' && (
+        <div className="grid grid-cols-[minmax(0,1fr)_140px] gap-2">
+          <Input label="Repository URL" value={repoUrl} onChange={(e) => setRepoUrl(e.target.value)} placeholder="https://github.com/org/repo" />
+          <Input label="Branch" value={repoBranch} onChange={(e) => setRepoBranch(e.target.value)} placeholder="main" />
+        </div>
+      )}
+      <div className="grid grid-cols-[minmax(0,1fr)_140px] gap-2">
+        <Input label="Project repository (account default, optional)" value={projUrl} onChange={(e) => setProjUrl(e.target.value)} placeholder="https://github.com/org/repo" />
+        <Input label="Branch" value={projBranch} onChange={(e) => setProjBranch(e.target.value)} placeholder="main" />
+      </div>
+      <p className="text-[11px] text-muted">When both are given, the two are compared by content. The incident's code is used.</p>
+      <div className="grid grid-cols-3 gap-2">
+        <Input label="BA" value={ba} onChange={(e) => setBa(e.target.value)} placeholder="name@simpliigence.com" />
+        <Input label="Architect / tech lead" value={arch} onChange={(e) => setArch(e.target.value)} placeholder="name@simpliigence.com" />
+        <Input label="Developer" value={dev} onChange={(e) => setDev(e.target.value)} placeholder="name@simpliigence.com" />
+      </div>
+      <label className="flex items-center gap-2 text-xs text-ink">
+        <input type="checkbox" checked={saveDefaults} onChange={(e) => setSaveDefaults(e.target.checked)} />
+        Save the repository and these people as the defaults for {accountName || 'this account'}
+      </label>
+      {needsConsent && (
+        <div className="rounded border border-amber-200 bg-amber-50 p-2">
+          <div className="text-xs font-medium text-amber-900">Client consent to send its code to the model provider</div>
+          <p className="mt-0.5 text-[11px] text-amber-900/80">Required for a real client. You are recorded as the person who recorded it.</p>
+          <div className="mt-2 grid grid-cols-[150px_minmax(0,1fr)] gap-2">
+            <Input label="Consent given on" type="date" value={consentOn} onChange={(e) => setConsentOn(e.target.value)} />
+            <Input label="Agreement reference (optional)" value={consentRef} onChange={(e) => setConsentRef(e.target.value)} placeholder="MSA 2026 clause 9" />
+          </div>
+        </div>
+      )}
+      {account?.dd_consent_by && (
+        <p className="text-[11px] text-muted">Consent recorded by {account.dd_consent_by} on {account.dd_consent_on}{account.dd_consent_ref ? ` (${account.dd_consent_ref})` : ''}.</p>
+      )}
+      {err && <div className="text-xs text-red-600">{err}</div>}
+      <Button size="sm" disabled={busy} onClick={() => void start()}>
+        {busy ? <Loader2 size={14} className="animate-spin" /> : <Code2 size={14} />} Start
+      </Button>
+    </div>
+  );
+}
+
+function Stepper({ stage }: { stage: Stage }) {
+  const at = STEPS.findIndex((s) => s.stage.includes(stage));
+  return (
+    <div className="grid grid-cols-5 gap-1.5 text-[11px]">
+      {STEPS.map((s, i) => {
+        const done = stage === 'developer' ? i <= at : i < at;
+        const now = i === at && stage !== 'developer';
+        return (
+          <div key={s.label} className={`rounded px-2 py-1.5 text-center ${done ? 'bg-emerald-100 text-emerald-900'
+            : now ? 'border border-violet-400 bg-surface font-medium text-violet-900' : 'bg-surface-2 text-muted'}`}>
+            {done && <Check size={11} className="mr-1 inline" />}{s.label}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function CodeSource({ dive }: { dive: Dive }) {
+  if (!dive.code_summary && !dive.incident_fingerprint && !dive.project_fingerprint) return null;
+  return (
+    <div className="rounded border border-violet-200 bg-surface px-3 py-2 text-xs">
+      <div className="font-medium text-ink">Code source</div>
+      <div className="mt-1 grid grid-cols-[90px_minmax(0,1fr)] gap-x-2 gap-y-0.5 text-muted">
+        <span>Incident</span><span className="text-ink">{dive.incident_fingerprint ? `fingerprint ${dive.incident_fingerprint.slice(0, 10)}` : '—'}</span>
+        <span>Project</span><span className="text-ink">{dive.project_repo_url ? `${dive.project_repo_url}${dive.project_repo_branch ? ` (${dive.project_repo_branch})` : ''}${dive.project_fingerprint ? ` · fingerprint ${dive.project_fingerprint.slice(0, 10)}` : ''}` : '—'}</span>
+      </div>
+      {dive.code_summary && (
+        <div className={`mt-1.5 inline-block rounded px-1.5 py-0.5 ${dive.code_same === false ? 'bg-amber-100 text-amber-900' : 'bg-violet-100 text-violet-900'}`}>
+          {dive.code_summary}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function Readiness({ ev, verdict }: { ev?: DiveEvent; verdict: string | null }) {
+  const [open, setOpen] = useState(false);
+  if (!ev) return null;
+  const held = (verdict ?? '').startsWith('NOT READY');
+  return (
+    <div className="text-xs">
+      <div className={`font-medium ${held ? 'text-amber-800' : 'text-emerald-800'}`}>Readiness: {verdict ?? '—'}</div>
+      {held && <p className="mt-0.5 text-muted">Add context to answer the questions, or approve anyway (the engine records it as an override).</p>}
+      <button type="button" className="mt-1 text-violet-900 underline" onClick={() => setOpen((v) => !v)}>
+        {open ? 'Hide the readiness analysis' : 'Show the readiness analysis'}
+      </button>
+      {open && <pre className="mt-1 max-h-80 overflow-auto whitespace-pre-wrap rounded bg-surface-2 p-2 text-[11px] text-ink">{ev.body_md}</pre>}
+    </div>
+  );
+}
+
+function GateCard({ title, role, owner, me, busy, summary, onDecide, onContext }: {
+  title: string; role: 'ba' | 'architect'; owner: string | null; me: string; busy: boolean;
+  summary: React.ReactNode;
+  onDecide: (approve: boolean, note: string | null) => Promise<boolean>;
+  onContext: (text: string, replace: boolean) => Promise<boolean>;
+}) {
+  const mine = !!owner && owner.toLowerCase() === me;
+  const [text, setText] = useState('');
+  const [mode, setMode] = useState<'add' | 'change' | 'reject' | null>(null);
+  const submit = async () => {
+    const ok = mode === 'reject' ? await onDecide(false, text) : await onContext(text, mode === 'change');
+    if (ok) { setText(''); setMode(null); }
+  };
+  return (
+    <div className="rounded border border-violet-300 bg-surface p-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-sm font-semibold text-ink">{title}</span>
+        <span className="ml-auto text-xs text-muted">
+          {mine ? 'Your decision' : `Waiting for ${owner ?? '—'} (${ROLE[role]})`}
+        </span>
+      </div>
+      <div className="mt-2">{summary}</div>
+      {mine && (
+        <div className="mt-3 space-y-2">
+          <div className="flex flex-wrap gap-2">
+            <Button size="sm" disabled={busy} onClick={() => void onDecide(true, null)}><Check size={12} /> Approve</Button>
+            <Button size="sm" variant="secondary" disabled={busy} onClick={() => setMode('add')}><MessageSquarePlus size={12} /> Add context and rerun</Button>
+            <Button size="sm" variant="secondary" disabled={busy} onClick={() => setMode('change')}><PencilLine size={12} /> Change context</Button>
+            <Button size="sm" variant="ghost" disabled={busy} onClick={() => setMode('reject')}><X size={12} /> Reject</Button>
+          </div>
+          {mode && (
+            <div>
+              <Textarea rows={3} value={text} onChange={(e) => setText(e.target.value)}
+                placeholder={mode === 'reject' ? 'Why it is rejected'
+                  : mode === 'change' ? `Your context replaces the ${ROLE[role]}'s earlier context`
+                    : role === 'ba' ? 'Answers to the questions, scope, rules, acceptance criteria' : 'Constraints or decisions for the design'} />
+              <div className="mt-1 flex gap-2">
+                <Button size="sm" disabled={busy || !text.trim()} onClick={() => void submit()}>
+                  {mode === 'reject' ? 'Reject' : mode === 'change' ? 'Replace context and rerun' : 'Add and rerun'}
+                </Button>
+                <Button size="sm" variant="ghost" onClick={() => { setMode(null); setText(''); }}>Cancel</Button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ScopeCard({ dive, me, busy, onSubmit }: {
+  dive: Dive; me: string; busy: boolean; onSubmit: (objects: string[], components: string[]) => Promise<boolean>;
+}) {
+  const mine = (dive.architect_email ?? '').toLowerCase() === me;
+  const [objects, setObjects] = useState('');
+  const [components, setComponents] = useState('');
+  return (
+    <div className="rounded border border-violet-300 bg-surface p-3 text-sm">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="font-semibold text-ink">Scope for the impact analysis</span>
+        <span className="ml-auto text-xs text-muted">{mine ? 'Your step' : `Waiting for ${dive.architect_email ?? '—'} (Architect / tech lead)`}</span>
+      </div>
+      <p className="mt-1 text-xs text-muted">Name what the incident touches. The engine matches names exactly; it does not guess from the ticket's words.</p>
+      {mine && (
+        <div className="mt-2 space-y-2">
+          <Input label="Objects" value={objects} onChange={(e) => setObjects(e.target.value)} placeholder="Crew_Resource_Time_Log__c" />
+          <Textarea label="Fields, classes, flows or screens (one per line)" rows={3} value={components} onChange={(e) => setComponents(e.target.value)}
+            placeholder={'Crew_Resource_Time_Log__c.LabourHours__c\nApex: WorkAreaAllocationController'} />
+          <Button size="sm" disabled={busy || !(objects.trim() || components.trim())}
+            onClick={() => void onSubmit(splitList(objects), splitList(components))}>
+            Run the analysis
+          </Button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function Owners({ dive, disabled, onSave }: {
+  dive: Dive; disabled: boolean; onSave: (ba: string, arch: string, dev: string) => Promise<boolean>;
+}) {
+  const [edit, setEdit] = useState(false);
+  const [ba, setBa] = useState(dive.ba_email ?? '');
+  const [arch, setArch] = useState(dive.architect_email ?? '');
+  const [dev, setDev] = useState(dive.developer_email ?? '');
+  if (!edit) {
+    return (
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted">
+        <span>BA: <span className="text-ink">{dive.ba_email ?? '—'}</span></span>
+        <span>Architect / tech lead: <span className="text-ink">{dive.architect_email ?? '—'}</span></span>
+        <span>Developer: <span className="text-ink">{dive.developer_email ?? '—'}</span></span>
+        {!disabled && <button type="button" className="text-violet-900 underline" onClick={() => setEdit(true)}>Change</button>}
+      </div>
+    );
+  }
+  return (
+    <div className="grid grid-cols-[1fr_1fr_1fr_auto] items-end gap-2">
+      <Input label="BA" value={ba} onChange={(e) => setBa(e.target.value)} />
+      <Input label="Architect / tech lead" value={arch} onChange={(e) => setArch(e.target.value)} />
+      <Input label="Developer" value={dev} onChange={(e) => setDev(e.target.value)} />
+      <Button size="sm" onClick={async () => { if (await onSave(ba, arch, dev)) setEdit(false); }}>Save</Button>
+    </div>
+  );
+}
+
+function History({ events }: { events: DiveEvent[] }) {
+  const [openId, setOpenId] = useState<string | null>(null);
+  return (
+    <ul className="mt-2 space-y-1">
+      {events.map((e) => {
+        const Icon = e.actor_type === 'ai' ? Bot : e.actor_type === 'human' ? User : Cog;
+        const who = e.actor_type === 'ai' ? `AI (${e.actor ?? 'model'})` : e.actor_type === 'human'
+          ? `${e.actor ?? '—'}${e.role ? ` · ${ROLE[e.role] ?? e.role}` : ''}` : 'System';
+        const long = (e.body_md ?? '').length > 160;
+        return (
+          <li key={e.id} className="rounded border border-line bg-surface px-2 py-1.5 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <Icon size={12} className={e.actor_type === 'ai' ? 'text-violet-700' : e.actor_type === 'human' ? 'text-emerald-700' : 'text-muted'} />
+              <span className="font-medium text-ink">{KIND[e.kind] ?? e.kind}</span>
+              <span className="text-muted">{who}</span>
+              <span className="text-muted">v{e.version}</span>
+              <span className="ml-auto text-muted">{fmt(e.created_at)}</span>
+            </div>
+            <div className="mt-1 whitespace-pre-wrap text-ink">
+              {long && openId !== e.id ? `${(e.body_md ?? '').slice(0, 160)}…` : e.body_md}
+            </div>
+            {long && (
+              <button type="button" className="mt-0.5 text-violet-900 underline" onClick={() => setOpenId(openId === e.id ? null : e.id)}>
+                {openId === e.id ? 'Less' : 'More'}
+              </button>
+            )}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+function Markdown({ md }: { md: string }) {
+  if (!md.trim()) return null;
+  return <div className={`${proseClass} max-h-[28rem] overflow-auto`} dangerouslySetInnerHTML={{ __html: markdownToHtml(md) }} />;
+}

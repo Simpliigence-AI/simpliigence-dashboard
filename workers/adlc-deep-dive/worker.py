@@ -1,0 +1,511 @@
+#!/usr/bin/env python3
+"""ADLC deep dive worker: runs the ADLC engine for the cockpit's "Deep Dive from code" panel.
+
+The cockpit never runs a step itself. A person's action in the panel sets
+ticket_code_dives.pending_action; this worker claims the row, does that one step with the
+engine's own commands, writes what happened to ticket_code_dive_events, and leaves the dive
+waiting for the next person. It applies a gate decision only when a person recorded it in the
+cockpit (code_dive_decide checks that it is the assigned person); it never decides one.
+
+Actions
+    start            fetch the code (incident zip or repo, and the project repo), compare them by
+                     content, index the chosen code, run readiness -> waits for the BA
+    rerun_readiness  BA added or changed context: reject the open gate with it, analyse again
+    apply_ba         apply the BA's decision -> approved: waits for the architect's scope
+    analyse          impact (with the architect's names), investigation, design -> waits for the
+                     architect / tech lead
+    rerun_design     architect added or changed context: reject with it, redo the design
+    apply_architect  apply the architect's decision -> approved: handed to the developer
+
+Environment
+    SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY   the cockpit's database (service role)
+    ANTHROPIC_API_KEY                         the engine's model key
+    ADLC_HOME            engine state, on the service's disk (default /data/adlc)
+    CODE_DIR             fetched code (default /data/code)
+    CODE_REPO_TOKEN      optional: token for private client repositories on GitHub
+    POLL_SECONDS         default 5
+"""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+from pathlib import Path
+
+ADLC_HOME = Path(os.environ.get("ADLC_HOME", "/data/adlc"))
+CODE_DIR = Path(os.environ.get("CODE_DIR", "/data/code"))
+WORKER_USER = "cockpit-worker"
+POLL = int(os.environ.get("POLL_SECONDS", "5"))
+MODEL = "claude-sonnet-5-5"
+UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+
+
+def log(msg: str) -> None:
+    print(time.strftime("%H:%M:%S"), msg, flush=True)
+
+
+# --- the cockpit's database ---------------------------------------------------------------
+
+
+class Db:
+    """The few calls the worker makes, over Supabase's REST API on the service role."""
+
+    def __init__(self) -> None:
+        self.url = os.environ["SUPABASE_URL"].rstrip("/")
+        self.key = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
+
+    def _call(self, method: str, path: str, body=None, headers=None, raw=False):
+        req = urllib.request.Request(
+            self.url + path, method=method,
+            data=None if body is None else json.dumps(body).encode(),
+            headers={"apikey": self.key, "Authorization": f"Bearer {self.key}",
+                     "Content-Type": "application/json", **(headers or {})})
+        with urllib.request.urlopen(req, timeout=120) as r:
+            data = r.read()
+        if raw:
+            return data
+        return json.loads(data) if data else None
+
+    def claim(self):
+        rows = self._call("POST", "/rest/v1/rpc/code_dive_claim", {})
+        return rows[0] if rows else None
+
+    def update(self, dive_id: str, fields: dict) -> None:
+        fields = {**fields, "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        self._call("PATCH", f"/rest/v1/ticket_code_dives?id=eq.{dive_id}", fields,
+                   {"Prefer": "return=minimal"})
+
+    def event(self, dive: dict, kind: str, actor_type: str, body: str, data=None,
+              actor: str | None = None, role: str = "worker") -> None:
+        self._call("POST", "/rest/v1/ticket_code_dive_events", {
+            "dive_id": dive["id"], "version": dive["version"], "kind": kind,
+            "actor_type": actor_type, "actor": actor or (MODEL if actor_type == "ai" else WORKER_USER),
+            "role": role, "body_md": body, "data": data or {}}, {"Prefer": "return=minimal"})
+
+    def events(self, dive_id: str) -> list[dict]:
+        return self._call("GET", f"/rest/v1/ticket_code_dive_events?dive_id=eq.{dive_id}&order=created_at")
+
+    def account(self, name: str) -> dict | None:
+        rows = self._call("GET", "/rest/v1/concierge_accounts?select=name,dd_consent_by,dd_consent_on,"
+                          f"dd_consent_ref&name=ilike.{urllib.parse.quote(name)}")
+        return rows[0] if rows else None
+
+    def ticket(self, ticket_id: str) -> dict:
+        return self._call("GET", "/rest/v1/tickets?select=id,ticket_number,subject,description,account"
+                          f"&id=eq.{urllib.parse.quote(ticket_id)}")[0]
+
+    def attachment(self, attachment_id: str) -> tuple[str, bytes]:
+        row = self._call("GET", "/rest/v1/ticket_attachments?select=file_name,storage_path"
+                         f"&id=eq.{urllib.parse.quote(attachment_id)}")[0]
+        path = urllib.parse.quote(row["storage_path"])
+        return row["file_name"], self._call("GET", f"/storage/v1/object/ticket-attachments/{path}", raw=True)
+
+
+# --- the engine ---------------------------------------------------------------------------
+
+
+def adlc(*args: str, check: bool = True) -> tuple[str, float]:
+    started = time.monotonic()
+    done = subprocess.run(["adlc", *args], capture_output=True, text=True, cwd=ADLC_HOME,
+                          env={**os.environ, "ADLC_HOME": str(ADLC_HOME)})
+    out = (done.stdout + done.stderr).strip()
+    if check and done.returncode != 0:
+        raise RuntimeError(f"adlc {' '.join(args[:2])} failed: {out[-1500:]}")
+    return out, time.monotonic() - started
+
+
+def git(cwd: Path, *args: str) -> str:
+    done = subprocess.run(["git", "-c", "user.email=adlc-worker@cockpit", "-c", "user.name=ADLC worker",
+                           *args], cwd=cwd, capture_output=True, text=True)
+    if done.returncode != 0:
+        raise RuntimeError(f"git {args[0]} failed: {done.stderr.strip()[-500:]}")
+    return done.stdout.strip()
+
+
+def ensure_engine_home() -> None:
+    ADLC_HOME.mkdir(parents=True, exist_ok=True)
+    config = ADLC_HOME / "adlc.toml"
+    if not config.exists():
+        config.write_text("# Applications are added by the worker, one per deep dive.\n")
+
+
+def customer_of(account: str) -> str:
+    """The engine customer for a Concierge account: its name as a slug. A name ending in
+    "-demo" stays a demo customer, which the engine treats as invented data."""
+    slug = re.sub(r"[^a-z0-9]+", "-", (account or "unassigned").lower()).strip("-")[:40]
+    return slug or "unassigned"
+
+
+def is_demo(customer: str) -> bool:
+    return customer.endswith("-demo")
+
+
+def setup_customer(customer: str, consent: dict | None) -> str:
+    """Once per customer (and again if its consent is recorded later): the customer, and its
+    policy with the investigation switched on and, for a real client, the consent to send its
+    code to the model provider. Returns the policy version new runs start under."""
+    version = "1.3.0" if consent else "1.2.0"
+    marker = ADLC_HOME / f".ready-{customer}-{version}"
+    if marker.exists():
+        return version
+    if not any(ADLC_HOME.glob(f".ready-{customer}-*")):
+        adlc("init", "--customer", customer, "--user", WORKER_USER)
+    policy = ADLC_HOME / f"policy-{customer}-{version}.toml"
+    adlc("policy", "baseline", "--customer", customer, "--enable", "analysis.investigate.repository",
+         "--enable", "analysis.impact.judge_context", "--out", str(policy), "--user", WORKER_USER)
+    text = re.sub(r'^version = "[^"]+"', f'version = "{version}"', policy.read_text(), count=1, flags=re.M)
+    if consent:
+        text += ("\n[handling.provider_consent]\n"
+                 f"recorded_by = {json.dumps(consent['by'])}\nrecorded_on = {json.dumps(consent['on'])}\n"
+                 + (f"reference = {json.dumps(consent['ref'])}\n" if consent.get("ref") else ""))
+    policy.write_text(text)
+    adlc("policy", "validate", str(policy), "--user", WORKER_USER)
+    adlc("policy", "publish", str(policy), "--user", WORKER_USER)
+    marker.write_text("1")
+    return version
+
+
+def ensure_application(app: str, customer: str, workspace: Path, consent: dict | None) -> None:
+    config = ADLC_HOME / "adlc.toml"
+    if f'id = "{app}"' not in config.read_text():
+        with config.open("a") as f:
+            f.write(f'\n[[application]]\nid = "{app}"\ncustomer = "{customer}"\npack = "salesforce"\n'
+                    f'workspace = "{workspace}"\nbase_ref = "main"\n\n[application.ado]\n'
+                    f'project = "Concierge"\narea_path = "Concierge"\n')
+    version = setup_customer(customer, consent)
+    adlc("policy", "activate", "--application", app, "--policy-id", "baseline",
+         "--version", version, "--user", WORKER_USER)
+
+
+def ensure_persona(customer: str, user: str, personas: str) -> None:
+    adlc("personas", "assign", "--customer", customer, "--user", user, "--personas", personas)
+
+
+def app_id(dive: dict) -> str:
+    return "dive-" + dive["id"].replace("-", "")[:12]
+
+
+def story_id(ticket: dict) -> str:
+    return f"TICKET-{ticket['ticket_number']}"
+
+
+def story_path(dive: dict, ticket: dict) -> Path:
+    return ADLC_HOME / "fixtures" / customer_of(ticket.get("account")) / f"{story_id(ticket)}-{dive['id'][:8]}.json"
+
+
+def write_story(dive: dict, ticket: dict, contexts: list[dict]) -> str:
+    """The incident as the engine reads it. The BA's context is part of the requirement (it comes
+    before the BA's approval), so it goes into the description. The architect / tech lead's
+    context comes after that approval and must not change what was approved, so it goes into an
+    additional field: the design reads it, and the engine's change guard does not count it."""
+    kept: list[dict] = []
+    for c in contexts:
+        if c.get("data", {}).get("replace"):
+            kept = [k for k in kept if k["role"] != c["role"]]
+        kept.append(c)
+    parts = [ticket.get("description") or ""]
+    parts += [f"Context added by {c['actor']} (BA):\n{c['body_md']}" for c in kept if c["role"] == "ba"]
+    arch = [f"{c['actor']}: {c['body_md']}" for c in kept if c["role"] == "architect"]
+    ext = f"{story_id(ticket)}-{dive['id'][:8]}"
+    path = story_path(dive, ticket)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({
+        "customer_id": customer_of(ticket.get("account")), "source": "fixture", "external_id": ext,
+        "item_type": "Incident", "title": ticket.get("subject") or ext,
+        "description": "\n\n".join(p for p in parts if p.strip()),
+        "acceptance_criteria": "", "state": "New", "area_path": "Concierge",
+        "fields": {"Architect / tech lead context": "\n".join(arch)} if arch else {}}, indent=2))
+    return ext
+
+
+def gate_of(output: str) -> dict | None:
+    m = re.search(r"--expected-version (\d+) --request (\S+) --evidence (\S+)", output)
+    return {"version": m.group(1), "request": m.group(2), "evidence": m.group(3)} if m else None
+
+
+def last_gate(db: Db, dive: dict) -> dict:
+    for e in reversed(db.events(dive["id"])):
+        if e.get("data", {}).get("gate"):
+            return e["data"]["gate"]
+    raise RuntimeError("no open gate request is recorded for this deep dive")
+
+
+def spent(run_id: str) -> float | None:
+    out, _ = adlc("show", run_id, "--user", WORKER_USER, check=False)
+    m = re.search(r"Spent on the model by this run: \$([0-9.]+)", out)
+    return float(m.group(1)) if m else None
+
+
+# --- code ---------------------------------------------------------------------------------
+
+
+def sfdx_root(folder: Path) -> Path:
+    """The folder of the SFDX project in what was given (a zip often wraps it in one folder)."""
+    for marker in ("sfdx-project.json",):
+        hits = sorted(folder.rglob(marker), key=lambda p: len(p.parts))
+        if hits:
+            return hits[0].parent
+    hits = sorted((p for p in folder.rglob("force-app") if p.is_dir()), key=lambda p: len(p.parts))
+    if hits:
+        return hits[0].parent
+    if any(folder.rglob("package.xml")):
+        raise RuntimeError("the code is in metadata API format; convert it to SFDX source format first "
+                           "(sf project convert mdapi) and attach it again")
+    raise RuntimeError("no Salesforce project found in the code (no sfdx-project.json or force-app)")
+
+
+def fetch_repo(url: str, branch: str | None, into: Path) -> Path:
+    token = os.environ.get("CODE_REPO_TOKEN", "")
+    auth = url
+    if token and url.startswith("https://github.com/"):
+        auth = url.replace("https://", f"https://x-access-token:{token}@", 1)
+    cmd = ["git", "clone", "--depth", "1"] + (["--branch", branch] if branch else []) + [auth, str(into)]
+    done = subprocess.run(cmd, capture_output=True, text=True, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    if done.returncode != 0:
+        raise RuntimeError(f"could not fetch {url}: {done.stderr.strip().replace(token or '#', '***')[-300:]}")
+    return into
+
+
+def as_commit(src: Path, repo: Path) -> str:
+    """Copy the project into a fresh git repository and commit it; return its tree fingerprint
+    (the same files give the same fingerprint, whatever their history)."""
+    if repo.exists():
+        shutil.rmtree(repo)
+    shutil.copytree(src, repo, ignore=shutil.ignore_patterns(".git", ".sf", ".sfdx", "node_modules"))
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "snapshot")
+    return git(repo, "rev-parse", "HEAD^{tree}")
+
+
+def files_of(repo: Path) -> dict[str, str]:
+    out = git(repo, "ls-tree", "-r", "HEAD")
+    return {line.split("\t", 1)[1]: line.split()[2] for line in out.splitlines() if "\t" in line}
+
+
+def code_check(db: Db, dive: dict) -> Path:
+    base = CODE_DIR / dive["id"]
+    if base.exists():
+        shutil.rmtree(base)
+    base.mkdir(parents=True)
+    incident = project = None
+    if dive.get("incident_attachment_id"):
+        name, data = db.attachment(dive["incident_attachment_id"])
+        if not name.lower().endswith(".zip"):
+            raise RuntimeError(f"the attached code must be a .zip ({name} is not)")
+        (base / "incident.zip").write_bytes(data)
+        with zipfile.ZipFile(base / "incident.zip") as z:
+            for member in z.namelist():  # refuse paths that leave the folder
+                if member.startswith("/") or ".." in Path(member).parts:
+                    raise RuntimeError("the zip holds a path outside its folder")
+            z.extractall(base / "incident_raw")
+        incident = sfdx_root(base / "incident_raw")
+        source = "incident_zip"
+    elif dive.get("incident_repo_url"):
+        incident = sfdx_root(fetch_repo(dive["incident_repo_url"], dive.get("incident_repo_branch"),
+                                        base / "incident_raw"))
+        source = "incident_repo"
+    if dive.get("project_repo_url"):
+        try:
+            project = sfdx_root(fetch_repo(dive["project_repo_url"], dive.get("project_repo_branch"),
+                                           base / "project_raw"))
+        except RuntimeError as e:
+            db.event(dive, "code_check", "system", f"Project repository not read: {e}")
+            project = None
+    if incident is None and project is None:
+        raise RuntimeError("no code to analyse")
+    fields: dict = {}
+    if incident is not None:
+        fields["incident_fingerprint"] = as_commit(incident, base / "incident")
+    if project is not None:
+        fields["project_fingerprint"] = as_commit(project, base / "project")
+    if incident is not None and project is not None:
+        a, b = files_of(base / "incident"), files_of(base / "project")
+        diff = sum(1 for p in set(a) | set(b) if a.get(p) != b.get(p))
+        fields.update(code_same=diff == 0, code_diff_files=diff)
+        summary = ("The incident's code and the project repository are the same."
+                   if diff == 0 else
+                   f"The incident's code differs from the project repository in {diff} files. "
+                   "The incident's code is used.")
+    elif incident is not None:
+        summary = "The incident's code is used (the account has no project repository)."
+    else:
+        source = "project_repo"
+        summary = "The project repository is used (no code on the incident)."
+    chosen = base / ("incident" if incident is not None else "project")
+    fields.update(code_source=source, code_summary=summary)
+    db.update(dive["id"], fields)
+    db.event(dive, "code_check", "system", summary, {k: v for k, v in fields.items() if k != "code_summary"})
+    return chosen
+
+
+# --- steps --------------------------------------------------------------------------------
+
+
+def readiness_step(db: Db, dive: dict, ticket: dict, run_id: str | None, rerun_note: str | None = None):
+    contexts = [e for e in db.events(dive["id"]) if e["kind"] == "context" and e.get("role") in ("ba", "architect")]
+    ext = write_story(dive, ticket, contexts)
+    ensure_persona(customer_of(ticket.get("account")), dive["ba_email"], "ba")
+    common = ["--fixtures", str(ADLC_HOME / "fixtures"), "--no-brain", "--no-comments", "--no-wiki",
+              "--user", dive["ba_email"]]
+    if run_id is None:
+        out, took = adlc("readiness", ext, "--application", app_id(dive), "--source", "fixture", *common)
+        m = re.search(rf"\b({UUID})\b is awaiting_gate", out)
+        run_id = m.group(1) if m else None
+    else:
+        g = last_gate(db, dive)
+        adlc("gate", run_id, "--reject", "--rationale", rerun_note or "Context added",
+             "--expected-version", g["version"], "--request", g["request"], "--evidence", g["evidence"],
+             "--application", app_id(dive), "--user", dive["ba_email"])
+        out, took = adlc("reanalyze", run_id, *common)
+    verdict = re.search(r"^(READY|NOT READY).*$", out, re.M)
+    gate = gate_of(out)
+    db.event(dive, "readiness", "ai", out[:20000], {"gate": gate, "seconds": round(took, 1),
+                                                    "verdict": verdict.group(0) if verdict else None})
+    db.update(dive["id"], {"adlc_run_id": run_id, "stage": "ba_gate", "pending_action": None,
+                           "readiness_verdict": verdict.group(0) if verdict else None,
+                           "progress": None, "error": None, "cost_usd": spent(run_id) if run_id else None})
+
+
+def apply_gate(db: Db, dive: dict, role: str) -> bool:
+    p = dive.get("action_payload") or {}
+    who = dive["ba_email"] if role == "ba" else dive["architect_email"]
+    if (p.get("by") or "").lower() != (who or "").lower():
+        raise RuntimeError("the decision was not made by the person assigned to this gate")
+    g = last_gate(db, dive)
+    decision = ["--approve"] if p.get("approve") else ["--reject", "--rationale", p.get("note") or "Rejected"]
+    out, _ = adlc("gate", dive["adlc_run_id"], *decision, "--expected-version", g["version"],
+                  "--request", g["request"], "--evidence", g["evidence"],
+                  "--application", app_id(dive), "--user", who)
+    db.event(dive, "gate", "system", f"Engine recorded: {out.splitlines()[0] if out else ''}",
+             {"engine": out[:2000]})
+    return bool(p.get("approve"))
+
+
+def analyse_step(db: Db, dive: dict, ticket: dict) -> None:
+    ensure_persona(customer_of(ticket.get("account")), dive["architect_email"], "architect,qa")
+    run, app, fx = dive["adlc_run_id"], app_id(dive), str(ADLC_HOME / "fixtures")
+    hints = [x for o in dive.get("scope_objects") or [] for x in ("--scope-object", o)]
+    hints += [x for c in dive.get("scope_components") or [] for x in ("--component", c)]
+    db.update(dive["id"], {"stage": "analysis", "progress": "Impact analysis"})
+    out, took = adlc("architect", "impact", run, "--fixtures", fx, *hints, "--user", dive["architect_email"])
+    db.event(dive, "impact", "ai", out[:20000], {"seconds": round(took, 1)})
+    db.update(dive["id"], {"progress": "Investigation: the model reads the code (up to 5 minutes)"})
+    out, took = adlc("architect", "investigate", run, "--fixtures", fx, "--code",
+                     "--user", dive["architect_email"], check=False)
+    db.event(dive, "investigation", "ai", out[:20000], {"seconds": round(took, 1)})
+    design_step(db, dive, ticket)
+
+
+def design_step(db: Db, dive: dict, ticket: dict, rerun_note: str | None = None) -> None:
+    run, fx = dive["adlc_run_id"], str(ADLC_HOME / "fixtures")
+    if rerun_note is not None:
+        contexts = [e for e in db.events(dive["id"]) if e["kind"] == "context" and e.get("role") in ("ba", "architect")]
+        write_story(dive, ticket, contexts)
+        g = last_gate(db, dive)
+        adlc("gate", run, "--reject", "--rationale", rerun_note, "--expected-version", g["version"],
+             "--request", g["request"], "--evidence", g["evidence"], "--application", app_id(dive),
+             "--user", dive["architect_email"])
+    db.update(dive["id"], {"stage": "analysis", "progress": "Design"})
+    out, took = adlc("architect", "design", run, "--fixtures", fx, "--code", "--no-brain",
+                     "--no-comments", "--no-wiki", "--user", dive["architect_email"])
+    handoff = next((ADLC_HOME / "architect" / customer_of(ticket.get("account"))).glob(f"*{dive['id'][:8]}*.design_handoff.md"), None)
+    body = handoff.read_text() if handoff else out
+    db.event(dive, "design", "ai", body[:30000], {"gate": gate_of(out), "seconds": round(took, 1)})
+    db.update(dive["id"], {"stage": "architect_gate", "pending_action": None, "progress": None,
+                           "error": None, "result_md": summary(db, dive, body), "cost_usd": spent(run)})
+
+
+def summary(db: Db, dive: dict, design: str) -> str:
+    """What the ticket shows: the code used, the verdict, the components and the fix."""
+    evs = db.events(dive["id"])
+    pick = lambda kind: next((e["body_md"] for e in reversed(evs) if e["kind"] == kind), "") or ""
+    impact, inv = pick("impact"), pick("investigation")
+    deps = re.search(r"Directly affected:\n(.*?)\n\n", impact, re.S)
+    verdict = re.search(r"^Verdict: (.*)$", inv, re.M)
+    sec = lambda t: (re.search(rf"^## {t}\n(.*?)(?=^## |\Z)", design, re.S | re.M) or [None, ""])[1].strip()
+    comps = "\n".join(re.sub(r" \[.*$", "", l) for l in (deps.group(1).splitlines() if deps else []))
+    return (f"**Code:** {dive.get('code_summary') or ''}\n\n**Readiness:** {dive.get('readiness_verdict') or ''}\n\n"
+            f"### Components affected\n{comps}\n\n### What the code shows\n"
+            f"{verdict.group(1) if verdict else ''}\n\n### Fix\n{sec('Summary')}\n\n{sec('Changes')}\n\n"
+            f"### Risks\n{sec('Risks')}\n\n### Open questions\n{sec('Open questions')}\n")
+
+
+def handle(db: Db, dive: dict) -> None:
+    action = dive["pending_action"]
+    ticket = db.ticket(dive["ticket_id"])
+    note = (dive.get("action_payload") or {}).get("text")
+    log(f"{dive['id'][:8]} #{ticket['ticket_number']}: {action}")
+    if action == "start":
+        db.update(dive["id"], {"stage": "code_check", "progress": "Fetching and comparing the code"})
+        customer = customer_of(ticket.get("account"))
+        acc = db.account(ticket.get("account") or "") if ticket.get("account") else None
+        consent = ({"by": acc["dd_consent_by"], "on": str(acc["dd_consent_on"])[:10], "ref": acc.get("dd_consent_ref")}
+                   if acc and acc.get("dd_consent_by") and acc.get("dd_consent_on") else None)
+        if consent is None and not is_demo(customer):
+            raise RuntimeError("The client's written consent to send its code to the model provider is not "
+                               "recorded for this account. Record it on the panel (who recorded it, the date "
+                               "and the agreement's reference), then retry.")
+        workspace = code_check(db, dive)
+        ensure_application(app_id(dive), customer, workspace, consent)
+        # No word search index: the engine keeps a client's code text only in a hosted, encrypted
+        # store, and an incident is judged as written. Impact and the investigation read the code
+        # from its commit.
+        db.update(dive["id"], {"stage": "readiness", "progress": "Readiness: the model reads the incident"})
+        readiness_step(db, dive, ticket, None)
+    elif action == "rerun_readiness":
+        db.update(dive["id"], {"stage": "readiness", "progress": "Readiness again, with the new context"})
+        readiness_step(db, dive, ticket, dive["adlc_run_id"], f"Context added: {note}")
+    elif action == "apply_ba":
+        approved = apply_gate(db, dive, "ba")
+        db.update(dive["id"], {"stage": "scope" if approved else "rejected", "pending_action": None,
+                               "progress": None, "error": None})
+    elif action == "analyse":
+        analyse_step(db, dive, ticket)
+    elif action == "rerun_design":
+        design_step(db, dive, ticket, f"Context added: {note}")
+    elif action == "apply_architect":
+        approved = apply_gate(db, dive, "architect")
+        db.update(dive["id"], {"stage": "developer" if approved else "rejected", "pending_action": None,
+                               "progress": None, "error": None})
+    else:
+        raise RuntimeError(f"unknown action {action}")
+
+
+def main() -> None:
+    db = Db()
+    ensure_engine_home()
+    log("ADLC deep dive worker ready")
+    while True:
+        dive = None
+        try:
+            dive = db.claim()
+            if dive is None:
+                time.sleep(POLL)
+                continue
+            handle(db, dive)
+            db.update(dive["id"], {"claimed_at": None})  # free for the next person's action
+        except Exception as e:  # report on the ticket, never fail silently
+            log(f"error: {e}\n{traceback.format_exc()}")
+            if dive is not None:
+                try:
+                    db.update(dive["id"], {"pending_action": None, "progress": None, "claimed_at": None,
+                                           "error": str(e)[:2000]})
+                    db.event(dive, "error", "system", str(e)[:4000],
+                             {"action": dive.get("pending_action"), "payload": dive.get("action_payload")})
+                except Exception:
+                    log("could not record the error on the ticket")
+            time.sleep(POLL)
+
+
+if __name__ == "__main__":
+    main()

@@ -94,6 +94,25 @@ class Db:
     def events(self, dive_id: str) -> list[dict]:
         return self._call("GET", f"/rest/v1/ticket_code_dive_events?dive_id=eq.{dive_id}&order=created_at")
 
+    def notify(self, dive_id: str) -> None:
+        """Ask the cockpit to email whoever this deep dive now waits for (sent once per state)."""
+        headers = {"apikey": self.key, "Content-Type": "application/json"}
+        if not self.key.startswith("sb_"):
+            headers["Authorization"] = f"Bearer {self.key}"
+        req = urllib.request.Request(self.url + "/functions/v1/code-dive-notify", method="POST",
+                                     data=json.dumps({"dive_id": dive_id}).encode(), headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                log(f"notify {dive_id[:8]}: {r.read().decode()[:200]}")
+        except urllib.error.HTTPError as e:
+            log(f"notify {dive_id[:8]} failed ({e.code}): {e.read().decode()[:300]}")
+        except Exception as e:  # an email failure never stops the deep dive
+            log(f"notify {dive_id[:8]} failed: {e}")
+
+    def waiting(self) -> list[dict]:
+        return self._call("GET", "/rest/v1/ticket_code_dives?select=id&pending_action=is.null"
+                          "&or=(stage.in.(ba_gate,scope,architect_gate,developer,rejected),error.not.is.null)")
+
     def account(self, name: str) -> dict | None:
         rows = self._call("GET", "/rest/v1/concierge_accounts?select=name,dd_consent_by,dd_consent_on,"
                           f"dd_consent_ref&name=ilike.{urllib.parse.quote(name)}")
@@ -485,6 +504,11 @@ def main() -> None:
     db = Db()
     ensure_engine_home()
     log("ADLC deep dive worker ready")
+    try:  # catch up: anyone a deep dive is waiting for, who has not had an email yet
+        for row in db.waiting():
+            db.notify(row["id"])
+    except Exception as e:
+        log(f"catch-up notifications failed: {e}")
     while True:
         dive = None
         try:
@@ -494,6 +518,7 @@ def main() -> None:
                 continue
             handle(db, dive)
             db.update(dive["id"], {"claimed_at": None})  # free for the next person's action
+            db.notify(dive["id"])
         except Exception as e:  # report on the ticket, never fail silently
             log(f"error: {e}\n{traceback.format_exc()}")
             if dive is not None:
@@ -502,6 +527,7 @@ def main() -> None:
                                            "error": str(e)[:2000]})
                     db.event(dive, "error", "system", str(e)[:4000],
                              {"action": dive.get("pending_action"), "payload": dive.get("action_payload")})
+                    db.notify(dive["id"])
                 except Exception:
                     log("could not record the error on the ticket")
             time.sleep(POLL)

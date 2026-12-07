@@ -25,7 +25,8 @@ const SUPABASE_URL = env('SUPABASE_URL')!;
 const SERVICE_KEY = env('SUPABASE_SERVICE_ROLE_KEY')!;
 const SENDER = env('CODE_DIVE_SENDER') || env('GRAPH_SENDER_MAILBOX');
 const SENDER_NAME = env('CODE_DIVE_SENDER_NAME') || 'Delivery Cockpit';
-const APP_URL = env('DASHBOARD_URL') || 'https://simpliigence-ai.github.io/simpliigence-dashboard';
+// Not DASHBOARD_URL: other functions set that to one of their own pages.
+const APP_URL = env('CODE_DIVE_APP_URL') || 'https://simpliigence-ai.github.io/simpliigence-dashboard';
 
 const cors = {
   'Access-Control-Allow-Origin': '*',
@@ -69,13 +70,13 @@ function plan(d: Dive): { key: string; to: string[]; cc: string[]; what: string;
   }
   if (d.pending_action) return null; // the worker is still on it
   switch (d.stage) {
-    case 'ba_gate': return { key: `ba_gate:v${d.version}`, to: uniq([d.ba_email]), cc: [],
+    case 'ba_gate': return { key: `ba_gate:v${d.version}:full`, to: uniq([d.ba_email]), cc: [],
       what: 'Your BA decision is needed',
-      ask: `Readiness: <b>${esc(d.readiness_verdict ?? '—')}</b>. Approve, add or change context, or reject.` };
+      ask: 'The readiness analysis is below. On the ticket you can answer each blocking issue and rerun, approve, change the context or reject.' };
     case 'scope': return { key: `scope:v${d.version}`, to: uniq([d.architect_email]), cc: [],
       what: 'The BA approved: name the scope for the analysis',
       ask: 'Name the objects, fields, classes or screens the incident touches, then run the analysis.' };
-    case 'architect_gate': return { key: `architect_gate:v${d.version}`, to: uniq([d.architect_email]), cc: [],
+    case 'architect_gate': return { key: `architect_gate:v${d.version}:full`, to: uniq([d.architect_email]), cc: [],
       what: 'Your architect / tech lead decision is needed',
       ask: 'The impact, investigation and design are ready. Approve, add or change context, or reject.' };
     case 'developer': return { key: `developer:v${d.version}`, to: uniq([d.developer_email ?? d.architect_email]),
@@ -86,6 +87,58 @@ function plan(d: Dive): { key: string; to: string[]; cc: string[]; what: string;
       what: 'The deep dive was rejected', ask: 'The reason is in the ticket\'s deep dive history.' };
     default: return null;
   }
+}
+
+interface Issue { kind: string; issue: string; evidence?: string; question?: string }
+interface Report {
+  ready?: boolean; blocking?: Issue[];
+  assessment?: { summary?: string; ambiguities?: string[]; missing_decisions?: string[];
+    acceptance_criteria_gaps?: string[]; questions?: string[]; definition_of_ready_score?: number | null };
+}
+const KIND: Record<string, string> = {
+  ambiguity: 'Ambiguity', missing_decision: 'Missing decision', acceptance_criteria_gap: 'Acceptance criteria gap',
+};
+
+/** The readiness analysis as email HTML: every blocking issue with its evidence and question. */
+function readinessHtml(r: Report | null, text: string): string {
+  if (!r) return text ? `<pre style="white-space:pre-wrap;font-family:Consolas,monospace;font-size:12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;padding:10px">${esc(text)}</pre>` : '';
+  const a = r.assessment ?? {};
+  const blocking = r.blocking ?? [];
+  const rows = blocking.map((b, i) => `
+    <tr><td style="vertical-align:top;padding:10px 8px;border-top:1px solid #e2e8f0;font-weight:700;color:#b45309">${i + 1}</td>
+    <td style="padding:10px 8px;border-top:1px solid #e2e8f0">
+      <div style="font-size:11px;font-weight:700;color:#b45309;text-transform:uppercase;letter-spacing:.03em">${esc(KIND[b.kind] ?? b.kind)}</div>
+      <div style="margin:3px 0">${esc(b.issue)}</div>
+      <div style="font-size:12px;color:#64748b">${b.evidence === 'absent' ? 'Not stated in the ticket.' : b.evidence ? `From the ticket: “${esc(b.evidence)}”` : ''}</div>
+      ${b.question ? `<div style="margin-top:6px;padding:6px 8px;background:#fffbeb;border-left:3px solid #f59e0b"><b>Question:</b> ${esc(b.question)}</div>` : ''}
+    </td></tr>`).join('');
+  const shown = new Set(blocking.map((b) => b.issue.trim()));
+  const list = (title: string, all?: string[]) => { const xs = (all ?? []).filter((x) => !shown.has(x.trim())); return xs.length
+    ? `<p style="margin:14px 0 4px;font-weight:700">${title}</p><ul style="margin:0;padding-left:18px">${xs.map((x) => `<li style="margin:2px 0">${esc(x)}</li>`).join('')}</ul>` : ''; };
+  const score = a.definition_of_ready_score;
+  return `
+    <p style="margin:10px 0"><span style="display:inline-block;padding:3px 10px;border-radius:999px;font-weight:700;font-size:12px;${r.ready ? 'background:#dcfce7;color:#166534' : 'background:#fef3c7;color:#92400e'}">${r.ready ? 'READY' : 'NOT READY'}</span>
+      <span style="color:#475569;font-size:13px">&nbsp;${blocking.length} blocking issue${blocking.length === 1 ? '' : 's'}${score != null ? ` · score ${score}/100` : ''}</span></p>
+    ${a.summary ? `<p style="margin:8px 0"><b>Summary:</b> ${esc(a.summary)}</p>` : ''}
+    ${blocking.length ? `<p style="margin:14px 0 4px;font-weight:700">Blocking issues: answer these to make the incident ready</p>
+      <table style="border-collapse:collapse;width:100%;font-size:13px">${rows}</table>` : '<p>No blocking issues.</p>'}
+    ${list('Other ambiguities', a.ambiguities)}${list('Other missing decisions', a.missing_decisions)}
+    ${list('Acceptance criteria gaps', a.acceptance_criteria_gaps)}`;
+}
+
+/** A design or hand-off write-up (markdown) as simple email HTML. */
+function mdHtml(md: string): string {
+  const inline = (s: string) => esc(s).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/`([^`]+)`/g, '<code>$1</code>');
+  const out: string[] = []; let inList = false;
+  for (const line of md.split('\n')) {
+    const h = line.match(/^(#{1,4})\s+(.*)/); const li = line.match(/^\s*[-*]\s+(.*)/);
+    if (!li && inList) { out.push('</ul>'); inList = false; }
+    if (h) out.push(`<p style="margin:14px 0 4px;font-weight:700;font-size:${h[1].length <= 2 ? 15 : 14}px">${inline(h[2])}</p>`);
+    else if (li) { if (!inList) { out.push('<ul style="margin:0;padding-left:18px">'); inList = true; } out.push(`<li>${inline(li[1])}</li>`); }
+    else if (line.trim()) out.push(`<p style="margin:4px 0">${inline(line)}</p>`);
+  }
+  if (inList) out.push('</ul>');
+  return out.join('\n');
 }
 
 Deno.serve(async (req) => {
@@ -113,12 +166,23 @@ Deno.serve(async (req) => {
 
     const { data: t } = await db.from('tickets').select('ticket_number, subject, account').eq('id', d.ticket_id).single();
     const subject = `#${t?.ticket_number ?? ''} ${p.what}: ${t?.subject ?? ''}`.slice(0, 250);
-    const html = `<div style="font-family:Segoe UI,Arial,sans-serif;font-size:14px;color:#1a1f2b">
-      <p><b>${esc(p.what)}</b></p>
-      <p>Ticket #${esc(t?.ticket_number)} · ${esc(t?.account)}<br>${esc(t?.subject)}</p>
+    let detail = '';
+    if (d.stage === 'ba_gate') {
+      const { data: ev } = await db.from('ticket_code_dive_events').select('body_md, data')
+        .eq('dive_id', dive_id).eq('kind', 'readiness').order('created_at', { ascending: false }).limit(1);
+      detail = readinessHtml((ev?.[0]?.data?.report as Report) ?? null, ev?.[0]?.body_md ?? '');
+    } else if (['architect_gate', 'developer'].includes(d.stage) && d.result_md) {
+      detail = mdHtml(d.result_md);
+    }
+    const link = `${APP_URL}/concierge?ticket=${encodeURIComponent(d.ticket_id)}`;
+    const button = `<p style="margin:18px 0"><a href="${link}" style="display:inline-block;padding:10px 16px;background:#6d28d9;color:#fff;text-decoration:none;font-weight:600;border-radius:8px;font-size:13px">Open ticket #${esc(t?.ticket_number)} to decide →</a></p>`;
+    const html = `<div style="font-family:Segoe UI,Arial,sans-serif;font-size:14px;line-height:1.5;color:#1a1f2b;max-width:720px">
+      <p style="font-size:16px;margin:0 0 4px"><b>${esc(p.what)}</b></p>
+      <p style="margin:0 0 8px;color:#475569">Ticket #${esc(t?.ticket_number)} · ${esc(t?.account)} · ${esc(t?.subject)}</p>
       <p>${p.ask}</p>
-      <p><a href="${APP_URL}/concierge">Open Concierge</a>, then ticket #${esc(t?.ticket_number)}, section <i>Deep Dive from code</i>.</p>
-      <p style="color:#6b7280;font-size:12px">Sent by the Delivery Cockpit because you are named on this deep dive.</p></div>`;
+      ${detail ? button + detail : ''}
+      ${button}
+      <p style="color:#6b7280;font-size:12px;border-top:1px solid #e2e8f0;padding-top:10px">Sent by the Delivery Cockpit because you are named on this deep dive. Decisions are made on the ticket, by the person assigned to each gate.</p></div>`;
     await sendMail(await graphToken(), p.to, p.cc, subject, html);
     await db.from('ticket_code_dive_events').insert({
       dive_id, version: d.version, kind: 'report', actor_type: 'system', actor: SENDER, role: 'worker',

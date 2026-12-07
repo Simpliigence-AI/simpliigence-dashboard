@@ -91,6 +91,10 @@ class Db:
             "actor_type": actor_type, "actor": actor or (MODEL if actor_type == "ai" else WORKER_USER),
             "role": role, "body_md": body, "data": data or {}}, {"Prefer": "return=minimal"})
 
+    def patch_event(self, event_id: str, data: dict) -> None:
+        self._call("PATCH", f"/rest/v1/ticket_code_dive_events?id=eq.{event_id}", {"data": data},
+                   {"Prefer": "return=minimal"})
+
     def events(self, dive_id: str) -> list[dict]:
         return self._call("GET", f"/rest/v1/ticket_code_dive_events?dive_id=eq.{dive_id}&order=created_at")
 
@@ -370,6 +374,33 @@ def code_check(db: Db, dive: dict) -> Path:
 # --- steps --------------------------------------------------------------------------------
 
 
+def readiness_report(out: str) -> dict | None:
+    """The engine's readiness report as data (each blocking issue, its evidence and question), read
+    from the report file it names in its output, so the panel and the email can list them. None if
+    it cannot be read: the printed text is still kept."""
+    m = re.search(r"^Report: (.+\.json)\s*$", out or "", re.M)
+    if not m:
+        return None
+    path = Path(m.group(1).strip()).resolve()
+    if not path.is_relative_to(ADLC_HOME.resolve()) or not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def backfill_reports(db: Db) -> None:
+    """Readiness results written before reports were kept as data get theirs added once."""
+    for row in db._call("GET", "/rest/v1/ticket_code_dives?select=*&stage=eq.ba_gate&adlc_run_id=not.is.null"):
+        ev = next((e for e in reversed(db.events(row["id"])) if e["kind"] == "readiness"), None)
+        if ev and not (ev.get("data") or {}).get("report"):
+            report = readiness_report(ev.get("body_md") or "")
+            if report:
+                db.patch_event(ev["id"], {**(ev.get("data") or {}), "report": report})
+                log(f"readiness report added to {row['id'][:8]}")
+
+
 def readiness_step(db: Db, dive: dict, ticket: dict, run_id: str | None, rerun_note: str | None = None):
     contexts = [e for e in db.events(dive["id"]) if e["kind"] == "context" and e.get("role") in ("ba", "architect")]
     ext = write_story(dive, ticket, contexts)
@@ -389,7 +420,8 @@ def readiness_step(db: Db, dive: dict, ticket: dict, run_id: str | None, rerun_n
     verdict = re.search(r"^(READY|NOT READY).*$", out, re.M)
     gate = gate_of(out)
     db.event(dive, "readiness", "ai", out[:20000], {"gate": gate, "seconds": round(took, 1),
-                                                    "verdict": verdict.group(0) if verdict else None})
+                                                    "verdict": verdict.group(0) if verdict else None,
+                                                    "report": readiness_report(out)})
     db.update(dive["id"], {"adlc_run_id": run_id, "stage": "ba_gate", "pending_action": None,
                            "readiness_verdict": verdict.group(0) if verdict else None,
                            "progress": None, "error": None, "cost_usd": spent(run_id) if run_id else None})
@@ -504,6 +536,10 @@ def main() -> None:
     db = Db()
     ensure_engine_home()
     log("ADLC deep dive worker ready")
+    try:
+        backfill_reports(db)
+    except Exception as e:
+        log(f"readiness report backfill failed: {e}")
     try:  # catch up: anyone a deep dive is waiting for, who has not had an email yet
         for row in db.waiting():
             db.notify(row["id"])

@@ -5,6 +5,8 @@ import { Button } from '../../components/ui/Button';
 import { Input, Select, Textarea } from '../../components/ui/Input';
 import { useAuthStore } from '../../store/useAuthStore';
 import type { ConciergeAttachment } from '../../store/useConciergeStore';
+import { ReadinessReview } from './ReadinessReview';
+import { parseReadinessText, type ReadinessData } from './readinessReport';
 import {
   Code2, Loader2, Check, X, MessageSquarePlus, PencilLine, ChevronDown, ChevronUp, Bot, User, Cog,
   RotateCcw, ShieldCheck, AlertTriangle,
@@ -196,8 +198,10 @@ export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachm
           )}
 
           {!running && !dive.error && dive.stage === 'ba_gate' && (
-            <GateCard title="BA: incident accepted" role="ba" owner={dive.ba_email} me={me} busy={busy}
-              summary={<Readiness ev={latest('readiness')} verdict={dive.readiness_verdict} />}
+            <ReadinessReview key={`${dive.id}:${dive.version}:${latest('readiness')?.id ?? ''}`}
+              report={readinessOf(latest('readiness'))} diveId={dive.id} version={dive.version}
+              owner={dive.ba_email} me={me} busy={busy}
+              priorContext={events.filter((e) => e.kind === 'context' && e.role === 'ba' && e.body_md).map((e) => e.body_md as string)}
               onDecide={(approve, note) => call('code_dive_decide', { p_dive_id: dive.id, p_approve: approve, p_note: note })}
               onContext={(text, replace) => call('code_dive_add_context', { p_dive_id: dive.id, p_text: text, p_replace: replace })} />
           )}
@@ -396,20 +400,10 @@ function CodeSource({ dive }: { dive: Dive }) {
   );
 }
 
-function Readiness({ ev, verdict }: { ev?: DiveEvent; verdict: string | null }) {
-  const [open, setOpen] = useState(false);
-  if (!ev) return null;
-  const held = (verdict ?? '').startsWith('NOT READY');
-  return (
-    <div className="text-xs">
-      <div className={`font-medium ${held ? 'text-amber-800' : 'text-emerald-800'}`}>Readiness: {verdict ?? '—'}</div>
-      {held && <p className="mt-0.5 text-muted">Add context to answer the questions, or approve anyway (the engine records it as an override).</p>}
-      <button type="button" className="mt-1 text-violet-900 underline" onClick={() => setOpen((v) => !v)}>
-        {open ? 'Hide the readiness analysis' : 'Show the readiness analysis'}
-      </button>
-      {open && <pre className="mt-1 max-h-80 overflow-auto whitespace-pre-wrap rounded bg-surface-2 p-2 text-[11px] text-ink">{ev.body_md}</pre>}
-    </div>
-  );
+/** The readiness report kept with the event, or read from its printed text. */
+function readinessOf(ev?: DiveEvent): ReadinessData {
+  const r = ev?.data?.report as ReadinessData | null | undefined;
+  return r ?? parseReadinessText(ev?.body_md ?? '');
 }
 
 function GateCard({ title, role, owner, me, busy, summary, onDecide, onContext }: {

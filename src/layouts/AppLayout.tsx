@@ -1,6 +1,6 @@
 import { useState, useEffect, Suspense } from 'react';
 import { Outlet, useLocation, Navigate } from 'react-router-dom';
-import { Menu } from 'lucide-react';
+import { Menu, PanelLeftOpen } from 'lucide-react';
 import { Sidebar } from './Sidebar';
 import { DemoBanner } from '../components/DemoBanner';
 import { RouteTracker } from '../components/RouteTracker';
@@ -15,6 +15,7 @@ import { useSidebarWidth } from '../hooks/useSidebarWidth';
 const EMPLOYEE_ALLOWED_PATHS = new Set<string>(['/my-time', '/leave', '/concierge']);
 
 const SIDEBAR_KEY = 'sidebar-collapsed';
+const SIDEBAR_HIDDEN_KEY = 'sidebar-hidden';
 
 /**
  * Responsive shell.
@@ -50,6 +51,25 @@ export default function AppLayout() {
     try { return localStorage.getItem(SIDEBAR_KEY) === 'true'; } catch { return false; }
   });
   const [mobileOpen, setMobileOpen] = useState(false);
+  /** Desktop: the menu slid fully away, for more room. Ctrl/⌘+B toggles it. */
+  const [hidden, setHidden] = useState(() => {
+    try { return localStorage.getItem(SIDEBAR_HIDDEN_KEY) === 'true'; } catch { return false; }
+  });
+  useEffect(() => {
+    try { localStorage.setItem(SIDEBAR_HIDDEN_KEY, String(hidden)); } catch { /* ignore */ }
+  }, [hidden]);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'b') {
+        const t = e.target as HTMLElement | null;
+        if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
+        e.preventDefault();
+        setHidden((h) => !h);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
   const sidebarWidth = useSidebarWidth();
   const location = useLocation();
   const role = useAuthStore((s) => s.currentUser?.role);
@@ -99,9 +119,11 @@ export default function AppLayout() {
         mobileOpen={mobileOpen}
         onMobileClose={() => setMobileOpen(false)}
         resize={sidebarWidth}
+        hidden={hidden}
+        onHide={() => setHidden(true)}
       />
 
-      <main className={`flex-1 min-w-0 ml-0 ${collapsed ? 'md:ml-[76px]' : 'md:ml-[var(--sidebar-w)]'} ${sidebarWidth.resizing ? '' : 'transition-[margin] duration-300 ease-in-out'}`}>
+      <main className={`flex-1 min-w-0 ml-0 ${hidden ? 'md:ml-0' : collapsed ? 'md:ml-[76px]' : 'md:ml-[var(--sidebar-w)]'} ${sidebarWidth.resizing ? '' : 'transition-[margin] duration-300 ease-in-out'}`}>
         <DemoBanner />
 
         {/* Mobile hamburger — overlays the content area, only visible on <md */}
@@ -114,7 +136,20 @@ export default function AppLayout() {
           <Menu size={18} />
         </button>
 
-        <div className="p-4 pt-16 md:p-6 md:pt-6 lg:p-8 bg-surface min-h-screen">
+        {/* Desktop: bring the hidden menu back */}
+        {hidden && (
+          <button
+            type="button"
+            onClick={() => setHidden(false)}
+            title="Show the menu (Ctrl/⌘+B)"
+            className="hidden md:inline-flex fixed top-3 left-3 z-20 items-center justify-center w-10 h-10 rounded-lg bg-surface shadow-md border border-line text-ink/80 hover:bg-surface-2/70"
+            aria-label="Show menu"
+          >
+            <PanelLeftOpen size={18} />
+          </button>
+        )}
+
+        <div className={`p-4 pt-16 md:p-6 md:pt-6 lg:p-8 bg-surface min-h-screen ${hidden ? 'md:pl-16 lg:pl-16' : ''}`}>
           {gateOnAuth ? (
             <div className="text-sm text-muted/70 text-center py-20">Checking permissions…</div>
           ) : isEmployeeBlocked ? (

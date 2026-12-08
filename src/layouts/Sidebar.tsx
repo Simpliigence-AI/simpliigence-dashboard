@@ -20,7 +20,7 @@ import { createPortal } from 'react-dom';
 import { NavLink, useLocation } from 'react-router-dom';
 import {
   Settings, Zap, PanelLeftClose, PanelLeftOpen, ChevronDown, LogOut, ExternalLink,
-  Sun, Moon, SunMoon, Eye, EyeOff, Search,
+  Sun, Moon, SunMoon, Eye, EyeOff, Search, ChevronsLeft,
 } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import { signOut } from '../lib/auth';
@@ -41,9 +41,12 @@ interface SidebarProps {
   onMobileClose?: () => void;
   /** Desktop width + resize controls (from useSidebarWidth). Without it the handle is hidden. */
   resize?: SidebarWidth;
+  /** Desktop: slid fully out of view (brought back by the menu button or Ctrl/⌘+B). */
+  hidden?: boolean;
+  onHide?: () => void;
 }
 
-export function Sidebar({ collapsed, onToggle, mobileOpen = false, onMobileClose, resize }: SidebarProps) {
+export function Sidebar({ collapsed, onToggle, mobileOpen = false, onMobileClose, resize, hidden = false, onHide }: SidebarProps) {
   const [email, setEmail] = useState<string | null>(null);
   /** "Effectively collapsed" — icon rail on desktop only; the mobile drawer is always full. */
   const eff = collapsed && !mobileOpen;
@@ -100,7 +103,7 @@ export function Sidebar({ collapsed, onToggle, mobileOpen = false, onMobileClose
         ${resize?.resizing ? '' : 'transition-all duration-300 ease-in-out'}
         ${collapsed ? 'md:w-[76px]' : resize ? 'md:w-[var(--sidebar-w)]' : 'md:w-72'}
         ${mobileOpen ? 'translate-x-0' : '-translate-x-full'}
-        md:translate-x-0
+        ${hidden ? 'md:-translate-x-full' : 'md:translate-x-0'}
         w-72
       `}
     >
@@ -224,9 +227,14 @@ export function Sidebar({ collapsed, onToggle, mobileOpen = false, onMobileClose
             <IconButton title={`Sign out (${email})`} onClick={() => signOut()}><LogOut size={16} /></IconButton>
           )}
           <span className={`hidden md:inline-flex ${eff ? '' : 'md:ml-auto'}`}>
-            <IconButton title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'} onClick={onToggle}>
+            <IconButton title={collapsed ? 'Expand sidebar' : 'Collapse to icons'} onClick={onToggle}>
               {collapsed ? <PanelLeftOpen size={17} /> : <PanelLeftClose size={17} />}
             </IconButton>
+            {onHide && (
+              <IconButton title={`Hide the menu (${isMac ? '⌘' : 'Ctrl+'}B)`} onClick={onHide}>
+                <ChevronsLeft size={17} />
+              </IconButton>
+            )}
           </span>
         </div>
       </div>

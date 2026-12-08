@@ -173,7 +173,7 @@ export function TicketDrawer({ ticket, onClose }: Props) {
   const isResolved = ticket.status === 'Resolved' || ticket.status === 'Closed';
 
   return (
-    <Drawer open={true} onClose={onClose} title={`#${ticket.ticketNumber} — ${ticket.subject}`} width="max-w-3xl">
+    <Drawer open={true} onClose={onClose} title={`#${ticket.ticketNumber} — ${ticket.subject}`} width="max-w-3xl" maximizeKey="concierge-ticket">
       <div className="space-y-6">
         {/* Header meta */}
         <div className="flex flex-wrap items-center gap-2 text-xs text-muted">

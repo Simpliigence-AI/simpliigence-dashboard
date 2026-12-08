@@ -496,6 +496,13 @@ def handle(db: Db, dive: dict) -> None:
     ticket = db.ticket(dive["ticket_id"])
     note = (dive.get("action_payload") or {}).get("text")
     log(f"{dive['id'][:8]} #{ticket['ticket_number']}: {action}")
+    if action != "start" and dive.get("adlc_run_id"):
+        # Owners can be changed on the ticket at any time: the engine must know the current ones
+        # before they act, or it refuses their decision.
+        customer = customer_of(ticket.get("account"))
+        for who, personas in ((dive.get("ba_email"), "ba"), (dive.get("architect_email"), "architect,qa")):
+            if who:
+                ensure_persona(customer, who, personas)
     if action == "start":
         db.update(dive["id"], {"stage": "code_check", "progress": "Fetching and comparing the code"})
         customer = customer_of(ticket.get("account"))

@@ -18,8 +18,9 @@ import { FixReviewPanel } from './FixReviewPanel';
 import { OrgDeepDivePanel } from './OrgDeepDivePanel';
 import { CodeDeepDivePanel } from './CodeDeepDivePanel';
 import { TicketSection } from './TicketSection';
+import { AuditTrail } from './AuditTrail';
 import { setAllSections } from './sectionControls';
-import { Clock, Mail, StickyNote, Check, RotateCcw, Trash2, Loader2, Paperclip, Download, UploadCloud, SlidersHorizontal, FileText, CheckCircle2, MessagesSquare } from 'lucide-react';
+import { Clock, Mail, StickyNote, Check, RotateCcw, Trash2, Loader2, Paperclip, Download, UploadCloud, SlidersHorizontal, FileText, CheckCircle2, MessagesSquare, History } from 'lucide-react';
 
 interface Props {
   ticket: ConciergeTicket;
@@ -440,6 +441,12 @@ export function TicketDrawer({ ticket, onClose }: Props) {
               })}
             </ul>
           )}
+        </TicketSection>
+
+        {/* Audit trail — everything done on the ticket, by a person, an AI agent, the client or the system */}
+        <TicketSection id="audit-trail" title="Audit trail" icon={<History size={14} />}
+          windowTitle={`#${ticket.ticketNumber} · Audit trail`}>
+          <AuditTrail key={`audit-${ticket.id}`} ticketId={ticket.id} ticketNumber={ticket.ticketNumber} />
         </TicketSection>
 
         {/* Internal note composer */}

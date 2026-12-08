@@ -19,7 +19,8 @@ import { OrgDeepDivePanel } from './OrgDeepDivePanel';
 import { CodeDeepDivePanel } from './CodeDeepDivePanel';
 import { TicketSection } from './TicketSection';
 import { AuditTrail } from './AuditTrail';
-import { setAllSections } from './sectionControls';
+import { setAllSections, openSection } from './sectionControls';
+import { IncidentProgress } from './IncidentProgress';
 import { Clock, Mail, StickyNote, Check, RotateCcw, Trash2, Loader2, Paperclip, Download, UploadCloud, SlidersHorizontal, FileText, CheckCircle2, MessagesSquare, History } from 'lucide-react';
 
 interface Props {
@@ -194,9 +195,14 @@ export function TicketDrawer({ ticket, onClose }: Props) {
           </span>
         </div>
 
+        {/* Two columns when the ticket is wide (maximized): the work on the left, the ticket's
+          * fields, progress, hours and resolution on the right. Narrow: the rail comes first. */}
+        <div className="@container">
+        <div className="space-y-6 @5xl:grid @5xl:grid-cols-[minmax(0,1fr)_340px] @5xl:grid-rows-[auto_1fr] @5xl:items-start @5xl:gap-6 @5xl:space-y-0">
+        <aside className="space-y-4 @5xl:col-start-2 @5xl:row-start-1">
         {/* Editable fields grid */}
         <TicketSection id="details" title="Details" icon={<SlidersHorizontal size={14} />} windowTitle={`#${ticket.ticketNumber} · Details`}>
-        <section className="grid grid-cols-2 gap-4">
+        <section className="grid grid-cols-2 gap-4 @5xl:grid-cols-1">
           <Select label="Assignee" value={ticket.assigneeEmail ?? ''}
             placeholder="— unassigned —"
             options={users.map((u) => ({ value: u.email, label: u.fullName || u.email }))}
@@ -278,6 +284,10 @@ export function TicketDrawer({ ticket, onClose }: Props) {
           </div>
         </section>
         </TicketSection>
+
+        </aside>
+        <div className="min-w-0 space-y-6 @5xl:col-start-1 @5xl:row-span-2 @5xl:row-start-1">
+
 
         {(firstInbound || ticket.description) && (
           <TicketSection id="description" title="Description" icon={<FileText size={14} />} windowTitle={`#${ticket.ticketNumber} · Description`}>
@@ -365,38 +375,6 @@ export function TicketDrawer({ ticket, onClose }: Props) {
           />
         </TicketSection>
 
-        {/* Time tracker */}
-        <TicketSection id="hours" title="Hours logged" icon={<Clock size={14} />} meta={`total ${ticket.hoursLogged.toFixed(1)}h`}
-          windowTitle={`#${ticket.ticketNumber} · Hours logged`}>
-        <div className="rounded-lg border border-line bg-surface p-4">
-          <div className="grid grid-cols-[80px_1fr_auto] gap-2 items-end">
-            <Input label="Hours" type="number" step="0.25" min="0" value={hoursInput} onChange={(e) => setHoursInput(e.target.value)} placeholder="1.5" />
-            <Input label="Notes" value={hoursNotes} onChange={(e) => setHoursNotes(e.target.value)} placeholder="What did you work on?" />
-            <Button
-              disabled={busy === 'hours' || !hoursInput}
-              onClick={async () => {
-                const h = Number(hoursInput);
-                if (!Number.isFinite(h) || h <= 0) return;
-                setBusy('hours');
-                await logHours(ticket.id, h, hoursNotes, currentUser?.email ?? 'unknown');
-                setHoursInput(''); setHoursNotes('');
-                setBusy(null);
-              }}
-            >Log</Button>
-          </div>
-          {entries.length > 0 && (
-            <ul className="mt-3 space-y-1 text-xs text-muted max-h-40 overflow-auto">
-              {entries.map((e) => (
-                <li key={e.id} className="flex gap-2">
-                  <span className="font-mono w-14">{e.hours.toFixed(2)}h</span>
-                  <span className="flex-1 truncate">{e.notes || <em className="text-muted/70">no notes</em>}</span>
-                  <span className="text-muted/70">{e.userEmail} · {fmt(e.loggedAt)}</span>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-        </TicketSection>
 
         {/* Timeline */}
         <TicketSection id="timeline" title="Timeline" icon={<MessagesSquare size={14} />}
@@ -469,8 +447,44 @@ export function TicketDrawer({ ticket, onClose }: Props) {
         </div>
         </TicketSection>
 
+        </div>
+        <aside className="space-y-4 @5xl:col-start-2 @5xl:row-start-2">
+        <IncidentProgress ticketId={ticket.id} status={ticket.status} />
+        {/* Time tracker */}
+        <TicketSection id="hours" title="Hours logged" icon={<Clock size={14} />} meta={`total ${ticket.hoursLogged.toFixed(1)}h`}
+          windowTitle={`#${ticket.ticketNumber} · Hours logged`}>
+        <div className="rounded-lg border border-line bg-surface p-4">
+          <div className="grid grid-cols-[80px_1fr_auto] gap-2 items-end">
+            <Input label="Hours" type="number" step="0.25" min="0" value={hoursInput} onChange={(e) => setHoursInput(e.target.value)} placeholder="1.5" />
+            <Input label="Notes" value={hoursNotes} onChange={(e) => setHoursNotes(e.target.value)} placeholder="What did you work on?" />
+            <Button
+              disabled={busy === 'hours' || !hoursInput}
+              onClick={async () => {
+                const h = Number(hoursInput);
+                if (!Number.isFinite(h) || h <= 0) return;
+                setBusy('hours');
+                await logHours(ticket.id, h, hoursNotes, currentUser?.email ?? 'unknown');
+                setHoursInput(''); setHoursNotes('');
+                setBusy(null);
+              }}
+            >Log</Button>
+          </div>
+          {entries.length > 0 && (
+            <ul className="mt-3 space-y-1 text-xs text-muted max-h-40 overflow-auto">
+              {entries.map((e) => (
+                <li key={e.id} className="flex gap-2">
+                  <span className="font-mono w-14">{e.hours.toFixed(2)}h</span>
+                  <span className="flex-1 truncate">{e.notes || <em className="text-muted/70">no notes</em>}</span>
+                  <span className="text-muted/70">{e.userEmail} · {fmt(e.loggedAt)}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+        </TicketSection>
+
         {/* Resolve / reopen */}
-        <section className="pt-2 border-t border-line">
+        <section id="ts-resolve" className="rounded-lg border border-line bg-surface p-4">
           {isResolved ? (
             <div className="flex items-center justify-between">
               <div className="text-sm text-emerald-700">
@@ -531,6 +545,17 @@ export function TicketDrawer({ ticket, onClose }: Props) {
             </button>
           </div>
         </section>
+
+        </aside>
+        </div>
+        </div>
+        {/* Quick actions stay at the bottom of the ticket while you scroll */}
+        <div className="sticky bottom-0 z-10 -mx-1 flex flex-wrap items-center gap-2 border-t border-line bg-surface/95 px-1 py-3 backdrop-blur">
+          <Button size="sm" variant="secondary" onClick={() => openSection('internal-note')}><StickyNote size={13} /> Internal note</Button>
+          <Button size="sm" variant="secondary" onClick={() => openSection('hours')}><Clock size={13} /> Log hours</Button>
+          <Button size="sm" variant="secondary" onClick={() => openSection('audit-trail')}><History size={13} /> Audit trail</Button>
+          {!isResolved && <Button size="sm" className="ml-auto" onClick={() => { setShowResolve(true); document.getElementById('ts-resolve')?.scrollIntoView({ behavior: 'smooth', block: 'center' }); }}><Check size={13} /> Resolve</Button>}
+        </div>
       </div>
     </Drawer>
   );

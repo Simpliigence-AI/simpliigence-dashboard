@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { ChevronDown, ChevronRight, ExternalLink, PanelLeftClose } from 'lucide-react';
-import { SECTIONS_EVENT, SectionContext, useSectionControls, type SectionControls } from './sectionControls';
+import { OPEN_SECTION_EVENT, SECTIONS_EVENT, SectionContext, useSectionControls, type SectionControls } from './sectionControls';
 
 /**
  * One section of the ticket drawer that can be collapsed or opened in its own browser window.
@@ -91,9 +91,11 @@ export function TicketSection({ id, title, icon, meta, windowTitle, framed = fal
 
   useEffect(() => {
     const on = (e: Event) => setStored(!!(e as CustomEvent<{ collapsed: boolean }>).detail?.collapsed);
+    const one = (e: Event) => { if ((e as CustomEvent<{ id: string }>).detail?.id === id) setStored(false); };
     window.addEventListener(SECTIONS_EVENT, on);
-    return () => window.removeEventListener(SECTIONS_EVENT, on);
-  }, [setStored]);
+    window.addEventListener(OPEN_SECTION_EVENT, one);
+    return () => { window.removeEventListener(SECTIONS_EVENT, on); window.removeEventListener(OPEN_SECTION_EVENT, one); };
+  }, [setStored, id]);
 
   const dock = useCallback(() => {
     const p = popRef.current;
@@ -161,7 +163,7 @@ export function TicketSection({ id, title, icon, meta, windowTitle, framed = fal
 
   return (
     <SectionContext.Provider value={ctx}>
-      <div className={className}>
+      <div id={`ts-${id}`} className={`scroll-mt-4 ${className}`}>
         {blocked && (
           <div className="mb-1 text-xs text-amber-700">The browser blocked the new window. Allow pop-ups for this site, then try again.</div>
         )}

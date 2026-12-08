@@ -17,3 +17,10 @@ export const SECTIONS_EVENT = 'ticket-sections:set';
 export function setAllSections(collapsed: boolean) {
   window.dispatchEvent(new CustomEvent(SECTIONS_EVENT, { detail: { collapsed } }));
 }
+
+/** Expand one section of the open ticket and scroll it into view. */
+export const OPEN_SECTION_EVENT = 'ticket-sections:open';
+export function openSection(id: string) {
+  window.dispatchEvent(new CustomEvent(OPEN_SECTION_EVENT, { detail: { id } }));
+  window.setTimeout(() => document.getElementById(`ts-${id}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 60);
+}

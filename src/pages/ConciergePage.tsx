@@ -53,7 +53,6 @@ import {
   STANDARD_FEATURE_CATALOG,
 } from '../types/concierge';
 import { isTicketOpen, isTicketStatus } from '../lib/ticketStatus';
-import { PageHeader } from '../components/shared/PageHeader';
 import { Card, StatCard, Badge, Button, EmptyState, Drawer } from '../components/ui';
 
 /* Native form controls — the shared Input/Select/Textarea wrappers add labels
@@ -71,7 +70,6 @@ import {
   Search,
   Headset,
   AlertTriangle,
-  Clock,
   ExternalLink,
   DollarSign,
   TrendingUp,
@@ -87,7 +85,8 @@ import {
   RefreshCw,
   Mail,
   ShieldOff,
-  } from 'lucide-react';
+    MoreHorizontal,
+} from 'lucide-react';
 
 /** Human-readable "last synced" chip. Handles null (never synced) + shows
  *  relative time under an hour, absolute time otherwise. */
@@ -997,6 +996,7 @@ export default function ConciergePage() {
   }, [tab, openTicketId]);
 
   const [showNewTicket, setShowNewTicket] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
   const [showIgnoredSenders, setShowIgnoredSenders] = useState(false);
   const [graphSetupBusy, setGraphSetupBusy] = useState(false);
   const [graphMsg, setGraphMsg] = useState<string | null>(null);
@@ -1296,87 +1296,101 @@ export default function ConciergePage() {
 
   return (
     <div>
-      <PageHeader
-        eyebrow="Managed services"
-        tone="violet"
-        title="Concierge"
-        subtitle="360° view of managed-services accounts — contracts, functionality, tickets, billing"
-        action={
-          <div className="flex items-center gap-3 flex-wrap justify-end">
-            <div className="flex items-center gap-1.5 text-xs">
-              <Clock size={14} className={lastSyncOk ? 'text-muted/70' : 'text-red-500'} />
-              <span className={lastSyncOk ? 'text-muted' : 'text-red-600'}>
-                {formatFreshness(lastSynced)}
-              </span>
-              {!lastSyncOk && lastSyncError && (
-                <span
-                  className="text-red-500 cursor-help underline decoration-dotted"
-                  title={`${lastSyncError} — the list below is the last data that loaded successfully.`}
-                >(stale)</span>
-              )}
-            </div>
-            <button
-              type="button"
-              onClick={handleRefresh}
-              disabled={refreshing}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md border border-line bg-surface hover:bg-surface-2/70 disabled:opacity-50"
-              title="Pull the latest open/on-hold/escalated tickets from Zoho Desk"
-            >
-              {refreshing
-                ? <Loader2 size={12} className="animate-spin" />
-                : <RefreshCw size={12} />}
-              {refreshing ? 'Refreshing…' : 'Refresh tickets'}
-            </button>
-            {refreshMsg && (
-              <span className="text-[11px] text-muted italic">{refreshMsg}</span>
+      {/* Compact header: title, the two everyday actions, the rest in a menu. */}
+      <header className="mb-5 flex flex-wrap items-center gap-3">
+        <div className="min-w-0 mr-auto">
+          <h1 className="text-2xl font-bold tracking-tight text-ink">Concierge</h1>
+          <p className="text-sm text-muted">Managed-services accounts, tickets and billing</p>
+        </div>
+        {activeGraphSub && (
+          <span
+            className="hidden sm:inline-flex items-center gap-1.5 text-xs text-muted"
+            title={`Watching ${activeGraphSub.resource} — renews before ${new Date(activeGraphSub.expiresAt).toLocaleString()}`}
+          >
+            <span className="h-2 w-2 rounded-full bg-emerald-500" /> Email to tickets on
+          </span>
+        )}
+        <Button variant="secondary" onClick={() => setShowNewTicket(true)}>
+          <Plus size={14} /> New ticket
+        </Button>
+        {!employeeMode && (
+          <Button onClick={() => { setSeedName(undefined); setShowNewAccount(true); }}>
+            <Plus size={14} /> New account
+          </Button>
+        )}
+        <div className="relative">
+          <button
+            type="button"
+            onClick={() => setMoreOpen((v) => !v)}
+            aria-haspopup="menu"
+            aria-expanded={moreOpen}
+            aria-label="More actions"
+            className="relative inline-flex h-10 w-10 items-center justify-center rounded-lg border border-line bg-surface text-muted hover:bg-surface-2 hover:text-ink"
+          >
+            <MoreHorizontal size={18} />
+            {(!activeGraphSub || (!lastSyncOk && lastSynced)) && (
+              <span className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-amber-500" aria-hidden="true" />
             )}
-            {activeGraphSub ? (
-              <span
-                className="inline-flex items-center gap-1.5 px-2 py-1 text-[11px] font-medium rounded border border-emerald-200 bg-emerald-50 text-emerald-700"
-                title={`Watching ${activeGraphSub.resource} — renews before ${new Date(activeGraphSub.expiresAt).toLocaleString()}`}
-              >
-                <Mail size={11} /> Email → tickets active
-              </span>
-            ) : (
-              <button
-                type="button"
-                onClick={handleGraphSetup}
-                disabled={graphSetupBusy}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md border border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100 disabled:opacity-50"
-                title="Set up Microsoft Graph subscription to auto-create tickets from sfconsulting@simpliigence.com"
-              >
-                {graphSetupBusy ? <Loader2 size={12} className="animate-spin" /> : <Mail size={12} />}
-                {graphSetupBusy ? 'Setting up…' : 'Enable email → tickets'}
-              </button>
-            )}
-            {graphMsg && <span className="text-[11px] text-muted italic">{graphMsg}</span>}
-            {!employeeMode && (
-              <button
-                type="button"
-                onClick={() => setShowIgnoredSenders(true)}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-md border border-line text-muted hover:border-rose-300 hover:text-rose-700 bg-surface"
-                title="Manage ignored email senders — noise blocklist for auto-ticket creation"
-              >
-                <ShieldOff size={12} /> Ignored senders
-              </button>
-            )}
-            <Button variant="secondary" onClick={() => setShowNewTicket(true)}>
-              <Plus size={14} /> New ticket
-            </Button>
-            {!employeeMode && (
-              <Button onClick={() => { setSeedName(undefined); setShowNewAccount(true); }}>
-                <Plus size={14} /> New account
-              </Button>
-            )}
-          </div>
-        }
-      />
+          </button>
+          {moreOpen && (
+            <>
+              <div className="fixed inset-0 z-20" onClick={() => setMoreOpen(false)} aria-hidden="true" />
+              <div role="menu" className="absolute right-0 z-30 mt-2 w-72 rounded-xl border border-line bg-surface p-1.5 shadow-xl">
+                <button
+                  type="button" role="menuitem"
+                  onClick={() => { void handleRefresh(); }}
+                  disabled={refreshing}
+                  className="flex w-full items-start gap-2.5 rounded-lg px-3 py-2 text-left text-sm hover:bg-surface-2 disabled:opacity-50"
+                >
+                  {refreshing ? <Loader2 size={15} className="mt-0.5 animate-spin" /> : <RefreshCw size={15} className="mt-0.5 text-muted" />}
+                  <span>
+                    <span className="block font-medium text-ink">{refreshing ? 'Refreshing…' : 'Refresh tickets'}</span>
+                    <span className={`block text-xs ${!lastSyncOk && lastSynced ? 'text-red-600' : 'text-muted'}`}>
+                      {lastSynced ? formatFreshness(lastSynced) : 'Pulls the latest open, on-hold and escalated tickets'}
+                      {!lastSyncOk && lastSyncError && lastSynced ? ' (the list shows the last data that loaded)' : ''}
+                    </span>
+                    {refreshMsg && <span className="block text-xs italic text-muted">{refreshMsg}</span>}
+                  </span>
+                </button>
+                {!activeGraphSub && (
+                  <button
+                    type="button" role="menuitem"
+                    onClick={() => { void handleGraphSetup(); }}
+                    disabled={graphSetupBusy}
+                    className="flex w-full items-start gap-2.5 rounded-lg px-3 py-2 text-left text-sm hover:bg-surface-2 disabled:opacity-50"
+                  >
+                    {graphSetupBusy ? <Loader2 size={15} className="mt-0.5 animate-spin" /> : <Mail size={15} className="mt-0.5 text-amber-600" />}
+                    <span>
+                      <span className="block font-medium text-ink">{graphSetupBusy ? 'Setting up…' : 'Turn on email to tickets'}</span>
+                      <span className="block text-xs text-muted">Creates tickets from sfconsulting@simpliigence.com</span>
+                      {graphMsg && <span className="block text-xs italic text-muted">{graphMsg}</span>}
+                    </span>
+                  </button>
+                )}
+                {!employeeMode && (
+                  <button
+                    type="button" role="menuitem"
+                    onClick={() => { setMoreOpen(false); setShowIgnoredSenders(true); }}
+                    className="flex w-full items-start gap-2.5 rounded-lg px-3 py-2 text-left text-sm hover:bg-surface-2"
+                  >
+                    <ShieldOff size={15} className="mt-0.5 text-muted" />
+                    <span>
+                      <span className="block font-medium text-ink">Ignored senders</span>
+                      <span className="block text-xs text-muted">Emails that never become tickets</span>
+                    </span>
+                  </button>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+      </header>
 
       {/* AI query bar — hidden for employees (tickets-only view). */}
       {!employeeMode && (tab === 'home' || tab === 'overview') && <ConciergeAskAI />}
 
-      {/* Stat cards — Home and Accounts only; the other tabs have their own numbers. */}
-      {!employeeMode && (tab === 'home' || tab === 'overview') && (
+      {/* Stat cards — Accounts only; Home has its own row of numbers. */}
+      {!employeeMode && tab === 'overview' && (
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4 mb-6">
         <StatCard label="Accounts" value={stats.accountCount} icon={<Building2 size={20} />} />
         <StatCard label="MRR" value={fmtUSD(stats.mrr, { compact: true })} subtitle="Active retainers" icon={<DollarSign size={20} />} />

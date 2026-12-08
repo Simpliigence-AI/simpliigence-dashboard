@@ -37,6 +37,7 @@ const SUGGESTED_PROMPTS = [
 ];
 
 export function ConciergeAskAI() {
+  const [showExamples, setShowExamples] = useState(false);
   const [question, setQuestion] = useState('');
   const [busy, setBusy] = useState(false);
   const [history, setHistory] = useState<QAEntry[]>([]);
@@ -113,39 +114,20 @@ export function ConciergeAskAI() {
   const latest = history[0];
 
   return (
-    <section className="mb-6 rounded-xl border border-purple-200 bg-gradient-to-br from-purple-50/60 via-white to-sky-50/50 p-4 shadow-sm">
-      <div className="flex items-center justify-between gap-2 mb-2">
-        <div className="flex items-center gap-2">
-          <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-purple-500 to-sky-500 text-white flex items-center justify-center shadow-sm">
-            <Sparkles size={14} />
-          </div>
-          <div>
-            <div className="text-sm font-bold text-ink">Ask the Concierge AI</div>
-            <div className="text-[11px] text-muted">Query across accounts, features, billing, tickets, AI profiles, and upsell backlog.</div>
-          </div>
-        </div>
-        {history.length > 0 && (
-          <button
-            type="button"
-            onClick={() => setHistory([])}
-            className="text-[11px] text-muted hover:text-rose-600 flex items-center gap-1"
-            title="Clear history"
-          >
-            <X size={11} /> clear
-          </button>
-        )}
-      </div>
-
+    <section className="mb-5 rounded-xl border border-line bg-surface p-3 shadow-sm">
       {/* Input row */}
       <div className="flex gap-2 items-start">
+        <div className="mt-1.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary" title="Ask the Concierge AI: accounts, features, billing, tickets, AI profiles and upsell backlog">
+          <Sparkles size={14} />
+        </div>
         <div className="flex-1 relative">
           <textarea
             value={question}
             onChange={(e) => setQuestion(e.target.value)}
-            placeholder={voiceActive ? 'Listening…' : 'Ask anything — e.g. "Which accounts have Sales Cloud but not Marketing Cloud?"'}
-            rows={2}
+            placeholder={voiceActive ? 'Listening…' : 'Ask the Concierge AI about accounts, tickets, billing or upsell'}
+            rows={1}
             disabled={busy}
-            className={`w-full px-3 py-2 pr-10 rounded-lg border text-sm resize-y bg-surface ${voiceActive ? 'border-rose-300 bg-rose-50/40' : 'border-line'} disabled:opacity-70`}
+            className={`w-full px-3 py-2 pr-10 rounded-lg border text-sm resize-none bg-surface ${voiceActive ? 'border-rose-300 bg-rose-50/40' : 'border-line'} disabled:opacity-70`}
             onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey) { e.preventDefault(); void ask(); } }}
           />
           {voiceSupported && (
@@ -172,16 +154,28 @@ export function ConciergeAskAI() {
           type="button"
           onClick={() => ask()}
           disabled={!question.trim() || busy}
-          className="px-4 py-2 rounded-lg bg-gradient-to-br from-purple-600 to-sky-600 hover:from-purple-700 hover:to-sky-700 text-white text-sm font-semibold flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed shadow-sm"
+          className="px-4 py-2 rounded-lg bg-primary hover:bg-primary-dark text-white text-sm font-semibold flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
         >
           {busy ? <Loader2 size={14} className="animate-spin" /> : <Send size={14} />}
           Ask
         </button>
       </div>
 
-      {/* Suggested prompts — only when empty */}
-      {history.length === 0 && !busy && (
-        <div className="mt-3 flex flex-wrap gap-1.5">
+      {/* Example questions: tucked away until asked for, so the bar stays one line */}
+      <div className="mt-1.5 flex items-center gap-3 pl-9 text-[11px]">
+        {history.length === 0 && !busy && (
+          <button type="button" onClick={() => setShowExamples((v) => !v)} className="font-medium text-primary hover:underline">
+            {showExamples ? 'Hide examples' : 'Show example questions'}
+          </button>
+        )}
+        {history.length > 0 && (
+          <button type="button" onClick={() => setHistory([])} className="flex items-center gap-1 text-muted hover:text-rose-600" title="Clear answers">
+            <X size={11} /> Clear answers
+          </button>
+        )}
+      </div>
+      {history.length === 0 && !busy && showExamples && (
+        <div className="mt-2 flex flex-wrap gap-1.5 pl-9">
           {SUGGESTED_PROMPTS.map((p) => (
             <button
               key={p}

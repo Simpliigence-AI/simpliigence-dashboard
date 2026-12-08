@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { SectionTools } from './TicketSection';
 import { supabase } from '../../lib/supabase';
 import { markdownToHtml, proseClass } from '../../lib/markdown';
 import { Button } from '../../components/ui/Button';
@@ -200,7 +201,8 @@ export function OrgDeepDivePanel({ ticketId, ticketNumber, accountName }: {
             <ShieldCheck size={11} /> Saved org: {saved.last_org_name ?? envLabel(saved.login_url)} · {saved.sf_username}
           </span>
         )}
-        <div className="ml-auto">
+        <div className="ml-auto flex items-center gap-2">
+          <SectionTools className="order-last" />
           {!formOpen && (
             <Button size="sm" disabled={busy} onClick={() => { setFormOpen(true); setError(null); }}>
               {busy ? <Loader2 size={14} className="animate-spin" /> : current ? <RotateCcw size={14} /> : <Cloud size={14} />}

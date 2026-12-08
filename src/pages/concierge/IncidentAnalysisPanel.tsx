@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { SectionTools } from './TicketSection';
 import { supabase } from '../../lib/supabase';
 import { markdownToHtml, proseClass } from '../../lib/markdown';
 import { Button } from '../../components/ui/Button';
@@ -115,6 +116,7 @@ export function IncidentAnalysisPanel({ ticketId, ticketNumber, onAcceptedChange
           <Sparkles size={16} /> ADLC Incident analysis
         </div>
         <div className="ml-auto flex items-center gap-2">
+          <SectionTools className="order-last" />
           {!running && (
             <button type="button" className="text-xs text-violet-800 underline-offset-2 hover:underline"
               onClick={() => setShowContext((v) => !v)}>

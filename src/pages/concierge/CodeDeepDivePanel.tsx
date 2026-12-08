@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { SectionTools } from './TicketSection';
 import { supabase } from '../../lib/supabase';
 import { markdownToHtml, proseClass } from '../../lib/markdown';
 import { Button } from '../../components/ui/Button';
@@ -159,7 +160,8 @@ export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachm
           <Code2 size={16} /> Deep Dive from code
         </div>
         <span className="text-[11px] text-violet-900/70">ADLC engine · reads the client's code, no org login</span>
-        <div className="ml-auto">
+        <div className="ml-auto flex items-center gap-1">
+          <SectionTools className="order-last" />
           {!open && !formOpen && (
             <Button size="sm" onClick={() => { setFormOpen(true); setError(null); }}>
               {dive ? <RotateCcw size={14} /> : <Code2 size={14} />} {dive ? 'New deep dive' : 'Start deep dive'}
@@ -203,7 +205,8 @@ export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachm
               owner={dive.ba_email} me={me} busy={busy}
               priorContext={events.filter((e) => e.kind === 'context' && e.role === 'ba' && e.body_md).map((e) => e.body_md as string)}
               onDecide={(approve, note) => call('code_dive_decide', { p_dive_id: dive.id, p_approve: approve, p_note: note })}
-              onContext={(text, replace) => call('code_dive_add_context', { p_dive_id: dive.id, p_text: text, p_replace: replace })} />
+              onContext={(text, replace) => call('code_dive_add_context', { p_dive_id: dive.id, p_text: text, p_replace: replace })}
+              onTakeOver={() => call('code_dive_set_owners', { p_dive_id: dive.id, p_ba_email: me, p_architect_email: null, p_developer_email: null })} />
           )}
 
           {!running && !dive.error && dive.stage === 'scope' && (

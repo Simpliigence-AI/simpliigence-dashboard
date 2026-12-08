@@ -31,11 +31,13 @@ function compose(issues: Issue[], drafts: Draft[], extra: string): string {
   return lines.join('\n');
 }
 
-export function ReadinessReview({ report, diveId, version, owner, me, busy, priorContext, onDecide, onContext }: {
+export function ReadinessReview({ report, diveId, version, owner, me, busy, priorContext, onDecide, onContext, onTakeOver }: {
   report: ReadinessData; diveId: string; version: number; owner: string | null; me: string; busy: boolean;
   priorContext: string[];
   onDecide: (approve: boolean, note: string | null) => Promise<boolean>;
   onContext: (text: string, replace: boolean) => Promise<boolean>;
+  /** Makes the signed-in person the BA of this deep dive (recorded in its history). */
+  onTakeOver?: () => Promise<boolean>;
 }) {
   const mine = !!owner && owner.toLowerCase() === me;
   const issues = useMemo(() => report.blocking ?? [], [report]);
@@ -93,6 +95,17 @@ export function ReadinessReview({ report, diveId, version, owner, me, busy, prio
         {score != null && <span className="text-xs text-muted">score {score}/100</span>}
         <span className="ml-auto text-xs text-muted">{mine ? 'Your decision' : `Waiting for ${owner ?? '—'} (BA)`}</span>
       </div>
+      {!mine && (
+        <div className="mt-2 rounded border border-sky-200 bg-sky-50 p-2 text-xs text-sky-900">
+          Only the BA named on this deep dive, <b>{owner ?? 'nobody yet'}</b>, can answer these and decide.
+          You are signed in as <b>{me || 'unknown'}</b>.
+          {onTakeOver && me && (
+            <Button size="sm" variant="secondary" className="ml-2" disabled={busy} onClick={() => void onTakeOver()}>
+              Make me the BA
+            </Button>
+          )}
+        </div>
+      )}
       {a.summary && <p className="mt-2 text-sm text-ink">{a.summary}</p>}
 
       {issues.length > 0 && (

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { SectionTools } from './TicketSection';
 import { supabase } from '../../lib/supabase';
 import { markdownToHtml, proseClass } from '../../lib/markdown';
 import { Button } from '../../components/ui/Button';
@@ -120,6 +121,7 @@ export function FixReviewPanel({ ticketId, ticketNumber, attachments, acceptedVe
         )}
         {accepted === true && <span className="text-[11px] text-emerald-700">Judged against the accepted diagnosis.</span>}
         <div className="ml-auto flex items-center gap-2">
+          <SectionTools className="order-last" />
           {current && !running && (
             <Button size="sm" variant="secondary" onClick={() => setShowForm((v) => !v)}>
               <RotateCcw size={14} /> {showForm ? 'Cancel' : 'Review again'}

@@ -17,7 +17,9 @@ import { IncidentAnalysisPanel } from './IncidentAnalysisPanel';
 import { FixReviewPanel } from './FixReviewPanel';
 import { OrgDeepDivePanel } from './OrgDeepDivePanel';
 import { CodeDeepDivePanel } from './CodeDeepDivePanel';
-import { Clock, Mail, StickyNote, Check, RotateCcw, Trash2, Loader2, Paperclip, Download, UploadCloud } from 'lucide-react';
+import { TicketSection } from './TicketSection';
+import { setAllSections } from './sectionControls';
+import { Clock, Mail, StickyNote, Check, RotateCcw, Trash2, Loader2, Paperclip, Download, UploadCloud, SlidersHorizontal, FileText, CheckCircle2, MessagesSquare } from 'lucide-react';
 
 interface Props {
   ticket: ConciergeTicket;
@@ -184,12 +186,15 @@ export function TicketDrawer({ ticket, onClose }: Props) {
             * should still show the field rather than hide it. Both dates sit in
             * one right-aligned group so the second does not wrap to its own row. */}
           <span className="ml-auto flex items-center gap-3">
+            <button type="button" className="text-primary hover:underline" onClick={() => setAllSections(true)}>Collapse all</button>
+            <button type="button" className="text-primary hover:underline" onClick={() => setAllSections(false)}>Expand all</button>
             <span>Created {fmt(ticket.createdTime)}</span>
             {isResolved && <span>Resolved {fmt(ticket.resolvedAt)}</span>}
           </span>
         </div>
 
         {/* Editable fields grid */}
+        <TicketSection id="details" title="Details" icon={<SlidersHorizontal size={14} />} windowTitle={`#${ticket.ticketNumber} · Details`}>
         <section className="grid grid-cols-2 gap-4">
           <Select label="Assignee" value={ticket.assigneeEmail ?? ''}
             placeholder="— unassigned —"
@@ -271,29 +276,28 @@ export function TicketDrawer({ ticket, onClose }: Props) {
             </p>
           </div>
         </section>
+        </TicketSection>
 
         {(firstInbound || ticket.description) && (
-          <section>
-            <label className="text-xs font-medium text-muted uppercase tracking-wider">Description</label>
-            <div className="mt-1 rounded border border-line bg-surface-2/70 p-3 text-sm text-ink">
+          <TicketSection id="description" title="Description" icon={<FileText size={14} />} windowTitle={`#${ticket.ticketNumber} · Description`}>
+            <div className="rounded border border-line bg-surface-2/70 p-3 text-sm text-ink">
               <EmailBody
                 html={firstInbound?.bodyHtml ?? null}
                 text={firstInbound?.bodyText ?? ticket.description}
                 inlineAttachments={inlineFor(firstInbound?.id)}
               />
             </div>
-          </section>
+          </TicketSection>
         )}
 
         {/* Attachments — inline images render inside the body above, so only
           * the real files are listed here. The section always renders: the
           * upload control has to be reachable on a ticket with no files yet. */}
-        <section>
-          <label className="text-xs font-medium text-muted uppercase tracking-wider flex items-center gap-1">
-            <Paperclip size={12} /> Attachments{fileAttachments.length > 0 ? ` (${fileAttachments.length})` : ''}
-          </label>
+        <TicketSection id="attachments" title="Attachments" icon={<Paperclip size={14} />}
+          meta={fileAttachments.length > 0 ? `${fileAttachments.length} file${fileAttachments.length === 1 ? '' : 's'}` : undefined}
+          windowTitle={`#${ticket.ticketNumber} · Attachments`}>
           {fileAttachments.length > 0 && (
-            <ul className="mt-1 space-y-1">
+            <ul className="space-y-1">
               {fileAttachments.map((a) => (
                 <li key={a.id}>
                   <button
@@ -322,27 +326,35 @@ export function TicketDrawer({ ticket, onClose }: Props) {
             <span className="text-[11px] text-muted">Up to {MAX_ATTACHMENT_MB} MB per file.</span>
           </div>
           {uploadError && <div className="mt-1 text-xs text-red-600">{uploadError}</div>}
-        </section>
+        </TicketSection>
 
         {/* ADLC Incident skill — diagnose the issue from the thread + attachments above */}
-        <IncidentAnalysisPanel key={ticket.id} ticketId={ticket.id} ticketNumber={ticket.ticketNumber}
+        <TicketSection id="incident-analysis" title="ADLC Incident analysis" framed windowTitle={`#${ticket.ticketNumber} · ADLC Incident analysis`}>
+          <IncidentAnalysisPanel key={ticket.id} ticketId={ticket.id} ticketNumber={ticket.ticketNumber}
           onAcceptedChange={() => setAcceptedVersion((v) => v + 1)} />
+        </TicketSection>
 
         {/* Deep Dive Analysis — log in to the client's org and read it against the ticket */}
-        <OrgDeepDivePanel key={`org-${ticket.id}`} ticketId={ticket.id} ticketNumber={ticket.ticketNumber}
+        <TicketSection id="org-deep-dive" title="Deep Dive Analysis" framed windowTitle={`#${ticket.ticketNumber} · Deep Dive Analysis`}>
+          <OrgDeepDivePanel key={`org-${ticket.id}`} ticketId={ticket.id} ticketNumber={ticket.ticketNumber}
           accountName={ticket.account ?? ''} />
+        </TicketSection>
 
         {/* Deep Dive from code — the ADLC engine reads the client's code through BA and architect gates */}
-        <CodeDeepDivePanel key={`code-${ticket.id}`} ticketId={ticket.id} ticketNumber={ticket.ticketNumber}
+        <TicketSection id="code-deep-dive" title="Deep Dive from code" framed windowTitle={`#${ticket.ticketNumber} · Deep Dive from code`}>
+          <CodeDeepDivePanel key={`code-${ticket.id}`} ticketId={ticket.id} ticketNumber={ticket.ticketNumber}
           accountName={ticket.account ?? ''} attachments={fileAttachments} />
+        </TicketSection>
 
         {/* ADLC Incident Review — independent review of the fix, against the accepted diagnosis */}
-        <FixReviewPanel key={`fix-${ticket.id}`} ticketId={ticket.id} ticketNumber={ticket.ticketNumber}
+        <TicketSection id="fix-review" title="Review fix" framed windowTitle={`#${ticket.ticketNumber} · Review fix`}>
+          <FixReviewPanel key={`fix-${ticket.id}`} ticketId={ticket.id} ticketNumber={ticket.ticketNumber}
           attachments={fileAttachments} acceptedVersion={acceptedVersion} />
+        </TicketSection>
 
         {/* Resolution — free-text write-up, editable on any ticket and committed on blur */}
-        <section>
-          <Textarea label="Resolution" rows={4} value={resolutionEdit}
+        <TicketSection id="resolution" title="Resolution" icon={<CheckCircle2 size={14} />} windowTitle={`#${ticket.ticketNumber} · Resolution`}>
+          <Textarea rows={4} value={resolutionEdit}
             onChange={(e) => setResolutionEdit(e.target.value)}
             onBlur={() => {
               const next = resolutionEdit.trim() === '' ? null : resolutionEdit;
@@ -350,16 +362,12 @@ export function TicketDrawer({ ticket, onClose }: Props) {
             }}
             placeholder="Summary of how this ticket was resolved."
           />
-        </section>
+        </TicketSection>
 
         {/* Time tracker */}
-        <section className="rounded-lg border border-line bg-surface p-4">
-          <div className="flex items-center justify-between mb-3">
-            <div className="flex items-center gap-2 text-sm font-semibold text-ink/80">
-              <Clock size={16} /> Hours logged
-              <span className="ml-2 font-normal text-muted">total {ticket.hoursLogged.toFixed(1)}h</span>
-            </div>
-          </div>
+        <TicketSection id="hours" title="Hours logged" icon={<Clock size={14} />} meta={`total ${ticket.hoursLogged.toFixed(1)}h`}
+          windowTitle={`#${ticket.ticketNumber} · Hours logged`}>
+        <div className="rounded-lg border border-line bg-surface p-4">
           <div className="grid grid-cols-[80px_1fr_auto] gap-2 items-end">
             <Input label="Hours" type="number" step="0.25" min="0" value={hoursInput} onChange={(e) => setHoursInput(e.target.value)} placeholder="1.5" />
             <Input label="Notes" value={hoursNotes} onChange={(e) => setHoursNotes(e.target.value)} placeholder="What did you work on?" />
@@ -386,11 +394,13 @@ export function TicketDrawer({ ticket, onClose }: Props) {
               ))}
             </ul>
           )}
-        </section>
+        </div>
+        </TicketSection>
 
         {/* Timeline */}
-        <section>
-          <div className="text-sm font-semibold text-ink/80 mb-2">Timeline</div>
+        <TicketSection id="timeline" title="Timeline" icon={<MessagesSquare size={14} />}
+          meta={messages.length ? `${messages.length} message${messages.length === 1 ? '' : 's'}` : undefined}
+          windowTitle={`#${ticket.ticketNumber} · Timeline`}>
           {messages.length === 0 ? (
             <div className="text-xs text-muted italic">No messages yet.</div>
           ) : (
@@ -430,13 +440,12 @@ export function TicketDrawer({ ticket, onClose }: Props) {
               })}
             </ul>
           )}
-        </section>
+        </TicketSection>
 
         {/* Internal note composer */}
-        <section className="rounded-lg border border-amber-200 bg-amber-50/40 p-4">
-          <div className="text-sm font-semibold text-amber-800 mb-2 flex items-center gap-2">
-            <StickyNote size={14} /> Add internal note
-          </div>
+        <TicketSection id="internal-note" title="Add internal note" icon={<StickyNote size={14} className="text-amber-700" />}
+          windowTitle={`#${ticket.ticketNumber} · Internal note`}>
+        <div className="rounded-lg border border-amber-200 bg-amber-50/40 p-4">
           <Textarea rows={3} value={notesDraft} onChange={(e) => setNotesDraft(e.target.value)} placeholder="Not visible to the client." />
           <div className="flex justify-end mt-2">
             <Button
@@ -450,7 +459,8 @@ export function TicketDrawer({ ticket, onClose }: Props) {
               }}
             >Post note</Button>
           </div>
-        </section>
+        </div>
+        </TicketSection>
 
         {/* Resolve / reopen */}
         <section className="pt-2 border-t border-line">

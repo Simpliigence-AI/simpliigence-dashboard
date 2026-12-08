@@ -14,7 +14,7 @@
 import { ConciergeWeeklyTab } from './concierge/ConciergeWeeklyTab';
 import { useCallback, useEffect, useRef, useState, useMemo } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import type { InputHTMLAttributes, SelectHTMLAttributes, TextareaHTMLAttributes, JSX } from 'react';
+import type { InputHTMLAttributes, SelectHTMLAttributes, TextareaHTMLAttributes } from 'react';
 import { useConciergeStore } from '../store/useConciergeStore';
 import type { ConciergeTicket } from '../store/useConciergeStore';
 import { useConciergeAccountsStore } from '../store/useConciergeAccountsStore';
@@ -32,6 +32,10 @@ import { ConciergeHomeTab } from './concierge/ConciergeHomeTab';
 import { CaseStudyScorecard } from './concierge/CaseStudyScorecard';
 import { NewTicketModal } from './concierge/NewTicketModal';
 import { TicketDrawer } from './concierge/TicketDrawer';
+import { TicketsBoard } from './concierge/TicketsBoard';
+import { ConciergeNav } from './concierge/ConciergeNav';
+import { AccountsTable } from './concierge/AccountsTable';
+import { useAuthStore } from '../store/useAuthStore';
 import type {
   ConciergeAccount,
   ConciergeFeature,
@@ -65,8 +69,6 @@ const Select = ({ className = '', children, ...p }: BaseSelectProps) => (
 const Textarea = ({ className = '', ...p }: BaseTextareaProps) => <textarea className={`${INPUT_CLS} ${className}`} {...p} />;
 import {
   Search,
-  ChevronDown,
-  ChevronRight,
   Headset,
   AlertTriangle,
   Clock,
@@ -76,9 +78,7 @@ import {
   Sparkles,
   Plus,
   X,
-  LayoutGrid, Home,
   Ticket,
-  Package,
   Receipt,
   Building2,
   Cpu,
@@ -87,9 +87,7 @@ import {
   RefreshCw,
   Mail,
   ShieldOff,
-  BookOpen,
-  ClipboardCheck,
-} from 'lucide-react';
+  } from 'lucide-react';
 
 /** Human-readable "last synced" chip. Handles null (never synced) + shows
  *  relative time under an hour, absolute time otherwise. */
@@ -109,19 +107,10 @@ function formatFreshness(iso: string | null): string {
 
 /* ── Helpers ───────────────────────────────────── */
 
-function fmtDate(iso: string | null): string {
-  if (!iso) return '—';
-  return new Date(iso).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
-}
 function ticketStatusVariant(status: string): 'danger' | 'warning' {
   // Per-status colour, not the open/closed bucket — the badge shows the literal
   // status text, so On Hold must stay amber. Normalised so Zoho's 'OPEN' matches.
   return isTicketStatus(status, 'Open') ? 'danger' : 'warning';
-}
-function priorityVariant(priority: string | null): 'danger' | 'warning' | 'neutral' {
-  if (priority === 'High') return 'danger';
-  if (priority === 'Medium') return 'warning';
-  return 'neutral';
 }
 function fmtUSD(n: number | null | undefined, opts?: { compact?: boolean }): string {
   if (n == null) return '—';
@@ -241,10 +230,6 @@ function readViewMirror(): { tab?: string; ticket?: string } {
 /* ── Ticket group card (preserved from old page) ── */
 
 /** Est. hours cell: the admin-set estimate, e.g. "5h"; em-dash when unset. */
-function fmtTicketEstimate(t: ConciergeTicket): string {
-  return t.estimatedHours != null && Number.isFinite(t.estimatedHours)
-    ? `${t.estimatedHours}h` : '—';
-}
 
 interface ClientGroup {
   account: string;
@@ -256,119 +241,6 @@ interface ClientGroup {
 /** Header checkbox for one group: checked when all of its tickets are
  *  selected, indeterminate when only some are. `indeterminate` is a DOM
  *  property, not an attribute, so it has to be set through a ref. */
-function GroupCheckbox({ checked, indeterminate, onChange, label }: {
-  checked: boolean; indeterminate: boolean; onChange: (next: boolean) => void; label: string;
-}) {
-  const ref = useRef<HTMLInputElement>(null);
-  useEffect(() => {
-    if (ref.current) ref.current.indeterminate = indeterminate && !checked;
-  }, [indeterminate, checked]);
-  return (
-    <input
-      ref={ref}
-      type="checkbox"
-      checked={checked}
-      onChange={(e) => onChange(e.target.checked)}
-      className="h-3.5 w-3.5 rounded border-line accent-primary cursor-pointer align-middle"
-      aria-label={label}
-    />
-  );
-}
-
-interface ClientGroupCardProps {
-  group: ClientGroup;
-  onTicketClick: (id: string) => void;
-  selected: ReadonlySet<string>;
-  onToggleTicket: (id: string, next: boolean) => void;
-  onToggleGroup: (ids: string[], next: boolean) => void;
-}
-
-function ClientGroupCard({ group, onTicketClick, selected, onToggleTicket, onToggleGroup }: ClientGroupCardProps) {
-  const [expanded, setExpanded] = useState(group.openCount > 0);
-  const ids = group.tickets.map((t) => t.id);
-  const selectedHere = ids.filter((id) => selected.has(id)).length;
-  return (
-    <div className="bg-surface rounded-xl border border-line shadow-sm">
-      <button
-        type="button"
-        onClick={() => setExpanded(!expanded)}
-        className="w-full flex items-center justify-between px-6 py-4 text-left hover:bg-surface-2/70 transition-colors rounded-xl"
-      >
-        <div className="flex items-center gap-3">
-          {expanded ? <ChevronDown size={18} className="text-muted/70" /> : <ChevronRight size={18} className="text-muted/70" />}
-          <h3 className="text-sm font-semibold text-ink">{group.account}</h3>
-          <Badge variant="neutral">{group.tickets.length} ticket{group.tickets.length !== 1 ? 's' : ''}</Badge>
-          {selectedHere > 0 && <Badge variant="info">{selectedHere} selected</Badge>}
-        </div>
-        <div className="flex items-center gap-2">
-          {group.openCount > 0 && <Badge variant="danger">{group.openCount} Open</Badge>}
-          {group.onHoldCount > 0 && <Badge variant="warning">{group.onHoldCount} On Hold</Badge>}
-        </div>
-      </button>
-      {expanded && (
-        <div className="px-6 pb-4 overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="border-b border-line/60">
-                <th className="py-2 pr-3 w-8">
-                  <GroupCheckbox
-                    checked={selectedHere > 0 && selectedHere === ids.length}
-                    indeterminate={selectedHere > 0}
-                    onChange={(next) => onToggleGroup(ids, next)}
-                    label={`Select all ${group.account} tickets`}
-                  />
-                </th>
-                <th className="text-left py-2 pr-4 text-xs font-medium text-muted uppercase">#</th>
-                <th className="text-left py-2 pr-4 text-xs font-medium text-muted uppercase">Subject</th>
-                <th className="text-left py-2 pr-4 text-xs font-medium text-muted uppercase">Status</th>
-                <th className="text-left py-2 pr-4 text-xs font-medium text-muted uppercase">Priority</th>
-                <th className="text-left py-2 pr-4 text-xs font-medium text-muted uppercase">Assignee</th>
-                <th className="text-left py-2 pr-4 text-xs font-medium text-muted uppercase">Est. hours</th>
-                <th className="text-left py-2 pr-4 text-xs font-medium text-muted uppercase">Created</th>
-                <th className="text-left py-2 text-xs font-medium text-muted uppercase">Resolved</th>
-              </tr>
-            </thead>
-            <tbody>
-              {group.tickets.map((t) => (
-                <tr
-                  key={t.id}
-                  onClick={() => onTicketClick(t.id)}
-                  className={`border-b border-line/40 last:border-0 cursor-pointer hover:bg-surface-2/70 ${
-                    selected.has(t.id) ? 'bg-primary/5' : ''}`}
-                >
-                  {/* Stop propagation, or ticking the box also opens the drawer. */}
-                  <td className="py-2.5 pr-3 w-8" onClick={(e) => e.stopPropagation()}>
-                    <input
-                      type="checkbox"
-                      checked={selected.has(t.id)}
-                      onChange={(e) => onToggleTicket(t.id, e.target.checked)}
-                      className="h-3.5 w-3.5 rounded border-line accent-primary cursor-pointer align-middle"
-                      aria-label={`Select ticket ${t.ticketNumber}`}
-                    />
-                  </td>
-                  <td className="py-2.5 pr-4 text-muted font-mono text-xs">{t.ticketNumber}</td>
-                  <td className="py-2.5 pr-4 max-w-xs">
-                    <div className="text-primary inline-flex items-center gap-1">
-                      <span className="truncate">{t.subject}</span>
-                      {t.webUrl && <ExternalLink size={12} className="flex-shrink-0 opacity-60" />}
-                    </div>
-                  </td>
-                  <td className="py-2.5 pr-4"><Badge variant={ticketStatusVariant(t.status)}>{t.status}</Badge></td>
-                  <td className="py-2.5 pr-4"><Badge variant={priorityVariant(t.priority)}>{t.priority ?? 'None'}</Badge></td>
-                  <td className="py-2.5 pr-4 text-xs text-muted truncate max-w-[10rem]">{t.assigneeEmail ?? <span className="text-muted/70">Unassigned</span>}</td>
-                  <td className="py-2.5 pr-4 text-muted whitespace-nowrap tabular-nums">{fmtTicketEstimate(t)}</td>
-                  <td className="py-2.5 pr-4 whitespace-nowrap text-muted">{fmtDate(t.createdTime)}</td>
-                  <td className="py-2.5 whitespace-nowrap text-muted">{fmtDate(t.resolvedAt)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-    </div>
-  );
-}
-
 /* ── Account card (Overview tab) ────────────────── */
 
 interface AccountCardProps {
@@ -1169,11 +1041,19 @@ export default function ConciergePage() {
   // stripped this down for role='employee'; product decision was to give
   // everyone the full surface so they can work tickets end-to-end.)
   const employeeMode = false;
+  const myEmail = (useAuthStore((st) => st.currentUser)?.email ?? '').toLowerCase();
   const [includeDormantInCoverage, setIncludeDormantInCoverage] = useState(false);
   const [openAccountId, setOpenAccountId] = useState<string | null>(null);
   const [showNewAccount, setShowNewAccount] = useState(false);
   const [seedName, setSeedName] = useState<string | undefined>(undefined);
   const [search, setSearch] = useState('');
+  const [accountsView, setAccountsViewState] = useState<'table' | 'cards'>(() => {
+    try { return window.localStorage.getItem('concierge-accounts-view') === 'cards' ? 'cards' : 'table'; } catch { return 'table'; }
+  });
+  const setAccountsView = (v: 'table' | 'cards') => {
+    setAccountsViewState(v);
+    try { window.localStorage.setItem('concierge-accounts-view', v); } catch { /* ignore */ }
+  };
   const conciergeStore = useConciergeAccountsStore();
 
   /* Bulk ticket selection (Tickets tab). Held here rather than per group card
@@ -1493,10 +1373,10 @@ export default function ConciergePage() {
       />
 
       {/* AI query bar — hidden for employees (tickets-only view). */}
-      {!employeeMode && <ConciergeAskAI />}
+      {!employeeMode && (tab === 'home' || tab === 'overview') && <ConciergeAskAI />}
 
-      {/* Stat cards — hidden for employees. */}
-      {!employeeMode && (
+      {/* Stat cards — Home and Accounts only; the other tabs have their own numbers. */}
+      {!employeeMode && (tab === 'home' || tab === 'overview') && (
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4 mb-6">
         <StatCard label="Accounts" value={stats.accountCount} icon={<Building2 size={20} />} />
         <StatCard label="MRR" value={fmtUSD(stats.mrr, { compact: true })} subtitle="Active retainers" icon={<DollarSign size={20} />} />
@@ -1507,33 +1387,15 @@ export default function ConciergePage() {
       </div>
       )}
 
-      {/* Tab bar — employees only see the Tickets tab. */}
-      <div className="flex flex-wrap gap-1 bg-surface border border-line rounded-lg p-1 mb-6 w-fit">
-        {(([
-          { key: 'home',     label: 'Home',     icon: <Home size={14} /> },
-          { key: 'weekly',   label: 'Weekly',   icon: <ClipboardCheck size={14} /> },
-          { key: 'overview', label: 'Overview', icon: <LayoutGrid size={14} /> },
-          { key: 'tickets',  label: 'Tickets',  icon: <Ticket size={14} /> },
-          { key: 'backlog',  label: 'Feature Coverage', icon: <Package size={14} /> },
-          { key: 'billing',  label: 'Billing',  icon: <Receipt size={14} /> },
-          { key: 'catalog',  label: 'Feature Catalog', icon: <Sparkles size={14} /> },
-          { key: 'cases',    label: 'Case Studies', icon: <BookOpen size={14} /> },
-        ] as Array<{ key: Tab; label: string; icon: JSX.Element }>)
-          .filter((t) => !employeeMode || t.key === 'tickets')
-        ).map((t) => (
-          <button
-            key={t.key}
-            type="button"
-            onClick={() => setTab(t.key)}
-            className={`px-3 py-1.5 rounded-md text-sm font-medium transition-colors inline-flex items-center gap-1.5 ${
-              tab === t.key ? 'bg-primary text-white' : 'text-muted hover:bg-surface-2'
-            }`}
-          >
-            {t.icon} {t.label}
-          </button>
-        ))}
-      </div>
-
+      {/* Concierge navigation: a side menu on wide screens, a scrolling row on narrow ones. */}
+      <div className="lg:flex lg:items-start lg:gap-6">
+      <ConciergeNav
+        tab={tab}
+        onTab={setTab}
+        employeeMode={employeeMode}
+        counts={{ tickets: stats.openTickets, overview: stats.accountCount }}
+      />
+      <div className="min-w-0 flex-1">
       {/* ── HOME ─────────────────────────────── */}
       {tab === 'home' && <ConciergeHomeTab onOpenTicket={setOpenTicketId} />}
 
@@ -1543,9 +1405,19 @@ export default function ConciergePage() {
       {/* ── OVERVIEW ─────────────────────────── */}
       {tab === 'overview' && (
         <>
-          <div className="mb-4 max-w-sm relative">
-            <Search size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-muted/70" />
-            <Input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search accounts, tech, work…" className="pl-9" />
+          <div className="mb-4 flex flex-wrap items-center gap-3">
+            <div className="relative w-full max-w-sm">
+              <Search size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-muted/70" />
+              <Input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search accounts, tech, work…" className="pl-9" />
+            </div>
+            <div className="ml-auto inline-flex overflow-hidden rounded-lg border border-line" role="group" aria-label="Accounts view">
+              {(['table', 'cards'] as const).map((v) => (
+                <button key={v} type="button" aria-pressed={accountsView === v} onClick={() => setAccountsView(v)}
+                  className={`px-3 py-1.5 text-xs font-semibold ${accountsView === v ? 'bg-primary text-white' : 'bg-surface text-muted hover:bg-surface-2'}`}>
+                  {v === 'table' ? 'Table' : 'Cards'}
+                </button>
+              ))}
+            </div>
           </div>
 
           {accounts.length === 0 ? (
@@ -1555,6 +1427,14 @@ export default function ConciergePage() {
               description="Create your first managed-services account, or import from your existing ticket clients below."
             />
           ) : (
+            accountsView === 'table' ? (
+              <AccountsTable
+                accounts={filteredAccounts}
+                openTickets={(a) => (ticketsByAccount.get(a.name) ?? []).filter((t) => isTicketOpen(t.status)).length}
+                monthAmount={(a) => (billingByAccount.get(a.id) ?? []).find((b) => b.month === nowMonth)?.amount ?? 0}
+                onOpen={setOpenAccountId}
+              />
+            ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
               {filteredAccounts.map((a) => {
                 const acctTickets = (ticketsByAccount.get(a.name) ?? []).filter((t) => isTicketOpen(t.status));
@@ -1571,11 +1451,12 @@ export default function ConciergePage() {
                 );
               })}
             </div>
+            )
           )}
 
           {/* Unmanaged (ticket-only) accounts */}
           {unmanagedAccountNames.length > 0 && (
-            <Card title="Ticket clients not yet in Concierge" className="mt-6">
+            <Card title="Ticket clients not yet in Concierge" className="mt-6" collapseKey="concierge-unmanaged">
               <p className="text-sm text-muted mb-3">
                 These clients have open Zoho Desk tickets but no Concierge account record. Add them to track billing, features, and upsell.
               </p>
@@ -1628,16 +1509,14 @@ export default function ConciergePage() {
                   </div>
                 </div>
               )}
-              {clientGroups.map((g) => (
-                <ClientGroupCard
-                  key={g.account}
-                  group={g}
-                  onTicketClick={setOpenTicketId}
-                  selected={selectedTickets}
-                  onToggleTicket={toggleTicket}
-                  onToggleGroup={toggleTicketGroup}
-                />
-              ))}
+              <TicketsBoard
+                tickets={tickets}
+                me={myEmail}
+                selected={selectedTickets}
+                onToggleTicket={toggleTicket}
+                onToggleGroup={toggleTicketGroup}
+                onOpen={setOpenTicketId}
+              />
             </div>
           )}
         </>
@@ -1681,6 +1560,7 @@ export default function ConciergePage() {
       {tab === 'billing' && <EomHoursReport tickets={tickets} />}
       {tab === 'billing' && (
         <Card
+          collapseKey="concierge-billing-matrix"
           title={`Monthly Billing — ${billingMatrix.year} (YTD + Forecast)`}
           action={
             <div className="flex items-center gap-3 text-[11px] text-muted">
@@ -1827,6 +1707,8 @@ export default function ConciergePage() {
 
       {/* ── CASE STUDIES (AI · Concierge · Implementations) ── */}
       {tab === 'cases' && <CaseStudyScorecard />}
+      </div>
+      </div>
 
       {/* Drawers */}
       {openAccount && (

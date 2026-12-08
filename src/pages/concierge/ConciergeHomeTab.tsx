@@ -14,8 +14,9 @@
  * v_concierge_calendar_events); thresholds in concierge_home_settings, editable here.
  */
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { Loader2, Building2, MailQuestion, Hourglass, Timer, UserX, DollarSign, CalendarDays, CalendarX, Settings2, ChevronRight } from 'lucide-react';
+import { Loader2, Building2, MailQuestion, Hourglass, Timer, UserX, DollarSign, CalendarDays, CalendarX, Settings2, ChevronRight, ChevronDown } from 'lucide-react';
 import { Card, Badge } from '../../components/ui';
+import { useCollapsed } from '../../components/ui/useCollapsed';
 import { MeetingCalendar } from '../../components/delivery/MeetingCalendar';
 import { supabase } from '../../lib/supabase';
 import { useTabPermission } from '../../hooks/useTabPermission';
@@ -281,17 +282,22 @@ function Tile({ icon, label, value, bad, onClick }: { icon: ReactNode; label: st
 }
 
 function Section({ id, title, count, note, children }: { id: string; title: string; count: number; note?: string; children: ReactNode }) {
+  const [collapsed, toggle] = useCollapsed(`concierge-home:${id}`);
   return (
     <section id={`ch-${id}`} className="scroll-mt-20">
       <Card flush>
-        <div className="px-5 py-3.5 border-b border-line/60">
+        <button type="button" onClick={toggle} aria-expanded={!collapsed}
+          className={`w-full px-5 py-3.5 text-left ${collapsed ? '' : 'border-b border-line/60'}`}>
           <div className="flex items-center gap-2">
+            <ChevronDown size={16} className={`shrink-0 text-muted transition-transform duration-200 ${collapsed ? '-rotate-90' : ''}`} />
             <h3 className="text-[0.9375rem] font-bold text-ink tracking-[-0.015em]">{title}</h3>
-            <span className="text-xs font-semibold text-muted tabular-nums">{count}</span>
+            <span className={`rounded-full px-2 text-xs font-semibold tabular-nums ${count ? 'bg-surface-2 text-ink' : 'text-muted'}`}>{count}</span>
           </div>
-          {note && <p className="mt-0.5 text-xs text-muted">{note}</p>}
+          {note && <p className="mt-0.5 pl-6 text-xs text-muted">{note}</p>}
+        </button>
+        <div className={`grid transition-[grid-template-rows] duration-200 ease-out ${collapsed ? 'grid-rows-[0fr]' : 'grid-rows-[1fr]'}`}>
+          <div className="min-h-0 overflow-hidden">{children}</div>
         </div>
-        {children}
       </Card>
     </section>
   );

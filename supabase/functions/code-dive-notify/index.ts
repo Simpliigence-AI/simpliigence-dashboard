@@ -6,7 +6,8 @@
  *   ba_gate        -> the BA: decide the incident (readiness verdict included)
  *   scope          -> the architect / tech lead: name what the incident touches
  *   architect_gate -> the architect / tech lead: decide the fix approach
- *   developer      -> the developer (BA and architect copied): handed over
+ *   developer      -> the developer (BA and architect copied): handed over (labelled when the
+ *                     architect approved an imported analysis, which the engine never saw)
  *   rejected       -> the BA, the architect and the person who started it
  *   error          -> the person who started it and the BA: a step failed
  * Each email sent is recorded in ticket_code_dive_events (kind 'report', data.notification), which
@@ -78,11 +79,17 @@ function plan(d: Dive): { key: string; to: string[]; cc: string[]; what: string;
       ask: 'Name the objects, fields, classes or screens the incident touches, then run the analysis.' };
     case 'architect_gate': return { key: `architect_gate:v${d.version}:full`, to: uniq([d.architect_email]), cc: [],
       what: 'Your architect / tech lead decision is needed',
-      ask: 'The impact, investigation and design are ready. Approve, add or change context, or reject.' };
+      ask: d.imported_analysis_id
+        ? 'An existing analysis was taken as the design (not rerun). Approve, add or change context (this runs the engine), or reject.'
+        : 'The impact, investigation and design are ready. Approve, add or change context, or reject.' };
     case 'developer': return { key: `developer:v${d.version}`, to: uniq([d.developer_email ?? d.architect_email]),
       cc: uniq([d.ba_email, d.architect_email]).filter((e) => e !== (d.developer_email ?? '').toLowerCase()),
-      what: 'Approved by the BA and the architect / tech lead: handed to you',
-      ask: 'The approved fix approach is on the ticket.' };
+      what: d.imported_analysis_id
+        ? 'Approved on an imported analysis by the BA and the architect / tech lead: handed to you'
+        : 'Approved by the BA and the architect / tech lead: handed to you',
+      ask: d.imported_analysis_id
+        ? `The architect / tech lead approved an existing analysis${d.imported_run_id ? ` (run ${esc(String(d.imported_run_id).slice(0, 8))})` : ''} without rerunning it. The approval is recorded in the cockpit only. The fix approach is on the ticket.`
+        : 'The approved fix approach is on the ticket.' };
     case 'rejected': return { key: `rejected:v${d.version}`, to: uniq([d.ba_email, d.architect_email, d.created_by]), cc: [],
       what: 'The deep dive was rejected', ask: 'The reason is in the ticket\'s deep dive history.' };
     default: return null;

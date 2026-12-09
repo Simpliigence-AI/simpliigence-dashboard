@@ -7,8 +7,9 @@ import { Input, Select, Textarea } from '../../components/ui/Input';
 import { useConciergeStore } from '../../store/useConciergeStore';
 import { useAuthStore } from '../../store/useAuthStore';
 import {
-  Cloud, Loader2, RotateCcw, StickyNote, Copy, ChevronDown, ChevronUp, KeyRound, Trash2, ShieldCheck, X,
+  Cloud, Loader2, RotateCcw, StickyNote, Copy, ChevronDown, ChevronUp, KeyRound, Trash2, ShieldCheck, X, Workflow,
 } from 'lucide-react';
+import { announceIncidentProgress, functionError, useIncidentProgressChanged } from './incidentProgressBus';
 
 /**
  * "Deep Dive Analysis" on a Concierge ticket. Asks for the client's Salesforce
@@ -17,6 +18,10 @@ import {
  * automation, recent setup changes — against the ticket and writes a
  * first-pass analysis. Runs take a few minutes, so the function returns a run
  * id at once and this panel polls ticket_org_analyses for progress.
+ *
+ * It can also start the ticket's incident progress (BA gate -> scope -> architect / tech lead
+ * gate -> developer) with the analysis: ticked on "Connect and analyze", or with "Start incident
+ * progress" on a run. The gates are shown and decided in the deep dive section below.
  */
 
 interface Run {
@@ -57,15 +62,6 @@ const ENV_OPTIONS = [
 const envLabel = (url: string) =>
   url.includes('test.salesforce.com') ? 'Sandbox' : url.includes('login.salesforce.com') ? 'Production' : url.replace(/^https:\/\//, '');
 
-async function functionError(err: unknown, fallback: string): Promise<string> {
-  let msg = (err as Error | null)?.message ?? fallback;
-  const ctx = (err as { context?: Response } | null)?.context;
-  if (ctx && typeof ctx.json === 'function') {
-    try { const j = await ctx.json(); if (j?.error) msg = j.error; } catch { /* keep msg */ }
-  }
-  return msg;
-}
-
 export function OrgDeepDivePanel({ ticketId, ticketNumber, accountName }: {
   ticketId: string; ticketNumber: string; accountName: string;
 }) {
@@ -95,6 +91,13 @@ export function OrgDeepDivePanel({ ticketId, ticketNumber, accountName }: {
   const [collapsed, setCollapsed] = useState(false);
   const poll = useRef<number | null>(null);
 
+  // Incident progress: the ticket's open deep dive (if any) and who holds each gate by default.
+  const [openDive, setOpenDive] = useState<OpenDive | null>(null);
+  const [owners, setOwners] = useState({ ba: '', arch: '', dev: '' });
+  const [startProgress, setStartProgress] = useState(true);
+  const [progressFormFor, setProgressFormFor] = useState<string | null>(null);
+  const [progressBusy, setProgressBusy] = useState(false);
+
   const loadRuns = useCallback(async () => {
     const { data } = await supabase.from('ticket_org_analyses').select(RUN_COLS)
       .eq('ticket_id', ticketId).order('created_at', { ascending: false }).limit(20);
@@ -110,6 +113,51 @@ export function OrgDeepDivePanel({ ticketId, ticketNumber, accountName }: {
     setSaved((data as SavedConn | null) ?? null);
     setUseSaved(!!data);
   }, [accountName]);
+
+  const loadDive = useCallback(async () => {
+    const { data } = await supabase.from('ticket_code_dives').select('id, source, stage, org_analysis_id')
+      .eq('ticket_id', ticketId).not('stage', 'in', '(developer,rejected,error)')
+      .order('created_at', { ascending: false }).limit(1);
+    setOpenDive((data?.[0] as OpenDive | undefined) ?? null);
+  }, [ticketId]);
+  const onProgressChanged = useCallback(() => { void loadDive(); void loadRuns(); }, [loadDive, loadRuns]);
+  useIncidentProgressChanged(ticketId, onProgressChanged);
+
+  useEffect(() => {
+    let live = true;
+    void supabase.from('ticket_code_dives').select('id, source, stage, org_analysis_id')
+      .eq('ticket_id', ticketId).not('stage', 'in', '(developer,rejected,error)')
+      .order('created_at', { ascending: false }).limit(1)
+      .then(({ data }) => { if (live) setOpenDive((data?.[0] as OpenDive | undefined) ?? null); });
+    if (accountName.trim()) {
+      void supabase.from('concierge_accounts').select('dd_ba_email, dd_architect_email, dd_developer_email')
+        .ilike('name', accountName.trim()).limit(1)
+        .then(({ data }) => {
+          const a = data?.[0] as { dd_ba_email: string | null; dd_architect_email: string | null; dd_developer_email: string | null } | undefined;
+          if (live && a) setOwners({ ba: a.dd_ba_email ?? '', arch: a.dd_architect_email ?? '', dev: a.dd_developer_email ?? '' });
+        });
+    }
+    return () => { live = false; };
+  }, [ticketId, accountName]);
+
+  /** Start the ticket's incident progress with this org analysis (running or done). */
+  const startIncidentProgress = async (runId: string): Promise<boolean> => {
+    if (!owners.ba.trim() || !owners.arch.trim()) {
+      setError('To start incident progress, name the BA and the architect / tech lead.');
+      return false;
+    }
+    setProgressBusy(true);
+    const { error: err } = await supabase.rpc('code_dive_start_org', {
+      p_ticket_id: ticketId, p_analysis_id: runId,
+      p_ba_email: owners.ba.trim(), p_architect_email: owners.arch.trim(), p_developer_email: owners.dev.trim() || null,
+    });
+    setProgressBusy(false);
+    if (err) { setError(`Incident progress was not started: ${err.message}`); return false; }
+    setProgressFormFor(null);
+    await loadDive();
+    announceIncidentProgress(ticketId);
+    return true;
+  };
 
   // Initial load, written inline (not via the callbacks) so state is only set in promise callbacks.
   useEffect(() => {
@@ -161,6 +209,7 @@ export function OrgDeepDivePanel({ ticketId, ticketNumber, accountName }: {
     setFormOpen(false); setShown(0); setCollapsed(false);
     await Promise.all([loadRuns(), loadSaved()]);
     void loadMessages(ticketId);
+    if (startProgress && !openDive && data.runId) await startIncidentProgress(data.runId);
   };
 
   const forget = async () => {
@@ -252,6 +301,18 @@ export function OrgDeepDivePanel({ ticketId, ticketNumber, accountName }: {
           <Textarea rows={2} value={extraContext} onChange={(e) => setExtraContext(e.target.value)}
             placeholder="Optional: object, record Id, user, steps to reproduce — anything not on the ticket." />
 
+          {openDive ? (
+            <p className="text-[11px] text-muted">Incident progress is already open on this ticket ({openDive.source === 'org' ? 'from the org' : 'from code'}): this run does not change it.</p>
+          ) : (
+            <div className="space-y-2 rounded border border-sky-200 bg-sky-50/40 p-2">
+              <label className="flex items-center gap-2 text-xs font-medium text-ink">
+                <input type="checkbox" checked={startProgress} onChange={(e) => setStartProgress(e.target.checked)} />
+                <Workflow size={12} /> Start incident progress with this analysis (BA → architect / tech lead → developer)
+              </label>
+              {startProgress && <OwnerInputs owners={owners} onChange={setOwners} />}
+            </div>
+          )}
+
           <div className="flex flex-wrap items-center gap-2">
             <Button size="sm" disabled={starting} onClick={() => { void start(); }}>
               {starting ? <Loader2 size={14} className="animate-spin" /> : <Cloud size={14} />}
@@ -291,6 +352,17 @@ export function OrgDeepDivePanel({ ticketId, ticketNumber, accountName }: {
                 {runs.map((r, i) => <option key={r.id} value={i}>{i === 0 ? 'Latest' : fmt(r.created_at)}</option>)}
               </select>
             )}
+            {openDive?.org_analysis_id === current.id && (
+              <span className="inline-flex items-center gap-1 rounded bg-sky-100 px-1.5 py-0.5 font-medium text-sky-900">
+                <Workflow size={11} /> In incident progress
+              </span>
+            )}
+            {!openDive && current.status !== 'error' && progressFormFor !== current.id && (
+              <button type="button" className="inline-flex items-center gap-1 font-medium text-sky-900 hover:underline"
+                onClick={() => { setProgressFormFor(current.id); setError(null); }}>
+                <Workflow size={12} /> Start incident progress
+              </button>
+            )}
             {current.status === 'done' && (
               <span className="ml-auto flex items-center gap-3">
                 <button type="button" className="inline-flex items-center gap-1 hover:text-ink" onClick={() => { void copy(); }}>
@@ -306,6 +378,23 @@ export function OrgDeepDivePanel({ ticketId, ticketNumber, accountName }: {
               </span>
             )}
           </div>
+
+          {progressFormFor === current.id && !openDive && (
+            <div className="mt-2 space-y-2 rounded border border-sky-200 bg-surface p-3 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="flex items-center gap-1.5 font-semibold text-ink"><Workflow size={13} /> Start incident progress with this analysis</span>
+                <button type="button" className="text-muted hover:text-ink" onClick={() => setProgressFormFor(null)} aria-label="Close"><X size={14} /></button>
+              </div>
+              <p className="text-muted">
+                The BA reviews this analysis first, then the architect / tech lead decides the fix approach, then it goes to the developer.
+                Decisions are made in the deep dive section below and recorded in the cockpit only (the ADLC engine needs code).
+              </p>
+              <OwnerInputs owners={owners} onChange={setOwners} />
+              <Button size="sm" disabled={progressBusy} onClick={() => { void startIncidentProgress(current.id); }}>
+                {progressBusy ? <Loader2 size={14} className="animate-spin" /> : <Workflow size={14} />} Start incident progress
+              </Button>
+            </div>
+          )}
 
           {current.status === 'running' && (
             <div className="mt-2 flex items-start gap-2 rounded border border-sky-200 bg-surface p-3 text-xs text-sky-900">
@@ -326,5 +415,18 @@ export function OrgDeepDivePanel({ ticketId, ticketNumber, accountName }: {
         </div>
       )}
     </section>
+  );
+}
+
+interface OpenDive { id: string; source: string; stage: string; org_analysis_id: string | null }
+interface Owners { ba: string; arch: string; dev: string }
+
+function OwnerInputs({ owners, onChange }: { owners: Owners; onChange: (o: Owners) => void }) {
+  return (
+    <div className="grid gap-2 sm:grid-cols-3">
+      <Input label="BA" value={owners.ba} onChange={(e) => onChange({ ...owners, ba: e.target.value })} placeholder="name@simpliigence.com" />
+      <Input label="Architect / tech lead" value={owners.arch} onChange={(e) => onChange({ ...owners, arch: e.target.value })} placeholder="name@simpliigence.com" />
+      <Input label="Developer" value={owners.dev} onChange={(e) => onChange({ ...owners, dev: e.target.value })} placeholder="name@simpliigence.com" />
+    </div>
   );
 }

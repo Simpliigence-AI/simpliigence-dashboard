@@ -115,6 +115,13 @@ class Db:
         except Exception as e:  # an email failure never stops the deep dive
             log(f"notify {dive_id[:8]} failed: {e}")
 
+    def waiting_org(self) -> list[dict]:
+        """Deep dives from the org: they change in the cockpit, not here, and an org analysis ends
+        on its own. Emails for them are asked for here every minute (sent once per state)."""
+        return self._call("GET", "/rest/v1/ticket_code_dives?select=id&source=eq.org&pending_action=is.null"
+                          "&stage=in.(ba_gate,scope,architect_gate,developer,rejected,code_check)"
+                          f"&updated_at=gte.{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() - 3 * 86400))}")
+
     def waiting(self) -> list[dict]:
         return self._call("GET", "/rest/v1/ticket_code_dives?select=id&pending_action=is.null"
                           "&or=(stage.in.(ba_gate,scope,architect_gate,developer,rejected),error.not.is.null)")
@@ -563,7 +570,15 @@ def main() -> None:
             db.notify(row["id"])
     except Exception as e:
         log(f"catch-up notifications failed: {e}")
+    next_org = 0.0
     while True:
+        if time.monotonic() >= next_org:
+            next_org = time.monotonic() + 60
+            try:
+                for row in db.waiting_org():
+                    db.notify(row["id"])
+            except Exception as e:
+                log(f"org deep dive notifications failed: {e}")
         dive = None
         try:
             dive = db.claim()

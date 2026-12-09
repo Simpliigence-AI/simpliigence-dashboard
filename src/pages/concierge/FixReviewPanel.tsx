@@ -9,7 +9,8 @@ import { useAuthStore } from '../../store/useAuthStore';
 import { ShieldCheck, Loader2, RotateCcw, StickyNote, Copy, ChevronDown, ChevronUp, AlertTriangle, CheckCircle2 } from 'lucide-react';
 
 /**
- * "Review fix" on a Concierge ticket. Calls concierge-fix-review, which runs
+ * "Independent code review" on a Concierge ticket (was "Review fix" until 9 Dec 2026; that
+ * name now belongs to the staged checklist, ReviewChecklistPanel). Calls concierge-fix-review, which runs
  * the adlc-incident-review skill on the fix (picked code attachments and/or a
  * pasted diff) in a separate context, judged against the reported problem and
  * the diagnosis a person accepted. Each run is kept in ticket_fix_reviews.
@@ -114,7 +115,7 @@ export function FixReviewPanel({ ticketId, ticketNumber, attachments, acceptedVe
     <section className="rounded-lg border border-sky-200 bg-sky-50/40 p-4">
       <div className="flex flex-wrap items-center gap-2">
         <div className="flex items-center gap-2 text-sm font-semibold text-sky-900">
-          <ShieldCheck size={16} /> Review fix
+          <ShieldCheck size={16} /> Independent code review
         </div>
         {accepted === false && (
           <span className="text-[11px] text-amber-700">No accepted diagnosis yet — the review will judge the fix against the ticket only.</span>
@@ -159,7 +160,7 @@ export function FixReviewPanel({ ticketId, ticketNumber, attachments, acceptedVe
           <div className="flex items-center justify-end gap-2">
             <span className="text-[11px] text-muted">Runs separately from whoever wrote the fix; internal notes are not shown to the reviewer.</span>
             <Button size="sm" disabled={!canRun} onClick={() => { void run(); }}>
-              <ShieldCheck size={14} /> Review fix
+              <ShieldCheck size={14} /> Run independent review
             </Button>
           </div>
         </div>

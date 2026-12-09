@@ -87,7 +87,7 @@ export function IncidentAnalysisPanel({ ticketId, ticketNumber, onAcceptedChange
   };
 
   /* Accepting a diagnosis is the human gate: only an accepted diagnosis is
-   * passed to "Review fix" as the design the fix is judged against. */
+   * passed to the "Independent code review" as the design the fix is judged against. */
   const [accepting, setAccepting] = useState(false);
   const toggleAccept = async () => {
     if (!current) return;

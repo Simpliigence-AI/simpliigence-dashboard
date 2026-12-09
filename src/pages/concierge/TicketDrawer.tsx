@@ -15,6 +15,7 @@ import { resolveTicketAccount, useTicketAccountOptions, ticketAccountValue } fro
 import { EmailBody } from './EmailBody';
 import { IncidentAnalysisPanel } from './IncidentAnalysisPanel';
 import { FixReviewPanel } from './FixReviewPanel';
+import { ReviewChecklistPanel } from './ReviewChecklistPanel';
 import { OrgDeepDivePanel } from './OrgDeepDivePanel';
 import { CodeDeepDivePanel } from './CodeDeepDivePanel';
 import { TicketSection } from './TicketSection';
@@ -357,8 +358,13 @@ export function TicketDrawer({ ticket, onClose }: Props) {
           accountName={ticket.account ?? ''} attachments={fileAttachments} />
         </TicketSection>
 
-        {/* ADLC Incident Review — independent review of the fix, against the accepted diagnosis */}
-        <TicketSection id="fix-review" title="Review fix" framed windowTitle={`#${ticket.ticketNumber} · Review fix`}>
+        {/* Review fix — staged checklist: AI proposes, the reviewer decides, ends in a design document + KB entry */}
+        <TicketSection id="review-checklist" title="Review fix" framed windowTitle={`#${ticket.ticketNumber} · Review fix`}>
+          <ReviewChecklistPanel key={`review-${ticket.id}`} ticketId={ticket.id} ticketNumber={ticket.ticketNumber} />
+        </TicketSection>
+
+        {/* ADLC Incident Review — independent review of a written fix, against the accepted diagnosis */}
+        <TicketSection id="fix-review" title="Independent code review" framed windowTitle={`#${ticket.ticketNumber} · Independent code review`}>
           <FixReviewPanel key={`fix-${ticket.id}`} ticketId={ticket.id} ticketNumber={ticket.ticketNumber}
           attachments={fileAttachments} acceptedVersion={acceptedVersion} />
         </TicketSection>

@@ -1,0 +1,488 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { SectionTools } from './TicketSection';
+import { supabase } from '../../lib/supabase';
+import { markdownToHtml, proseClass } from '../../lib/markdown';
+import { Button } from '../../components/ui/Button';
+import { Input, Textarea } from '../../components/ui/Input';
+import { useConciergeStore } from '../../store/useConciergeStore';
+import { useAuthStore } from '../../store/useAuthStore';
+import {
+  ListChecks, Loader2, Lock, Unlock, RotateCcw, Copy, Download, StickyNote, Users, History, BookOpen, CheckCircle2,
+} from 'lucide-react';
+
+/**
+ * "Review fix" checklist on a Concierge ticket (spec: Review Fix checklist, 9 Dec 2026).
+ *
+ * Six stages; the AI proposes at each one (edge function concierge-review-checklist) and the
+ * named reviewer decides every item before the next stage unlocks. Gates are enforced on the
+ * server by the review_* database functions — this panel only shows state and calls them.
+ * Changing an earlier stage clears the later ones (server side). Deployment is record-only:
+ * the Cockpit never writes to a client org; production stays locked until the named approver
+ * (not the reviewer) records the change approval.
+ *
+ * Separate from the "Independent code review" (FixReviewPanel) and the deep dives, which it
+ * reads as evidence and never changes.
+ */
+
+type Kind = 'analysis' | 'scope' | 'change' | 'test';
+interface Session {
+  id: string; ticket_id: string; stage: number; status: string; reviewer_email: string; approver_email: string | null;
+  symptom_md: string | null; impact_md: string | null; kb_matches: { kb_id: string; ticket_number: string; why: string }[];
+  scope_submitted_at: string | null; regression_context: string | null;
+  deploy_target: string | null; deploy_status: 'not_deployed' | 'succeeded' | 'failed'; deploy_ref: string | null;
+  deploy_log: string | null; deployed_by: string | null; deployed_at: string | null;
+  prod_status: 'locked' | 'approved'; prod_approved_by: string | null; prod_approved_at: string | null; prod_ref: string | null;
+  generating: string | null; generating_since: string | null; error: string | null; created_at: string;
+}
+interface Item {
+  id: string; kind: Kind; code: string; title: string; body: string | null; area: string | null; severity: string | null;
+  confidence: number | null; effort_hours: number | null; source_codes: string[]; origin: 'ai' | 'human';
+  decision: string | null; note: string | null; decided_by: string | null; decided_at: string | null; sort: number;
+}
+interface Event { id: string; at: string; actor_type: 'ai' | 'human' | 'system'; actor: string | null; stage: number | null; action: string; detail: string | null }
+interface Doc { id: string; version: number; doc_md: string; created_at: string; created_by: string | null }
+
+const STAGES = ['Symptom & impact', 'Scope & impact', 'Proposed changes', 'Testing', 'Deployment', 'Design document'];
+const GEN_LABEL: Record<string, string> = {
+  analysis: 'Reading the ticket, diagnoses, deep dives and knowledge base for the top 3 root causes…',
+  scope: 'Mapping the blast radius of the applicable root causes…',
+  change: 'Proposing changes from what you verified…',
+  test: 'Listing the tests the approved changes need…',
+  document: 'Writing the design document and knowledge base entry…',
+};
+const fmt = (iso: string) => new Date(iso).toLocaleString();
+const time = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+function Choice({ name, value, current, label, disabled, onPick }: {
+  name: string; value: string; current: string | null; label: string; disabled: boolean; onPick: (v: string) => void;
+}) {
+  const on = current === value;
+  return (
+    <label className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-semibold ${on ? 'border-primary bg-primary/10 text-primary' : 'border-line bg-surface text-ink/80'} ${disabled ? 'cursor-not-allowed opacity-60' : ''}`}>
+      <input type="radio" name={name} className="h-3.5 w-3.5" checked={on} disabled={disabled} onChange={() => onPick(value)} />
+      {label}
+    </label>
+  );
+}
+
+const sevTone = (s: string | null) => s === 'High' ? 'bg-amber-100 text-amber-900' : s === 'Low' ? 'bg-surface-2 text-muted' : 'bg-sky-100 text-sky-900';
+
+export function ReviewChecklistPanel({ ticketId, ticketNumber }: { ticketId: string; ticketNumber: string }) {
+  const me = (useAuthStore((s) => s.currentUser)?.email ?? '').toLowerCase();
+  const addInternalNote = useConciergeStore((s) => s.addInternalNote);
+
+  const [session, setSession] = useState<Session | null>(null);
+  const [items, setItems] = useState<Item[]>([]);
+  const [events, setEvents] = useState<Event[]>([]);
+  const [docs, setDocs] = useState<Doc[]>([]);
+  const [loaded, setLoaded] = useState(false);
+  const [loadedAt, setLoadedAt] = useState(0);
+  const [view, setView] = useState<number | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notes, setNotes] = useState<Record<string, string>>({});
+  const [approver, setApprover] = useState('');
+  const [editPeople, setEditPeople] = useState(false);
+  const [peopleR, setPeopleR] = useState('');
+  const [peopleA, setPeopleA] = useState('');
+  const [ctx, setCtx] = useState<string | null>(null);
+  const [newTest, setNewTest] = useState('');
+  const [dep, setDep] = useState({ target: '', status: 'succeeded', ref: '', log: '' });
+  const [prodRef, setProdRef] = useState('');
+  const [docShown, setDocShown] = useState(0);
+  const [showLog, setShowLog] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [noteState, setNoteState] = useState<'idle' | 'posting' | 'posted'>('idle');
+
+  const load = useCallback(async () => {
+    const { data: ss } = await supabase.from('ticket_review_sessions').select('*')
+      .eq('ticket_id', ticketId).neq('status', 'archived').order('created_at', { ascending: false }).limit(1);
+    const s = (ss?.[0] as Session | undefined) ?? null;
+    setSession(s);
+    if (s) {
+      const [it, ev, dc] = await Promise.all([
+        supabase.from('ticket_review_items').select('*').eq('session_id', s.id).eq('superseded', false)
+          .order('sort', { ascending: true }),
+        supabase.from('ticket_review_events').select('*').eq('session_id', s.id).order('at', { ascending: false }),
+        supabase.from('ticket_review_docs').select('*').eq('session_id', s.id).order('version', { ascending: false }),
+      ]);
+      setItems((it.data ?? []) as Item[]);
+      setEvents((ev.data ?? []) as Event[]);
+      setDocs((dc.data ?? []) as Doc[]);
+    } else { setItems([]); setEvents([]); setDocs([]); }
+    setLoaded(true); setLoadedAt(Date.now());
+  }, [ticketId]);
+
+  // Load once the panel is shown (in a callback, so the first render is not redone at once).
+  useEffect(() => {
+    const t = window.setTimeout(() => { void load(); }, 0);
+    return () => window.clearTimeout(t);
+  }, [load]);
+
+  // Poll while the AI prepares a stage.
+  useEffect(() => {
+    if (!session?.generating) return;
+    const t = setInterval(() => { void load(); }, 3000);
+    return () => clearInterval(t);
+  }, [session?.generating, load]);
+
+  const kick = async (sessionId: string) => {
+    const { error: err } = await supabase.functions.invoke('concierge-review-checklist', { body: { sessionId } });
+    if (err) setError(`Could not start the AI step: ${err.message}. Use Retry.`);
+  };
+
+  const call = async (fn: string, args: Record<string, unknown>, thenKick = false) => {
+    setBusy(true); setError(null);
+    const { data, error: err } = await supabase.rpc(fn, args);
+    if (err) { setBusy(false); setError(err.message); return null; }
+    const sid = fn === 'review_start' ? (data as string) : session?.id;
+    if (thenKick && sid) await kick(sid);
+    await load();
+    setBusy(false);
+    return data ?? true;
+  };
+
+  const stage = session?.stage ?? 1;
+  const shown = view ?? stage;
+  const generating = !!session?.generating;
+  const stale = !!session?.generating_since && loadedAt - new Date(session.generating_since).getTime() > 3 * 60_000;
+  const isReviewer = !!session && me === session.reviewer_email.toLowerCase();
+  const isApprover = !!session?.approver_email && me === session.approver_email.toLowerCase();
+  const canEdit = isReviewer && !generating && !busy;
+
+  const of = useCallback((k: Kind) => items.filter((i) => i.kind === k), [items]);
+  const analyses = of('analysis'); const scope = of('scope'); const changes = of('change'); const tests = of('test');
+  const ready = useMemo(() => [
+    analyses.length > 0 && analyses.every((a) => a.decision) && analyses.some((a) => a.decision === 'applicable'),
+    scope.length > 0 && scope.every((s) => s.decision && s.decision !== 'needs_review'),
+    changes.length > 0 && changes.every((c) => c.decision) && changes.some((c) => c.decision === 'approved'),
+    tests.length > 0 && tests.every((t) => t.decision === 'planned') && !!(session?.regression_context ?? '').trim(),
+    session?.deploy_status === 'succeeded',
+  ], [analyses, scope, changes, tests, session]);
+  const submitted = (i: number) => i + 1 < stage || (i === 1 && !!session?.scope_submitted_at);
+
+  const decide = (it: Item, decision: string | null) =>
+    call('review_decide', { p_item: it.id, p_decision: decision, p_note: notes[it.id] ?? it.note ?? null });
+  const saveNote = (it: Item) => {
+    const n = notes[it.id];
+    if (n === undefined || n === (it.note ?? '') || !it.decision) return;
+    void call('review_decide', { p_item: it.id, p_decision: it.decision, p_note: n });
+  };
+  const submit = (i: number) => call('review_submit', { p_session: session!.id, p_stage: i + 1 }, i !== 3)
+    .then((ok) => { if (ok) setView(null); });
+
+  const noteBox = (it: Item, placeholder: string) => (
+    <input type="text" className="w-full rounded-md border border-line bg-surface px-2 py-1 text-xs text-ink disabled:opacity-60"
+      placeholder={placeholder} disabled={!canEdit} aria-label={`Note for ${it.code}`}
+      value={notes[it.id] ?? it.note ?? ''}
+      onChange={(e) => setNotes((n) => ({ ...n, [it.id]: e.target.value }))} onBlur={() => saveNote(it)} />
+  );
+
+  const card = (it: Item, tone: string, children: React.ReactNode) => (
+    <div key={it.id} className={`space-y-2 rounded-md border p-3 ${tone}`}>
+      <div className="flex flex-wrap items-baseline gap-2">
+        <span className="rounded bg-sky-100 px-1.5 py-0.5 text-[11px] font-semibold text-sky-900">{it.code}</span>
+        {it.area && <span className="text-[11px] font-semibold text-muted">{it.area}</span>}
+        <span className="flex-1 text-sm font-semibold text-ink">{it.title}</span>
+        {it.confidence != null && <span className="text-[11px] font-bold text-primary">AI confidence {it.confidence}%</span>}
+        {it.severity && <span className={`rounded px-1.5 py-0.5 text-[11px] font-semibold ${sevTone(it.severity)}`}>{it.severity}</span>}
+        {it.effort_hours != null && <span className="text-[11px] font-bold text-primary">{it.effort_hours} h</span>}
+      </div>
+      {it.body && <div className={`text-xs text-ink/80 ${proseClass}`} dangerouslySetInnerHTML={{ __html: markdownToHtml(it.body) }} />}
+      {it.source_codes?.length > 0 && <div className="text-[11px] text-muted">From {it.source_codes.join(', ')}</div>}
+      {children}
+      {it.decided_by && <div className="text-[11px] text-muted">Decided by {it.decided_by} · {it.decided_at ? fmt(it.decided_at) : ''}</div>}
+    </div>
+  );
+  const tone = (d: string | null, yes: string[]) => d === 'needs_review' ? 'border-amber-300 bg-amber-50/60'
+    : d && yes.includes(d) ? 'border-primary/40 bg-primary/5' : d ? 'border-line bg-surface-2/60' : 'border-line bg-surface';
+
+  const bar = (i: number, label: string) => {
+    if (i + 1 !== stage || submitted(i)) return null;
+    return (
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
+        <span className="text-[11px] text-muted">{ready[i] ? 'Ready. Your decisions are logged.' : 'Every item needs a human decision before you can continue.'}</span>
+        <Button size="sm" disabled={!canEdit || !ready[i]} onClick={() => { void submit(i); }}>{label}</Button>
+      </div>
+    );
+  };
+
+  /* ------------------------------------------------------------ stage views */
+
+  const v1 = () => (
+    <div className="space-y-2">
+      <div className="grid gap-2 sm:grid-cols-2">
+        <div className="rounded-md border border-line bg-surface p-3"><div className="text-xs font-semibold text-ink">Symptom</div>
+          <div className={`text-xs ${proseClass}`} dangerouslySetInnerHTML={{ __html: markdownToHtml(session?.symptom_md ?? '—') }} /></div>
+        <div className="rounded-md border border-line bg-surface p-3"><div className="text-xs font-semibold text-ink">Business impact</div>
+          <div className={`text-xs ${proseClass}`} dangerouslySetInnerHTML={{ __html: markdownToHtml(session?.impact_md ?? '—') }} /></div>
+      </div>
+      {(session?.kb_matches ?? []).length > 0 && (
+        <div className="rounded-md border border-sky-200 bg-sky-50/60 p-2 text-xs text-sky-900">
+          <div className="flex items-center gap-1 font-semibold"><BookOpen size={12} /> Matches in the knowledge base</div>
+          {session!.kb_matches.map((k) => <div key={k.kb_id}>#{k.ticket_number}: {k.why}</div>)}
+        </div>
+      )}
+      {analyses.map((a) => card(a, tone(a.decision, ['applicable']), <>
+        <div className="flex flex-wrap gap-2">
+          <Choice name={`an-${a.id}`} value="applicable" current={a.decision} label="Applicable" disabled={!canEdit} onPick={(v) => { void decide(a, v); }} />
+          <Choice name={`an-${a.id}`} value="not_applicable" current={a.decision} label="Not applicable" disabled={!canEdit} onPick={(v) => { void decide(a, v); }} />
+        </div>
+        {noteBox(a, 'Reviewer note or override reason (optional)')}
+      </>))}
+      {bar(0, 'Confirm and go to scope')}
+    </div>
+  );
+
+  const v2 = () => (
+    <div className="space-y-2">
+      <div className="text-[11px] text-muted">{scope.filter((s) => s.decision && s.decision !== 'needs_review').length} of {scope.length} verified</div>
+      {scope.map((s) => card(s, tone(s.decision, ['impacted']), <>
+        <div className="flex flex-wrap gap-2">
+          {([['impacted', 'Verified, impacted'], ['not_applicable', 'Not applicable'], ['needs_review', 'Needs review']] as const).map(([v, l]) =>
+            <Choice key={v} name={`sc-${s.id}`} value={v} current={s.decision} label={l} disabled={!canEdit} onPick={(x) => { void decide(s, x); }} />)}
+        </div>
+        {noteBox(s, 'Note or override reason (optional)')}
+      </>))}
+      {bar(1, 'Submit impact assessment')}
+    </div>
+  );
+
+  const v3 = () => (
+    <div className="space-y-2">
+      <p className="text-[11px] text-muted">Built only from the analyses you marked applicable and the components you verified impacted.</p>
+      {changes.map((c) => card(c, tone(c.decision, ['approved']), <>
+        <div className="flex flex-wrap gap-2">
+          <Choice name={`ch-${c.id}`} value="approved" current={c.decision} label="Approve" disabled={!canEdit} onPick={(v) => { void decide(c, v); }} />
+          <Choice name={`ch-${c.id}`} value="rejected" current={c.decision} label="Reject" disabled={!canEdit || !(notes[c.id] ?? c.note ?? '').trim()} onPick={(v) => { void decide(c, v); }} />
+        </div>
+        {noteBox(c, 'Reason (required to reject)')}
+      </>))}
+      <div className="text-[11px] font-semibold text-ink">Estimated effort: {changes.filter((c) => c.decision !== 'rejected').reduce((a, c) => a + Number(c.effort_hours ?? 0), 0)} hours</div>
+      {bar(2, 'Go to testing')}
+    </div>
+  );
+
+  const v4 = () => (
+    <div className="space-y-2">
+      {tests.map((t) => (
+        <label key={t.id} className="flex items-start gap-2 border-b border-line py-2">
+          <input type="checkbox" className="mt-0.5 h-4 w-4" checked={t.decision === 'planned'} disabled={!canEdit}
+            onChange={(e) => { void decide(t, e.target.checked ? 'planned' : null); }} />
+          <span className="flex-1">
+            <span className="text-sm font-semibold text-ink">{t.code} · {t.title}</span>
+            {t.area && <span className="ml-2 text-[11px] text-muted">{t.area}</span>}
+            {t.body && <span className="block text-xs text-ink/70">{t.body}</span>}
+            {t.source_codes?.length > 0 && <span className="block text-[11px] text-muted">Covers {t.source_codes.join(', ')}</span>}
+          </span>
+        </label>
+      ))}
+      <Textarea label="Regression scope and context" rows={3} disabled={!canEdit}
+        value={ctx ?? session?.regression_context ?? ''} onChange={(e) => setCtx(e.target.value)}
+        onBlur={() => { if (ctx !== null && ctx !== (session?.regression_context ?? '')) void call('review_set_context', { p_session: session!.id, p_context: ctx }).then(() => setCtx(null)); }}
+        placeholder="e.g. Regression of the full sales process (lead to Closed Won) for all record types" />
+      <div className="flex gap-2">
+        <input type="text" className="flex-1 rounded-md border border-line bg-surface px-2 py-1 text-sm" value={newTest} disabled={!canEdit}
+          onChange={(e) => setNewTest(e.target.value)} placeholder="Add a test the AI missed" aria-label="New test" />
+        <Button size="sm" variant="secondary" disabled={!canEdit || !newTest.trim()}
+          onClick={() => { void call('review_add_test', { p_session: session!.id, p_title: newTest }).then((ok) => { if (ok) setNewTest(''); }); }}>Add test</Button>
+      </div>
+      {bar(3, 'Go to deployment')}
+    </div>
+  );
+
+  const prodBlock = () => session && (
+    <div className="rounded-md border border-line bg-surface p-3 text-xs">
+      {session.prod_status === 'approved' ? (
+        <div className="flex items-center gap-2 text-emerald-800"><Unlock size={14} /> Production promotion approved by {session.prod_approved_by} · {session.prod_ref} · {session.prod_approved_at ? fmt(session.prod_approved_at) : ''}</div>
+      ) : (
+        <div className="space-y-2">
+          <div className="flex items-center gap-2 font-semibold text-ink"><Lock size={14} /> Promote to production — locked until change approval</div>
+          <div className="text-muted">Approver: {session.approver_email ?? 'not named yet (set it under People)'}. The reviewer cannot approve their own change.</div>
+          {isApprover && stage >= 6 && session.deploy_status === 'succeeded' && (
+            <div className="flex gap-2">
+              <input type="text" className="flex-1 rounded-md border border-line bg-surface px-2 py-1" value={prodRef}
+                onChange={(e) => setProdRef(e.target.value)} placeholder="CAB or client sign-off reference" aria-label="Change approval reference" />
+              <Button size="sm" disabled={busy || !prodRef.trim()} onClick={() => { void call('review_approve_production', { p_session: session.id, p_ref: prodRef }); }}>Approve for production</Button>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+
+  const v5 = () => (
+    <div className="space-y-3">
+      <p className="text-[11px] text-muted">The Cockpit does not deploy to client orgs. Deploy the approved package to a sandbox with your usual tooling (SF CLI / change set, RunSpecifiedTests), then record the result here.</p>
+      <div className="text-xs text-ink">Package: {changes.filter((c) => c.decision === 'approved').map((c) => c.code).join(', ') || '—'}</div>
+      {session?.deploy_status !== 'not_deployed' && (
+        <div className={`rounded-md border p-2 text-xs ${session?.deploy_status === 'succeeded' ? 'border-emerald-300 bg-emerald-50 text-emerald-900' : 'border-red-300 bg-red-50 text-red-900'}`}>
+          {session?.deploy_status === 'succeeded' ? 'Deploy succeeded' : 'Deploy failed'} to {session?.deploy_target}{session?.deploy_ref ? ` · ${session.deploy_ref}` : ''} · recorded by {session?.deployed_by} {session?.deployed_at ? fmt(session.deployed_at) : ''}
+          {session?.deploy_log && <pre className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap rounded bg-slate-900 p-2 font-mono text-[11px] text-slate-100">{session.deploy_log}</pre>}
+        </div>
+      )}
+      {isReviewer && (
+        <div className="grid gap-2 sm:grid-cols-2">
+          <Input label="Target sandbox" value={dep.target} list="review-sandboxes" disabled={!canEdit}
+            onChange={(e) => setDep({ ...dep, target: e.target.value })} placeholder="e.g. UAT (Full sandbox)" />
+          <datalist id="review-sandboxes"><option value="UAT (Full sandbox)" /><option value="QA (Partial sandbox)" /><option value={`DEV-${ticketNumber} (Developer)`} /></datalist>
+          <label className="text-xs font-semibold text-muted">Result
+            <select className="mt-1 block w-full rounded-md border border-line bg-surface px-2 py-1.5 text-sm text-ink" value={dep.status} disabled={!canEdit}
+              onChange={(e) => setDep({ ...dep, status: e.target.value })}>
+              <option value="succeeded">Succeeded</option><option value="failed">Failed</option>
+            </select>
+          </label>
+          <Input label="Deployment ID or reference" value={dep.ref} disabled={!canEdit} onChange={(e) => setDep({ ...dep, ref: e.target.value })} placeholder="0Af… or release tag" />
+          <div className="sm:col-span-2"><Textarea label="Deploy log (paste)" rows={3} value={dep.log} disabled={!canEdit} onChange={(e) => setDep({ ...dep, log: e.target.value })} /></div>
+          <div className="sm:col-span-2"><Button size="sm" variant="secondary" disabled={!canEdit || !dep.target.trim()}
+            onClick={() => { void call('review_record_deploy', { p_session: session!.id, p_target: dep.target, p_status: dep.status, p_ref: dep.ref, p_log: dep.log }); }}>Record sandbox deployment</Button></div>
+        </div>
+      )}
+      {prodBlock()}
+      {bar(4, 'Generate design document')}
+    </div>
+  );
+
+  const doc = docs[docShown];
+  const v6 = () => (
+    <div className="space-y-2">
+      {prodBlock()}
+      {!doc && !generating && <p className="text-xs text-muted">No design document yet.</p>}
+      {doc && (
+        <>
+          <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted">
+            <span className="inline-flex items-center gap-1 rounded bg-emerald-100 px-1.5 py-0.5 font-semibold text-emerald-900"><CheckCircle2 size={11} /> Added to knowledge base</span>
+            <span>v{doc.version} · {fmt(doc.created_at)}</span>
+            {docs.length > 1 && (
+              <select className="rounded border border-line bg-surface px-1 py-0.5" value={docShown} onChange={(e) => setDocShown(Number(e.target.value))}>
+                {docs.map((d, i) => <option key={d.id} value={i}>v{d.version}</option>)}
+              </select>
+            )}
+            <span className="ml-auto flex items-center gap-3">
+              <button type="button" className="inline-flex items-center gap-1 hover:text-ink"
+                onClick={() => { void navigator.clipboard.writeText(doc.doc_md).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1500); }); }}>
+                <Copy size={12} /> {copied ? 'Copied' : 'Copy'}</button>
+              <button type="button" className="inline-flex items-center gap-1 hover:text-ink" onClick={() => {
+                const a = document.createElement('a');
+                a.href = URL.createObjectURL(new Blob([doc.doc_md], { type: 'text/markdown' }));
+                a.download = `CDD-${ticketNumber}-v${doc.version}.md`; a.click(); URL.revokeObjectURL(a.href);
+              }}><Download size={12} /> Markdown</button>
+              <button type="button" className="inline-flex items-center gap-1 hover:text-ink disabled:opacity-50" disabled={noteState !== 'idle'}
+                onClick={() => { setNoteState('posting'); void addInternalNote(ticketId, doc.doc_md, me || 'unknown').then(() => setNoteState('posted')); }}>
+                <StickyNote size={12} /> {noteState === 'posted' ? 'Posted as note' : 'Post as internal note'}</button>
+              {isReviewer && <button type="button" className="inline-flex items-center gap-1 hover:text-ink disabled:opacity-50" disabled={!canEdit}
+                onClick={() => { void call('review_request_document', { p_session: session!.id }, true).then(() => setDocShown(0)); }}>
+                <RotateCcw size={12} /> New version</button>}
+            </span>
+          </div>
+          <div className={`max-h-[36rem] overflow-auto rounded border border-line bg-surface p-3 ${proseClass}`}
+            dangerouslySetInnerHTML={{ __html: markdownToHtml(doc.doc_md) }} />
+        </>
+      )}
+    </div>
+  );
+
+  const views = [v1, v2, v3, v4, v5, v6];
+
+  /* ------------------------------------------------------------ render */
+
+  return (
+    <section className="rounded-lg border border-teal-200 bg-teal-50/40 p-4">
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="flex items-center gap-2 text-sm font-semibold text-teal-900"><ListChecks size={16} /> Review fix</div>
+        <span className="text-[11px] text-teal-900/70">AI drafts, the reviewer decides, every decision is logged</span>
+        <div className="ml-auto flex items-center gap-2">
+          <SectionTools className="order-last" />
+          {session && isReviewer && !generating && (
+            <Button size="sm" variant="ghost" disabled={busy}
+              onClick={() => { if (window.confirm('Start a new review? This one is archived (kept in the audit trail).')) void call('review_start', { p_ticket: ticketId, p_approver: session.approver_email }, true).then(() => setView(null)); }}>
+              <RotateCcw size={14} /> New review</Button>
+          )}
+        </div>
+      </div>
+
+      {!loaded && <p className="mt-3 text-xs text-muted"><Loader2 size={12} className="inline animate-spin" /> Loading…</p>}
+
+      {loaded && !session && (
+        <div className="mt-3 space-y-2">
+          <p className="text-xs text-ink/80">Opens a staged checklist: the AI proposes the top 3 root causes, scope, changes and tests from the ticket, the incident diagnosis, the deep dives and the knowledge base. You verify each item before the next stage unlocks. It ends in a change design document filed in the knowledge base.</p>
+          <div className="flex flex-wrap items-end gap-2">
+            <div className="min-w-[16rem] flex-1"><Input label="Production approver (optional, not you)" value={approver}
+              onChange={(e) => setApprover(e.target.value)} placeholder="name@simpliigence.com" /></div>
+            <Button size="sm" disabled={busy} onClick={() => { void call('review_start', { p_ticket: ticketId, p_approver: approver || null }, true); }}>
+              {busy ? <Loader2 size={14} className="animate-spin" /> : <ListChecks size={14} />} Start review</Button>
+          </div>
+          <p className="text-[11px] text-muted">You become the reviewer. Only the reviewer can decide items; the approver unlocks production.</p>
+        </div>
+      )}
+
+      {session && (
+        <div className="mt-3 space-y-3">
+          <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted">
+            <Users size={12} /> Reviewer {session.reviewer_email} · production approver {session.approver_email ?? 'not set'}
+            {!editPeople && <button type="button" className="underline hover:text-ink" onClick={() => { setPeopleR(session.reviewer_email); setPeopleA(session.approver_email ?? ''); setEditPeople(true); }}>Change</button>}
+            {!isReviewer && <span className="text-amber-700">· read-only for you</span>}
+          </div>
+          {editPeople && (
+            <div className="flex flex-wrap items-end gap-2">
+              <div className="min-w-[12rem] flex-1"><Input label="Reviewer" value={peopleR} onChange={(e) => setPeopleR(e.target.value)} /></div>
+              <div className="min-w-[12rem] flex-1"><Input label="Production approver" value={peopleA} onChange={(e) => setPeopleA(e.target.value)} /></div>
+              <Button size="sm" disabled={busy || generating} onClick={() => { void call('review_set_people', { p_session: session.id, p_reviewer: peopleR, p_approver: peopleA }).then((ok) => { if (ok) setEditPeople(false); }); }}>Save</Button>
+              <Button size="sm" variant="ghost" onClick={() => setEditPeople(false)}>Cancel</Button>
+            </div>
+          )}
+
+          <nav className="flex flex-wrap gap-1" aria-label="Review fix steps">
+            {STAGES.map((n, i) => {
+              const unlocked = i + 1 <= stage; const cur = i + 1 === shown; const done = submitted(i) || (i === 5 && docs.length > 0);
+              return (
+                <button key={n} type="button" disabled={!unlocked} aria-current={cur ? 'step' : undefined} onClick={() => setView(i + 1)}
+                  className={`inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-semibold ${cur ? 'bg-surface text-ink shadow-sm ring-1 ring-line' : 'text-muted hover:text-ink'} disabled:cursor-not-allowed disabled:opacity-50`}>
+                  <span className={`grid h-5 w-5 place-items-center rounded-full text-[10px] ${done ? 'bg-primary text-white' : cur ? 'bg-amber-400 text-slate-900' : 'bg-surface-2 text-muted'}`}>{i + 1}</span>{n}
+                </button>
+              );
+            })}
+          </nav>
+
+          {shown < stage && isReviewer && (
+            <p className="text-[11px] text-amber-700">Changing a decision here clears every later stage, which must then be decided again.</p>
+          )}
+
+          {generating && (
+            <div className="flex flex-wrap items-center gap-2 text-xs text-teal-900/80">
+              <Loader2 size={14} className="animate-spin" /> {GEN_LABEL[session.generating!] ?? 'Working…'} Usually 30–90 seconds.
+              {stale && <Button size="sm" variant="secondary" disabled={busy} onClick={() => { void call('review_retry', { p_session: session.id }, true); }}>Retry</Button>}
+            </div>
+          )}
+          {session.error && !generating && (
+            <div className="flex flex-wrap items-center gap-2 text-xs text-red-700">
+              AI step failed: {session.error}
+              <Button size="sm" variant="secondary" disabled={busy} onClick={() => { void call('review_retry', { p_session: session.id }, true); }}>Retry</Button>
+            </div>
+          )}
+          {error && <div className="text-xs text-red-600">{error}</div>}
+
+          {!(generating && shown === stage) && views[shown - 1]()}
+
+          <div className="border-t border-line pt-2">
+            <button type="button" className="inline-flex items-center gap-1 text-xs font-semibold text-muted hover:text-ink" onClick={() => setShowLog((s) => !s)}>
+              <History size={12} /> Human decision log ({events.filter((e) => e.actor_type === 'human').length}) · {showLog ? 'hide' : 'show'}
+            </button>
+            {showLog && (
+              <ol className="mt-2 max-h-72 space-y-1 overflow-auto text-xs">
+                {events.map((e) => (
+                  <li key={e.id} className="border-b border-line pb-1">
+                    <span className="font-semibold text-ink">{time(e.at)}</span>{' '}
+                    <span className={e.actor_type === 'ai' ? 'text-violet-700' : e.actor_type === 'system' ? 'text-muted' : 'text-ink'}>
+                      {e.actor_type === 'ai' ? 'AI' : e.actor}</span>
+                    {e.stage ? ` · stage ${e.stage}` : ''} · {e.action}{e.detail ? ` — ${e.detail}` : ''}
+                  </li>
+                ))}
+              </ol>
+            )}
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}

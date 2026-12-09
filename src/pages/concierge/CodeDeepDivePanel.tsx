@@ -10,8 +10,9 @@ import { ReadinessReview } from './ReadinessReview';
 import { parseReadinessText, type ReadinessData } from './readinessReport';
 import {
   Code2, Loader2, Check, X, MessageSquarePlus, PencilLine, ChevronDown, ChevronUp, Bot, User, Cog,
-  RotateCcw, ShieldCheck, AlertTriangle, FileInput,
+  RotateCcw, ShieldCheck, AlertTriangle, FileInput, Cloud,
 } from 'lucide-react';
+import { announceIncidentProgress, notifyDive, runOrgAnalysisWithSavedLogin, useIncidentProgressChanged } from './incidentProgressBus';
 
 /**
  * "Deep Dive from code" on a Concierge ticket: the ADLC engine reads the client's code (an
@@ -21,12 +22,19 @@ import {
  * deep dive while a step is running.
  *
  * Stages: code check -> readiness -> BA -> scope -> analysis -> architect / tech lead -> developer.
+ *
+ * The same gates also run a deep dive started from Deep Dive Analysis (source 'org'): there the
+ * org analysis is what the BA and the architect / tech lead decide on, every decision is applied
+ * in the cockpit only, and "Add context and rerun" runs the org analysis again with the account's
+ * saved login (the ADLC engine needs code, so it is not used).
  */
 
 type Stage = 'code_check' | 'readiness' | 'ba_gate' | 'scope' | 'analysis' | 'architect_gate' | 'developer' | 'rejected' | 'error';
 
 interface Dive {
   id: string;
+  source: 'code' | 'org';
+  org_analysis_id: string | null;
   stage: Stage;
   pending_action: string | null;
   progress: string | null;
@@ -105,6 +113,7 @@ const KIND: Record<string, string> = {
   impact: 'Impact', investigation: 'Investigation', design: 'Design', report: 'Report', error: 'Error',
   imported_analysis: 'Existing analysis used',
 };
+const ORG_KIND: Record<string, string> = { code_check: 'Org analysis started', investigation: 'Org analysis', gate: 'Gate (cockpit only)' };
 const fmt = (iso: string) => new Date(iso).toLocaleString();
 const splitList = (s: string) => s.split(/[\n,]+/).map((x) => x.trim()).filter(Boolean);
 const isDemo = (name: string) => name.trim().toLowerCase().endsWith('-demo');
@@ -126,23 +135,36 @@ export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachm
   const [formOpen, setFormOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
 
+  const [orgRun, setOrgRun] = useState<{ status: string; progress: string | null; org_name: string | null } | null>(null);
   const zips = useMemo(() => attachments.filter((a) => a.fileName.toLowerCase().endsWith('.zip')), [attachments]);
 
   const load = useCallback(async () => {
     const { data: rows } = await supabase.from('ticket_code_dives').select('*')
       .eq('ticket_id', ticketId).order('created_at', { ascending: false }).limit(1);
     const d = (rows?.[0] as Dive | undefined) ?? null;
-    setDive(d);
+    setDive((prev) => {
+      // An org deep dive moves on when its org analysis ends, not through the worker: ask for the
+      // email to whoever it now waits for (the function sends it once per state).
+      if (d && d.source === 'org' && prev?.id === d.id && prev.stage === 'code_check' && d.stage !== 'code_check') notifyDive(d.id);
+      return d;
+    });
+    if (d?.source === 'org' && d.org_analysis_id) {
+      const { data: run } = await supabase.from('ticket_org_analyses').select('status, progress, org_name')
+        .eq('id', d.org_analysis_id).maybeSingle();
+      setOrgRun((run as typeof orgRun) ?? null);
+    } else setOrgRun(null);
     if (d) {
       const { data: evs } = await supabase.from('ticket_code_dive_events').select('*')
         .eq('dive_id', d.id).order('created_at');
       setEvents((evs ?? []) as DiveEvent[]);
     } else setEvents([]);
     // Code analyses already saved on the ticket: offered at the Scope step instead of a rerun.
-    const { data: an } = await supabase.from('ticket_org_analyses')
+    // On a deep dive from the org, any finished analysis on the ticket (org or code) can be taken.
+    let q = supabase.from('ticket_org_analyses')
       .select('id, created_at, created_by, org_name, extra_context, analysis_md, usage')
-      .eq('ticket_id', ticketId).eq('connection', 'code').eq('status', 'done')
-      .order('created_at', { ascending: false });
+      .eq('ticket_id', ticketId).eq('status', 'done');
+    if (d?.source !== 'org') q = q.eq('connection', 'code');
+    const { data: an } = await q.order('created_at', { ascending: false });
     setSaved(((an ?? []) as SavedAnalysis[]).filter((a) => (a.analysis_md ?? '').trim()));
   }, [ticketId]);
 
@@ -160,12 +182,18 @@ export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachm
     return () => window.clearTimeout(t);
   }, [load, loadAccount]);
 
-  // Poll while the worker is on a step.
+  useIncidentProgressChanged(ticketId, load);
+
+  const isOrg = dive?.source === 'org';
+  // An org deep dive is working while its org analysis runs (no worker step).
+  const orgRunning = !!dive && isOrg && dive.stage === 'code_check' && !dive.error;
+
+  // Poll while the worker is on a step, or the org analysis runs.
   useEffect(() => {
-    if (!dive?.pending_action) return;
+    if (!dive?.pending_action && !orgRunning) return;
     const t = setInterval(() => { void load(); }, 4000);
     return () => clearInterval(t);
-  }, [dive?.pending_action, load]);
+  }, [dive?.pending_action, orgRunning, load]);
 
   const call = async (fn: string, args: Record<string, unknown>) => {
     setBusy(true); setError(null);
@@ -173,30 +201,55 @@ export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachm
     setBusy(false);
     if (err) { setError(err.message); return false; }
     await load();
+    announceIncidentProgress(ticketId);
     return true;
   };
 
-  // Approvals on an imported analysis are applied in the cockpit, not by the worker, so the
-  // email to whoever is next is asked for here.
-  const notify = (diveId: string) => { void supabase.functions.invoke('code-dive-notify', { body: { dive_id: diveId } }); };
+  // Approvals on an imported analysis or on an org deep dive are applied in the cockpit, not by
+  // the worker, so the email to whoever is next is asked for here.
   const decide = async (approve: boolean, note: string | null) => {
     if (!dive) return false;
     const ok = await call('code_dive_decide', { p_dive_id: dive.id, p_approve: approve, p_note: note });
-    if (ok && dive.stage === 'architect_gate' && dive.imported_analysis_id) notify(dive.id);
+    if (ok && (dive.source === 'org' || (dive.stage === 'architect_gate' && dive.imported_analysis_id))) notifyDive(dive.id);
     return ok;
   };
 
+  /** Org deep dive: run the org analysis again (saved login) with every context so far, and link it. */
+  const orgRerun = async (role: 'ba' | 'architect' | null, text: string, replace: boolean,
+    objects: string[] = [], components: string[] = []) => {
+    if (!dive) return false;
+    setBusy(true); setError(null);
+    try {
+      const extra = orgContext(events, role && text.trim() ? { role, text, replace, actor: me } : null,
+        objects.length + components.length ? [...objects, ...components] : [...dive.scope_objects, ...dive.scope_components]);
+      const runId = await runOrgAnalysisWithSavedLogin(ticketId, extra);
+      const { error: err } = await supabase.rpc('code_dive_org_rerun', {
+        p_dive_id: dive.id, p_analysis_id: runId, p_text: text.trim() || null, p_replace: replace,
+        p_objects: objects.length ? objects : null, p_components: components.length ? components : null,
+      });
+      if (err) throw err;
+      await load();
+      announceIncidentProgress(ticketId);
+      return true;
+    } catch (e) {
+      setError((e as Error).message);
+      return false;
+    } finally { setBusy(false); }
+  };
+
   const open = dive && !['developer', 'rejected', 'error'].includes(dive.stage);
-  const running = !!dive?.pending_action;
+  const running = !!dive?.pending_action || orgRunning;
   const latest = (kind: string) => [...events].reverse().find((e) => e.kind === kind);
 
   return (
     <section className="rounded-lg border border-violet-200 bg-violet-50/40 p-4">
       <div className="flex flex-wrap items-center gap-2">
         <div className="flex items-center gap-2 text-sm font-semibold text-violet-900">
-          <Code2 size={16} /> Deep Dive from code
+          {isOrg ? <><Cloud size={16} /> Incident progress: Deep Dive Analysis (org)</> : <><Code2 size={16} /> Deep Dive from code</>}
         </div>
-        <span className="text-[11px] text-violet-900/70">ADLC engine · reads the client's code, no org login</span>
+        <span className="text-[11px] text-violet-900/70">
+          {isOrg ? 'started from Deep Dive Analysis · gates decided in the cockpit' : 'ADLC engine · reads the client\'s code, no org login'}
+        </span>
         <div className="ml-auto flex items-center gap-1">
           <SectionTools className="order-last" />
           {!open && !formOpen && (
@@ -221,7 +274,8 @@ export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachm
           {running && (
             <div className="flex items-center gap-2 rounded border border-violet-200 bg-surface px-3 py-2 text-sm text-ink">
               <Loader2 size={14} className="animate-spin text-violet-700" />
-              {dive.progress ?? 'Waiting for the ADLC worker…'}
+              {isOrg ? (orgRun?.progress ?? dive.progress ?? 'Deep Dive Analysis: reading the client\'s org')
+                : (dive.progress ?? 'Waiting for the ADLC worker…')}
             </div>
           )}
 
@@ -230,13 +284,21 @@ export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachm
               <div className="flex items-center gap-2 font-medium"><AlertTriangle size={14} /> The last step failed</div>
               <div className="mt-1 whitespace-pre-wrap text-xs">{dive.error}</div>
               <Button size="sm" variant="secondary" className="mt-2" disabled={busy}
-                onClick={() => void call('code_dive_retry', { p_dive_id: dive.id })}>
-                <RotateCcw size={12} /> Retry
+                onClick={() => void (isOrg ? orgRerun(null, '', false) : call('code_dive_retry', { p_dive_id: dive.id }))}>
+                {busy ? <Loader2 size={12} className="animate-spin" /> : <RotateCcw size={12} />} {isOrg ? 'Run the org analysis again' : 'Retry'}
               </Button>
             </div>
           )}
 
-          {!running && !dive.error && dive.stage === 'ba_gate' && (
+          {!running && !dive.error && dive.stage === 'ba_gate' && isOrg && (
+            <GateCard title="BA: incident accepted" role="ba" owner={dive.ba_email} me={me} busy={busy}
+              summary={<><OrgBanner dive={dive} orgName={orgRun?.org_name ?? null} /><Markdown md={dive.result_md ?? ''} /></>}
+              rerunNote="Add context and rerun, or Change context, runs the org analysis again with the saved login (2–5 minutes)."
+              onDecide={decide}
+              onContext={(text, replace) => orgRerun('ba', text, replace)} />
+          )}
+
+          {!running && !dive.error && dive.stage === 'ba_gate' && !isOrg && (
             <ReadinessReview key={`${dive.id}:${dive.version}:${latest('readiness')?.id ?? ''}`}
               report={readinessOf(latest('readiness'))} diveId={dive.id} version={dive.version}
               owner={dive.ba_email} me={me} busy={busy}
@@ -248,7 +310,9 @@ export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachm
 
           {!running && !dive.error && dive.stage === 'scope' && (
             <ScopeCard dive={dive} me={me} busy={busy} saved={saved}
-              onSubmit={(objects, components) => call('code_dive_set_scope', { p_dive_id: dive.id, p_objects: objects, p_components: components })}
+              onSubmit={(objects, components) => isOrg
+                ? orgRerun('architect', '', false, objects, components)
+                : call('code_dive_set_scope', { p_dive_id: dive.id, p_objects: objects, p_components: components })}
               onUseExisting={(analysisId, objects, components) => call('code_dive_use_existing', {
                 p_dive_id: dive.id, p_analysis_id: analysisId,
                 p_objects: objects.length ? objects : null, p_components: components.length ? components : null,
@@ -258,13 +322,14 @@ export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachm
           {!running && !dive.error && dive.stage === 'architect_gate' && (
             <GateCard title="Architect / tech lead: fix approach approved" role="architect" owner={dive.architect_email} me={me} busy={busy}
               summary={<>
-                {dive.imported_analysis_id && <ImportedBanner dive={dive} />}
+                {isOrg ? <OrgBanner dive={dive} orgName={orgRun?.org_name ?? null} /> : dive.imported_analysis_id && <ImportedBanner dive={dive} />}
                 <Markdown md={dive.result_md ?? latest('design')?.body_md ?? ''} />
               </>}
-              needScope={!!dive.imported_analysis_id && dive.scope_objects.length + dive.scope_components.length === 0}
-              rerunNote={dive.imported_analysis_id ? 'Add context and rerun, or Change context, runs the engine\'s full analysis from the scope (about 5 minutes).' : undefined}
+              needScope={!isOrg && !!dive.imported_analysis_id && dive.scope_objects.length + dive.scope_components.length === 0}
+              rerunNote={isOrg ? 'Add context and rerun, or Change context, runs the org analysis again with the saved login (2–5 minutes).'
+                : dive.imported_analysis_id ? 'Add context and rerun, or Change context, runs the engine\'s full analysis from the scope (about 5 minutes).' : undefined}
               onDecide={decide}
-              onContext={(text, replace, objects, components) => call('code_dive_add_context', {
+              onContext={(text, replace, objects, components) => isOrg ? orgRerun('architect', text, replace, objects, components) : call('code_dive_add_context', {
                 p_dive_id: dive.id, p_text: text, p_replace: replace,
                 p_objects: objects?.length ? objects : null, p_components: components?.length ? components : null,
               })} />
@@ -275,7 +340,11 @@ export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachm
               <div className="flex items-center gap-2 text-sm font-semibold text-emerald-900">
                 <ShieldCheck size={14} /> Approved by the BA and the architect / tech lead: handed to {dive.developer_email ?? 'the developer'}
               </div>
-              {dive.imported_analysis_id && (
+              {isOrg ? (
+                <div className="mt-1.5 inline-flex items-center gap-1.5 rounded bg-sky-100 px-1.5 py-0.5 text-[11px] font-medium text-sky-900">
+                  <Cloud size={11} /> Approved on the Deep Dive Analysis of the client's org · recorded in the cockpit only
+                </div>
+              ) : dive.imported_analysis_id && (
                 <div className="mt-1.5 inline-flex items-center gap-1.5 rounded bg-amber-100 px-1.5 py-0.5 text-[11px] font-medium text-amber-900">
                   <FileInput size={11} /> Approved on an {importedLabel(dive)} · recorded in the cockpit only, not by the ADLC engine
                 </div>
@@ -309,6 +378,7 @@ export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachm
       {!dive && !formOpen && (
         <p className="mt-2 text-xs text-muted">
           Attach the client's code as a .zip on this ticket (or give its repository), then start. #{ticketNumber}
+          {' '}Or start incident progress from Deep Dive Analysis above, with the client's org.
         </p>
       )}
     </section>
@@ -546,7 +616,11 @@ function ScopeCard({ dive, me, busy, saved, onSubmit, onUseExisting }: {
         <span className="font-semibold text-ink">Scope for the impact analysis</span>
         <span className="ml-auto text-xs text-muted">{mine ? 'Your step' : `Waiting for ${dive.architect_email ?? '—'} (Architect / tech lead)`}</span>
       </div>
-      <p className="mt-1 text-xs text-muted">Name what the incident touches. The engine matches names exactly; it does not guess from the ticket's words.</p>
+      <p className="mt-1 text-xs text-muted">
+        {dive.source === 'org'
+          ? 'Take the org analysis the BA approved as the design, or name what the incident touches and run the org analysis again with that scope.'
+          : 'Name what the incident touches. The engine matches names exactly; it does not guess from the ticket\'s words.'}
+      </p>
       {mine && (
         <div className="mt-2 space-y-2">
           <Input label="Objects" value={objects} onChange={(e) => setObjects(e.target.value)} placeholder="Crew_Resource_Time_Log__c" />
@@ -555,11 +629,11 @@ function ScopeCard({ dive, me, busy, saved, onSubmit, onUseExisting }: {
           <div className="flex flex-wrap gap-2">
             <Button size="sm" disabled={busy || !(objects.trim() || components.trim())}
               onClick={() => void onSubmit(splitList(objects), splitList(components))}>
-              Run the analysis
+              {dive.source === 'org' ? 'Run the org analysis again with this scope' : 'Run the analysis'}
             </Button>
             {saved.length > 0 && !picking && (
               <Button size="sm" variant="secondary" disabled={busy} onClick={() => { setPick(saved[0].id); setPicking(true); }}>
-                <FileInput size={12} /> Use existing analysis
+                <FileInput size={12} /> {dive.source === 'org' ? 'Use the org analysis' : 'Use existing analysis'}
               </Button>
             )}
           </div>
@@ -577,9 +651,9 @@ function ScopeCard({ dive, me, busy, saved, onSubmit, onUseExisting }: {
               {chosen.extra_context && <p className="text-[11px] text-muted">Context of that run: {chosen.extra_context}</p>}
               <div className="rounded border border-line bg-surface p-2"><Markdown md={chosen.analysis_md ?? ''} /></div>
               <p className="text-[11px] text-muted">
-                No engine run and no model cost. The dive goes to your architect / tech lead gate with this analysis as the design.
-                Your decision there is recorded in the cockpit only (the ADLC engine never ran this design) and is labelled as approved on an imported analysis.
-                Any scope typed above is kept for a later rerun.
+                {dive.source === 'org'
+                  ? 'No new run. The deep dive goes to your architect / tech lead gate with this analysis as the design; your decision there is recorded in the cockpit only. Any scope typed above is kept for a later rerun.'
+                  : 'No engine run and no model cost. The dive goes to your architect / tech lead gate with this analysis as the design. Your decision there is recorded in the cockpit only (the ADLC engine never ran this design) and is labelled as approved on an imported analysis. Any scope typed above is kept for a later rerun.'}
               </p>
               <div className="flex gap-2">
                 <Button size="sm" disabled={busy}
@@ -636,7 +710,7 @@ function History({ events }: { events: DiveEvent[] }) {
           <li key={e.id} className="rounded border border-line bg-surface px-2 py-1.5 text-xs">
             <div className="flex flex-wrap items-center gap-2">
               <Icon size={12} className={e.actor_type === 'ai' ? 'text-violet-700' : e.actor_type === 'human' ? 'text-emerald-700' : 'text-muted'} />
-              <span className="font-medium text-ink">{KIND[e.kind] ?? e.kind}</span>
+              <span className="font-medium text-ink">{e.data?.source === 'org' ? (ORG_KIND[e.kind] ?? KIND[e.kind] ?? e.kind) : (KIND[e.kind] ?? e.kind)}</span>
               {(e.kind === 'imported_analysis' || (e.kind === 'gate' && e.data?.imported === true)) && (
                 <span className="rounded bg-amber-100 px-1 text-[10px] font-medium text-amber-900">
                   {e.kind === 'gate' ? `${e.data?.approve ? 'approved' : 'rejected'} on an imported analysis · cockpit only` : 'imported analysis · not rerun'}
@@ -674,4 +748,31 @@ function ImportedBanner({ dive }: { dive: Dive }) {
 function Markdown({ md }: { md: string }) {
   if (!md.trim()) return null;
   return <div className={`${proseClass} max-h-[28rem] overflow-auto`} dangerouslySetInnerHTML={{ __html: markdownToHtml(md) }} />;
+}
+
+function OrgBanner({ dive, orgName }: { dive: Dive; orgName: string | null }) {
+  return (
+    <div className="mb-2 flex flex-wrap items-center gap-1.5 rounded bg-sky-100 px-2 py-1 text-[11px] text-sky-900">
+      <Cloud size={11} />
+      <span className="font-medium">Deep Dive Analysis of the client's org{orgName ? ` (${orgName})` : ''}</span>
+      <span>· analysis {(dive.imported_analysis_id ?? dive.org_analysis_id ?? '').slice(0, 8)} · decisions here are recorded in the cockpit only</span>
+    </div>
+  );
+}
+
+/** The context for a new org analysis: every BA and architect / tech lead context so far (a
+ * "Change context" replaces that role's earlier ones), the one being added, and the scope. */
+function orgContext(events: DiveEvent[], add: { role: 'ba' | 'architect'; text: string; replace: boolean; actor: string } | null,
+  scope: string[]): string {
+  const all = events.filter((e) => e.kind === 'context' && (e.role === 'ba' || e.role === 'architect') && e.body_md)
+    .map((e) => ({ role: e.role as 'ba' | 'architect', text: e.body_md as string, replace: e.data?.replace === true, actor: e.actor ?? '' }));
+  if (add) all.push(add);
+  let kept: typeof all = [];
+  for (const c of all) {
+    if (c.replace) kept = kept.filter((k) => k.role !== c.role);
+    kept.push(c);
+  }
+  const parts = kept.map((k) => `${k.role === 'ba' ? 'BA' : 'Architect / tech lead'}${k.actor ? ` (${k.actor})` : ''}: ${k.text}`);
+  if (scope.length) parts.push(`Scope named by the architect / tech lead (focus the analysis on these): ${scope.join(', ')}`);
+  return parts.join('\n\n');
 }

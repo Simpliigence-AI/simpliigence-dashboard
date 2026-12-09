@@ -10,6 +10,9 @@
  *                     architect approved an imported analysis, which the engine never saw)
  *   rejected       -> the BA, the architect and the person who started it
  *   error          -> the person who started it and the BA: a step failed
+ * A deep dive started from Deep Dive Analysis (source 'org') moves through the same states without
+ * the worker: the cockpit calls this after each change, and the worker calls it for those deep
+ * dives every minute. Its emails show the org analysis instead of the engine's readiness or design.
  * Each email sent is recorded in ticket_code_dive_events (kind 'report', data.notification), which
  * is also how repeats are prevented.
  *
@@ -70,6 +73,25 @@ function plan(d: Dive): { key: string; to: string[]; cc: string[]; what: string;
       what: 'A step of the deep dive failed', ask: `Open the ticket, read the error and press Retry.<br><br><i>${esc(d.error)}</i>` };
   }
   if (d.pending_action) return null; // the worker is still on it
+  if (d.source === 'org') {
+    switch (d.stage) {
+      case 'ba_gate': return { key: `ba_gate:v${d.version}:org`, to: uniq([d.ba_email]), cc: [],
+        what: 'Your BA decision is needed',
+        ask: 'The Deep Dive Analysis of the client\'s org is below. On the ticket you can approve, add or change context (this runs the org analysis again), or reject. Decisions are recorded in the cockpit.' };
+      case 'scope': return { key: `scope:v${d.version}`, to: uniq([d.architect_email]), cc: [],
+        what: 'The BA approved: take the org analysis or name the scope',
+        ask: 'Use the org analysis the BA approved as the design, or name what the incident touches and run the org analysis again.' };
+      case 'architect_gate': return { key: `architect_gate:v${d.version}:org`, to: uniq([d.architect_email]), cc: [],
+        what: 'Your architect / tech lead decision is needed',
+        ask: 'The Deep Dive Analysis of the client\'s org is the design. Approve, add or change context (this runs the org analysis again), or reject.' };
+      case 'developer': return { key: `developer:v${d.version}`, to: uniq([d.developer_email ?? d.architect_email]),
+        cc: uniq([d.ba_email, d.architect_email]).filter((e) => e !== (d.developer_email ?? '').toLowerCase()),
+        what: 'Approved by the BA and the architect / tech lead: handed to you',
+        ask: 'Approved on the Deep Dive Analysis of the client\'s org, recorded in the cockpit. The fix approach is on the ticket.' };
+      case 'rejected': break;
+      default: return null;
+    }
+  }
   switch (d.stage) {
     case 'ba_gate': return { key: `ba_gate:v${d.version}:full`, to: uniq([d.ba_email]), cc: [],
       what: 'Your BA decision is needed',
@@ -174,7 +196,9 @@ Deno.serve(async (req) => {
     const { data: t } = await db.from('tickets').select('ticket_number, subject, account').eq('id', d.ticket_id).single();
     const subject = `#${t?.ticket_number ?? ''} ${p.what}: ${t?.subject ?? ''}`.slice(0, 250);
     let detail = '';
-    if (d.stage === 'ba_gate') {
+    if (d.source === 'org' && ['ba_gate', 'architect_gate', 'developer'].includes(d.stage) && d.result_md) {
+      detail = mdHtml(d.result_md);
+    } else if (d.stage === 'ba_gate') {
       const { data: ev } = await db.from('ticket_code_dive_events').select('body_md, data')
         .eq('dive_id', dive_id).eq('kind', 'readiness').order('created_at', { ascending: false }).limit(1);
       detail = readinessHtml((ev?.[0]?.data?.report as Report) ?? null, ev?.[0]?.body_md ?? '');

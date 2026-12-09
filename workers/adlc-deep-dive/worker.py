@@ -14,7 +14,9 @@ Actions
     apply_ba         apply the BA's decision -> approved: waits for the architect's scope
     analyse          impact (with the architect's names), investigation, design -> waits for the
                      architect / tech lead
-    rerun_design     architect added or changed context: reject with it, redo the design
+    rerun_design     architect added or changed context: reject with it, redo the design. On an
+                     imported analysis (taken from a saved run, no engine design yet) it is a full
+                     analysis with the context instead
     apply_architect  apply the architect's decision -> approved: handed to the developer
 
 Environment
@@ -473,7 +475,10 @@ def design_step(db: Db, dive: dict, ticket: dict, rerun_note: str | None = None)
     body = handoff.read_text() if handoff else out
     db.event(dive, "design", "ai", body[:30000], {"gate": gate_of(out), "seconds": round(took, 1)})
     db.update(dive["id"], {"stage": "architect_gate", "pending_action": None, "progress": None,
-                           "error": None, "result_md": summary(db, dive, body), "cost_usd": spent(run)})
+                           "error": None, "result_md": summary(db, dive, body), "cost_usd": spent(run),
+                           # the engine has designed it now: no longer an imported analysis
+                           "imported_analysis_id": None, "imported_run_id": None,
+                           "imported_saved_at": None, "imported_by": None})
 
 
 def summary(db: Db, dive: dict, design: str) -> str:
@@ -528,6 +533,12 @@ def handle(db: Db, dive: dict) -> None:
         db.update(dive["id"], {"stage": "scope" if approved else "rejected", "pending_action": None,
                                "progress": None, "error": None})
     elif action == "analyse":
+        analyse_step(db, dive, ticket)
+    elif action == "rerun_design" and dive.get("imported_analysis_id"):
+        # The design shown came from a saved analysis; the engine has no design gate to reject.
+        # Run the normal analysis from the scope, with the architect's context in the incident.
+        contexts = [e for e in db.events(dive["id"]) if e["kind"] == "context" and e.get("role") in ("ba", "architect")]
+        write_story(dive, ticket, contexts)
         analyse_step(db, dive, ticket)
     elif action == "rerun_design":
         design_step(db, dive, ticket, f"Context added: {note}")

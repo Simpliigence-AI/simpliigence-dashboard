@@ -10,7 +10,7 @@ import { ReadinessReview } from './ReadinessReview';
 import { parseReadinessText, type ReadinessData } from './readinessReport';
 import {
   Code2, Loader2, Check, X, MessageSquarePlus, PencilLine, ChevronDown, ChevronUp, Bot, User, Cog,
-  RotateCcw, ShieldCheck, AlertTriangle,
+  RotateCcw, ShieldCheck, AlertTriangle, FileInput,
 } from 'lucide-react';
 
 /**
@@ -48,6 +48,10 @@ interface Dive {
   readiness_verdict: string | null;
   result_md: string | null;
   cost_usd: number | null;
+  imported_analysis_id: string | null;
+  imported_run_id: string | null;
+  imported_saved_at: string | null;
+  imported_by: string | null;
   version: number;
   created_by: string | null;
   created_at: string;
@@ -63,6 +67,17 @@ interface DiveEvent {
   body_md: string | null;
   data: Record<string, unknown>;
   created_at: string;
+}
+
+/** A code analysis saved on the ticket (ticket_org_analyses, connection 'code'). */
+interface SavedAnalysis {
+  id: string;
+  created_at: string;
+  created_by: string | null;
+  org_name: string | null;
+  extra_context: string | null;
+  analysis_md: string | null;
+  usage: { run_id?: string } | null;
 }
 
 interface AccountDefaults {
@@ -88,10 +103,15 @@ const ROLE: Record<string, string> = { ba: 'BA', architect: 'Architect / tech le
 const KIND: Record<string, string> = {
   code_check: 'Code check', readiness: 'Readiness', context: 'Context', gate: 'Gate', scope: 'Scope',
   impact: 'Impact', investigation: 'Investigation', design: 'Design', report: 'Report', error: 'Error',
+  imported_analysis: 'Existing analysis used',
 };
 const fmt = (iso: string) => new Date(iso).toLocaleString();
 const splitList = (s: string) => s.split(/[\n,]+/).map((x) => x.trim()).filter(Boolean);
 const isDemo = (name: string) => name.trim().toLowerCase().endsWith('-demo');
+const fmtDay = (iso: string) => new Date(iso).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+const runOf = (a: SavedAnalysis) => a.usage?.run_id ? `run ${a.usage.run_id.slice(0, 8)}` : `analysis ${a.id.slice(0, 8)}`;
+/** "imported analysis (run b815ccc6, saved 5 Dec 2026)" for a dive whose design came from a saved analysis. */
+const importedLabel = (d: Dive) => `imported analysis (${d.imported_run_id ? `run ${d.imported_run_id.slice(0, 8)}` : `analysis ${(d.imported_analysis_id ?? '').slice(0, 8)}`}${d.imported_saved_at ? `, saved ${fmtDay(d.imported_saved_at)}` : ''})`;
 
 export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachments }: {
   ticketId: string; ticketNumber: string; accountName: string; attachments: ConciergeAttachment[];
@@ -99,6 +119,7 @@ export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachm
   const me = (useAuthStore((s) => s.currentUser)?.email ?? '').toLowerCase();
   const [dive, setDive] = useState<Dive | null>(null);
   const [events, setEvents] = useState<DiveEvent[]>([]);
+  const [saved, setSaved] = useState<SavedAnalysis[]>([]);
   const [account, setAccount] = useState<AccountDefaults | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -117,6 +138,12 @@ export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachm
         .eq('dive_id', d.id).order('created_at');
       setEvents((evs ?? []) as DiveEvent[]);
     } else setEvents([]);
+    // Code analyses already saved on the ticket: offered at the Scope step instead of a rerun.
+    const { data: an } = await supabase.from('ticket_org_analyses')
+      .select('id, created_at, created_by, org_name, extra_context, analysis_md, usage')
+      .eq('ticket_id', ticketId).eq('connection', 'code').eq('status', 'done')
+      .order('created_at', { ascending: false });
+    setSaved(((an ?? []) as SavedAnalysis[]).filter((a) => (a.analysis_md ?? '').trim()));
   }, [ticketId]);
 
   const loadAccount = useCallback(async () => {
@@ -147,6 +174,16 @@ export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachm
     if (err) { setError(err.message); return false; }
     await load();
     return true;
+  };
+
+  // Approvals on an imported analysis are applied in the cockpit, not by the worker, so the
+  // email to whoever is next is asked for here.
+  const notify = (diveId: string) => { void supabase.functions.invoke('code-dive-notify', { body: { dive_id: diveId } }); };
+  const decide = async (approve: boolean, note: string | null) => {
+    if (!dive) return false;
+    const ok = await call('code_dive_decide', { p_dive_id: dive.id, p_approve: approve, p_note: note });
+    if (ok && dive.stage === 'architect_gate' && dive.imported_analysis_id) notify(dive.id);
+    return ok;
   };
 
   const open = dive && !['developer', 'rejected', 'error'].includes(dive.stage);
@@ -210,15 +247,27 @@ export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachm
           )}
 
           {!running && !dive.error && dive.stage === 'scope' && (
-            <ScopeCard dive={dive} me={me} busy={busy}
-              onSubmit={(objects, components) => call('code_dive_set_scope', { p_dive_id: dive.id, p_objects: objects, p_components: components })} />
+            <ScopeCard dive={dive} me={me} busy={busy} saved={saved}
+              onSubmit={(objects, components) => call('code_dive_set_scope', { p_dive_id: dive.id, p_objects: objects, p_components: components })}
+              onUseExisting={(analysisId, objects, components) => call('code_dive_use_existing', {
+                p_dive_id: dive.id, p_analysis_id: analysisId,
+                p_objects: objects.length ? objects : null, p_components: components.length ? components : null,
+              })} />
           )}
 
           {!running && !dive.error && dive.stage === 'architect_gate' && (
             <GateCard title="Architect / tech lead: fix approach approved" role="architect" owner={dive.architect_email} me={me} busy={busy}
-              summary={<Markdown md={dive.result_md ?? latest('design')?.body_md ?? ''} />}
-              onDecide={(approve, note) => call('code_dive_decide', { p_dive_id: dive.id, p_approve: approve, p_note: note })}
-              onContext={(text, replace) => call('code_dive_add_context', { p_dive_id: dive.id, p_text: text, p_replace: replace })} />
+              summary={<>
+                {dive.imported_analysis_id && <ImportedBanner dive={dive} />}
+                <Markdown md={dive.result_md ?? latest('design')?.body_md ?? ''} />
+              </>}
+              needScope={!!dive.imported_analysis_id && dive.scope_objects.length + dive.scope_components.length === 0}
+              rerunNote={dive.imported_analysis_id ? 'Add context and rerun, or Change context, runs the engine\'s full analysis from the scope (about 5 minutes).' : undefined}
+              onDecide={decide}
+              onContext={(text, replace, objects, components) => call('code_dive_add_context', {
+                p_dive_id: dive.id, p_text: text, p_replace: replace,
+                p_objects: objects?.length ? objects : null, p_components: components?.length ? components : null,
+              })} />
           )}
 
           {dive.stage === 'developer' && (
@@ -226,6 +275,11 @@ export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachm
               <div className="flex items-center gap-2 text-sm font-semibold text-emerald-900">
                 <ShieldCheck size={14} /> Approved by the BA and the architect / tech lead: handed to {dive.developer_email ?? 'the developer'}
               </div>
+              {dive.imported_analysis_id && (
+                <div className="mt-1.5 inline-flex items-center gap-1.5 rounded bg-amber-100 px-1.5 py-0.5 text-[11px] font-medium text-amber-900">
+                  <FileInput size={11} /> Approved on an {importedLabel(dive)} · recorded in the cockpit only, not by the ADLC engine
+                </div>
+              )}
               <div className="mt-2"><Markdown md={dive.result_md ?? ''} /></div>
             </div>
           )}
@@ -409,18 +463,26 @@ function readinessOf(ev?: DiveEvent): ReadinessData {
   return r ?? parseReadinessText(ev?.body_md ?? '');
 }
 
-function GateCard({ title, role, owner, me, busy, summary, onDecide, onContext }: {
+function GateCard({ title, role, owner, me, busy, summary, needScope, rerunNote, onDecide, onContext }: {
   title: string; role: 'ba' | 'architect'; owner: string | null; me: string; busy: boolean;
   summary: React.ReactNode;
+  /** An imported analysis with no scope: the rerun is the engine's first analysis and needs one. */
+  needScope?: boolean;
+  rerunNote?: string;
   onDecide: (approve: boolean, note: string | null) => Promise<boolean>;
-  onContext: (text: string, replace: boolean) => Promise<boolean>;
+  onContext: (text: string, replace: boolean, objects?: string[], components?: string[]) => Promise<boolean>;
 }) {
   const mine = !!owner && owner.toLowerCase() === me;
   const [text, setText] = useState('');
+  const [objects, setObjects] = useState('');
+  const [components, setComponents] = useState('');
   const [mode, setMode] = useState<'add' | 'change' | 'reject' | null>(null);
+  const askScope = !!needScope && (mode === 'add' || mode === 'change');
+  const scopeGiven = !!(objects.trim() || components.trim());
   const submit = async () => {
-    const ok = mode === 'reject' ? await onDecide(false, text) : await onContext(text, mode === 'change');
-    if (ok) { setText(''); setMode(null); }
+    const ok = mode === 'reject' ? await onDecide(false, text)
+      : await onContext(text, mode === 'change', splitList(objects), splitList(components));
+    if (ok) { setText(''); setObjects(''); setComponents(''); setMode(null); }
   };
   return (
     <div className="rounded border border-violet-300 bg-surface p-3">
@@ -433,6 +495,7 @@ function GateCard({ title, role, owner, me, busy, summary, onDecide, onContext }
       <div className="mt-2">{summary}</div>
       {mine && (
         <div className="mt-3 space-y-2">
+          {rerunNote && <p className="text-[11px] text-muted">{rerunNote}</p>}
           <div className="flex flex-wrap gap-2">
             <Button size="sm" disabled={busy} onClick={() => void onDecide(true, null)}><Check size={12} /> Approve</Button>
             <Button size="sm" variant="secondary" disabled={busy} onClick={() => setMode('add')}><MessageSquarePlus size={12} /> Add context and rerun</Button>
@@ -445,8 +508,15 @@ function GateCard({ title, role, owner, me, busy, summary, onDecide, onContext }
                 placeholder={mode === 'reject' ? 'Why it is rejected'
                   : mode === 'change' ? `Your context replaces the ${ROLE[role]}'s earlier context`
                     : role === 'ba' ? 'Answers to the questions, scope, rules, acceptance criteria' : 'Constraints or decisions for the design'} />
+              {askScope && (
+                <div className="mt-2 space-y-2 rounded border border-violet-200 bg-violet-50/40 p-2">
+                  <p className="text-[11px] text-muted">The engine has not analysed this ticket yet. Name what the incident touches for its analysis.</p>
+                  <Input label="Objects" value={objects} onChange={(e) => setObjects(e.target.value)} placeholder="Crew_Resource_Time_Log__c" />
+                  <Textarea label="Fields, classes, flows or screens (one per line)" rows={2} value={components} onChange={(e) => setComponents(e.target.value)} />
+                </div>
+              )}
               <div className="mt-1 flex gap-2">
-                <Button size="sm" disabled={busy || !text.trim()} onClick={() => void submit()}>
+                <Button size="sm" disabled={busy || !text.trim() || (askScope && !scopeGiven)} onClick={() => void submit()}>
                   {mode === 'reject' ? 'Reject' : mode === 'change' ? 'Replace context and rerun' : 'Add and rerun'}
                 </Button>
                 <Button size="sm" variant="ghost" onClick={() => { setMode(null); setText(''); }}>Cancel</Button>
@@ -459,12 +529,17 @@ function GateCard({ title, role, owner, me, busy, summary, onDecide, onContext }
   );
 }
 
-function ScopeCard({ dive, me, busy, onSubmit }: {
-  dive: Dive; me: string; busy: boolean; onSubmit: (objects: string[], components: string[]) => Promise<boolean>;
+function ScopeCard({ dive, me, busy, saved, onSubmit, onUseExisting }: {
+  dive: Dive; me: string; busy: boolean; saved: SavedAnalysis[];
+  onSubmit: (objects: string[], components: string[]) => Promise<boolean>;
+  onUseExisting: (analysisId: string, objects: string[], components: string[]) => Promise<boolean>;
 }) {
   const mine = (dive.architect_email ?? '').toLowerCase() === me;
   const [objects, setObjects] = useState('');
   const [components, setComponents] = useState('');
+  const [picking, setPicking] = useState(false);
+  const [pick, setPick] = useState<string>(saved[0]?.id ?? '');
+  const chosen = saved.find((a) => a.id === pick) ?? saved[0];
   return (
     <div className="rounded border border-violet-300 bg-surface p-3 text-sm">
       <div className="flex flex-wrap items-center gap-2">
@@ -477,10 +552,44 @@ function ScopeCard({ dive, me, busy, onSubmit }: {
           <Input label="Objects" value={objects} onChange={(e) => setObjects(e.target.value)} placeholder="Crew_Resource_Time_Log__c" />
           <Textarea label="Fields, classes, flows or screens (one per line)" rows={3} value={components} onChange={(e) => setComponents(e.target.value)}
             placeholder={'Crew_Resource_Time_Log__c.LabourHours__c\nApex: WorkAreaAllocationController'} />
-          <Button size="sm" disabled={busy || !(objects.trim() || components.trim())}
-            onClick={() => void onSubmit(splitList(objects), splitList(components))}>
-            Run the analysis
-          </Button>
+          <div className="flex flex-wrap gap-2">
+            <Button size="sm" disabled={busy || !(objects.trim() || components.trim())}
+              onClick={() => void onSubmit(splitList(objects), splitList(components))}>
+              Run the analysis
+            </Button>
+            {saved.length > 0 && !picking && (
+              <Button size="sm" variant="secondary" disabled={busy} onClick={() => { setPick(saved[0].id); setPicking(true); }}>
+                <FileInput size={12} /> Use existing analysis
+              </Button>
+            )}
+          </div>
+          {picking && chosen && (
+            <div className="space-y-2 rounded border border-amber-200 bg-amber-50/40 p-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-ink">Use an analysis already saved on this ticket</span>
+                <button type="button" onClick={() => setPicking(false)} aria-label="Close" className="text-muted hover:text-ink"><X size={14} /></button>
+              </div>
+              <Select label="Saved analysis" value={chosen.id} onChange={(e) => setPick(e.target.value)}
+                options={saved.map((a, i) => ({
+                  value: a.id,
+                  label: `${runOf(a)} · saved ${fmtDay(a.created_at)}${a.org_name ? ` · ${a.org_name}` : ''}${i === 0 ? ' (latest)' : ''}`,
+                }))} />
+              {chosen.extra_context && <p className="text-[11px] text-muted">Context of that run: {chosen.extra_context}</p>}
+              <div className="rounded border border-line bg-surface p-2"><Markdown md={chosen.analysis_md ?? ''} /></div>
+              <p className="text-[11px] text-muted">
+                No engine run and no model cost. The dive goes to your architect / tech lead gate with this analysis as the design.
+                Your decision there is recorded in the cockpit only (the ADLC engine never ran this design) and is labelled as approved on an imported analysis.
+                Any scope typed above is kept for a later rerun.
+              </p>
+              <div className="flex gap-2">
+                <Button size="sm" disabled={busy}
+                  onClick={async () => { if (await onUseExisting(chosen.id, splitList(objects), splitList(components))) setPicking(false); }}>
+                  {busy ? <Loader2 size={12} className="animate-spin" /> : <Check size={12} />} Use this analysis
+                </Button>
+                <Button size="sm" variant="ghost" onClick={() => setPicking(false)}>Cancel</Button>
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -528,6 +637,11 @@ function History({ events }: { events: DiveEvent[] }) {
             <div className="flex flex-wrap items-center gap-2">
               <Icon size={12} className={e.actor_type === 'ai' ? 'text-violet-700' : e.actor_type === 'human' ? 'text-emerald-700' : 'text-muted'} />
               <span className="font-medium text-ink">{KIND[e.kind] ?? e.kind}</span>
+              {(e.kind === 'imported_analysis' || (e.kind === 'gate' && e.data?.imported === true)) && (
+                <span className="rounded bg-amber-100 px-1 text-[10px] font-medium text-amber-900">
+                  {e.kind === 'gate' ? `${e.data?.approve ? 'approved' : 'rejected'} on an imported analysis · cockpit only` : 'imported analysis · not rerun'}
+                </span>
+              )}
               <span className="text-muted">{who}</span>
               <span className="text-muted">v{e.version}</span>
               <span className="ml-auto text-muted">{fmt(e.created_at)}</span>
@@ -544,6 +658,16 @@ function History({ events }: { events: DiveEvent[] }) {
         );
       })}
     </ul>
+  );
+}
+
+function ImportedBanner({ dive }: { dive: Dive }) {
+  return (
+    <div className="mb-2 flex flex-wrap items-center gap-1.5 rounded bg-amber-100 px-2 py-1 text-[11px] text-amber-900">
+      <FileInput size={11} />
+      <span className="font-medium">Existing analysis, not rerun</span>
+      <span>· {importedLabel(dive)}{dive.imported_by ? ` · used by ${dive.imported_by}` : ''} · decisions here are recorded in the cockpit only</span>
+    </div>
   );
 }
 

@@ -15,9 +15,9 @@
  *                      writes only the knowledge base fields (pattern, signature, check first,
  *                      tags) and the rollback note, from those decisions
  *
- * Evidence it reads (never changes): the ticket and its thread, the ADLC Incident diagnosis
- * (accepted first), the latest org deep dive, the latest Deep Dive from code, the latest
- * independent code review, and the knowledge base from earlier reviews.
+ * Evidence it reads (never changes): the ticket and its thread, the documents attached to it
+ * (PDF, Word .docx, text), the ADLC Incident diagnosis (accepted first), the latest org deep dive,
+ * the latest Deep Dive from code, the latest independent code review, and the knowledge base.
  *
  *   build     stage 5  the code change for the APPROVED changes, from the metadata on the ticket
  *                      (human code review follows; see build_deploy.ts)

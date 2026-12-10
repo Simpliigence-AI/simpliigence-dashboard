@@ -19,8 +19,13 @@
  * (accepted first), the latest org deep dive, the latest Deep Dive from code, the latest
  * independent code review, and the knowledge base from earlier reviews.
  *
- * Input:  { sessionId }
- * Output: { ok, generating }   (generating = the step started, or null if nothing to do)
+ *   build     stage 5  the code change for the APPROVED changes, from the metadata on the ticket
+ *                      (human code review follows; see build_deploy.ts)
+ *
+ * Input:  { sessionId }                                → runs the pending AI step
+ *         { action: 'deploy', sessionId, buildId, useSaved | loginUrl, username, password, token }
+ *                                                      → deploys an approved build to a sandbox
+ * Output: { ok, generating } / { ok, deployId }
  *
  * Secrets: ANTHROPIC_API_KEY (SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY are
  * provided by the platform).
@@ -33,6 +38,7 @@ const env = (name: string) => Deno.env.get(name);
 
 // @ts-expect-error esm.sh
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+import { buildStep, loadTicketCode, packageBuild, startDeploy, checkDeploy, assertDeployable, DeployError } from './build_deploy.ts';
 
 const ANTHROPIC_API_KEY = env('ANTHROPIC_API_KEY');
 const SUPABASE_URL = env('SUPABASE_URL')!;
@@ -283,6 +289,10 @@ async function stepDocument(admin: Db, s: Row, items: Row[]) {
   const ok = changes.filter((i) => i.decision === 'approved');
   const rej = changes.filter((i) => i.decision === 'rejected');
   const tests = items.filter((i) => i.kind === 'test');
+  const build = ((await admin.from('ticket_review_builds').select('version, files, test_classes, reviewed_by, reviewed_at, ai_assisted')
+    .eq('session_id', s.id).eq('status', 'approved').eq('superseded', false).order('version', { ascending: false }).limit(1)).data ?? [])[0] as Row | undefined;
+  const dep = ((await admin.from('ticket_review_deploys').select('status, org_name, sf_deploy_id, test_level, tests_run, tests_failed, coverage')
+    .eq('session_id', s.id).order('started_at', { ascending: false }).limit(1)).data ?? [])[0] as Row | undefined;
 
   // The AI writes only the KB fields and the rollback note, from the human decisions.
   const prompt = `A fix review has been completed by a human reviewer. From ONLY these verified decisions, write the knowledge base entry and the rollback note.
@@ -337,6 +347,8 @@ TASK. pattern: the reusable failure pattern in one sentence, no client names. si
     s.regression_context ? `\n**Regression scope:** ${s.regression_context}` : '',
     `## 6. Deployment and rollback`,
     `Sandbox: ${s.deploy_target ?? '—'} — ${s.deploy_status}${s.deploy_ref ? `, reference ${s.deploy_ref}` : ''}, recorded by ${s.deployed_by ?? '—'}. Production promotion needs change approval (CAB or client sign-off) by ${s.approver_email ?? 'a named approver'}.`,
+    build ? `**Build v${build.version}** (AI-assisted: ${build.ai_assisted ? 'yes' : 'no'}), human code review by ${build.reviewed_by ?? '—'}: ${((build.files ?? []) as Row[]).map((f) => `${f.path} (${f.action})`).join(', ')}. Tests: ${((build.test_classes ?? []) as string[]).join(', ') || '—'}.` : '',
+    dep ? `**Cockpit deployment:** ${dep.status} to ${dep.org_name ?? '—'} (${dep.sf_deploy_id ?? 'no id'}), ${dep.test_level}${dep.tests_run != null ? `, ${dep.tests_run - (dep.tests_failed ?? 0)}/${dep.tests_run} tests passed` : ''}${((dep.coverage ?? []) as Row[]).length ? `, coverage ${((dep.coverage ?? []) as Row[]).filter((c) => c.pct != null).map((c) => `${c.name} ${c.pct}%`).join(', ')}` : ''}.` : '',
     `**Rollback:** ${str(json.rollback, 1200)}`,
     `## 7. Knowledge base entry`,
     `- **Pattern:** ${kb.pattern}\n- **Signature:** ${kb.signature}\n- **Check first:** ${kb.check_first}\n- **Tags:** ${kb.tags.join(' · ')}`,
@@ -357,6 +369,17 @@ async function runStep(admin: Db, sessionId: string, by: string) {
     .eq('superseded', false).order('kind').order('sort');
   const items = (all ?? []) as Row[];
   try {
+    if (kind === 'build') {
+      const ctx = ((await admin.from('ticket_review_events').select('detail').eq('session_id', sessionId)
+        .eq('action', 'Build requested').order('at', { ascending: false }).limit(1)).data ?? [])[0]?.detail ?? null;
+      const b = await buildStep(admin, ANTHROPIC_API_KEY!, MODEL, s, items, ctx);
+      const { error } = await admin.rpc('review_ai_put_build', {
+        p_session: sessionId, p_summary: b.summary, p_files: b.files, p_tests: b.tests, p_source_note: b.note,
+        p_context: ctx, p_by: by, p_model: MODEL, p_usage: b.usage,
+      });
+      if (error) throw new Error(error.message);
+      return;
+    }
     if (kind === 'document') {
       const { md, kb, usage } = await stepDocument(admin, s, items);
       const { error } = await admin.rpc('review_ai_file_doc', {
@@ -378,6 +401,114 @@ async function runStep(admin: Db, sessionId: string, by: string) {
   }
 }
 
+/* ------------------------------------------------------------ deploy */
+
+const xEsc = (v: string) => v.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const xTag = (xml: string, t: string) => xml.match(new RegExp(`<(?:\\w+:)?${t}>([\\s\\S]*?)</(?:\\w+:)?${t}>`))?.[1];
+
+function loginUrlOf(raw: string): string {
+  let u = (raw || '').trim();
+  if (!u || u === 'production') return 'https://login.salesforce.com';
+  if (u === 'sandbox') return 'https://test.salesforce.com';
+  if (!/^https?:\/\//i.test(u)) u = `https://${u}`;
+  const host = new URL(u).hostname;
+  if (!/(\.salesforce\.com|\.force\.com)$/i.test(host)) throw new UserError('Login URL must be a Salesforce domain.');
+  return `https://${host}`;
+}
+
+async function sfLogin(loginUrl: string, username: string, password: string, token: string) {
+  const r = await fetch(`${loginUrl}/services/Soap/u/62.0`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/xml; charset=UTF-8', SOAPAction: 'login' },
+    body: `<?xml version="1.0" encoding="utf-8"?><env:Envelope xmlns:env="http://schemas.xmlsoap.org/soap/envelope/"><env:Body><n1:login xmlns:n1="urn:partner.soap.sforce.com"><n1:username>${xEsc(username)}</n1:username><n1:password>${xEsc(password + (token || ''))}</n1:password></n1:login></env:Body></env:Envelope>`,
+  });
+  const xml = await r.text();
+  const fault = xTag(xml, 'faultstring');
+  if (!r.ok || fault) throw new UserError(`Salesforce login failed: ${fault ?? `HTTP ${r.status}`}`, 401);
+  return { sessionId: xTag(xml, 'sessionId') ?? '', instanceUrl: new URL(xTag(xml, 'serverUrl') ?? '').origin, username: xTag(xml, 'userName') ?? username };
+}
+
+async function orgInfo(instanceUrl: string, sessionId: string): Promise<Row> {
+  const r = await fetch(`${instanceUrl}/services/data/v62.0/query/?q=${encodeURIComponent('SELECT Id, Name, OrganizationType, IsSandbox FROM Organization')}`,
+    { headers: { Authorization: `Bearer ${sessionId}`, Accept: 'application/json' } });
+  if (!r.ok) throw new UserError(`Logged in, but could not read the org: ${(await r.text()).slice(0, 200)}`, 403);
+  return ((await r.json()).records ?? [])[0] ?? {};
+}
+
+async function deploy(db: Db, admin: Db, email: string, b: Row) {
+  const sessionId = String(b.sessionId ?? ''); const buildId = String(b.buildId ?? '');
+  const { data: s } = await db.from('ticket_review_sessions').select('id, ticket_id, reviewer_email, stage').eq('id', sessionId).maybeSingle();
+  if (!s) throw new UserError('Review not found, or you do not have access to it.', 404);
+  if (String(s.reviewer_email).toLowerCase() !== email.toLowerCase()) throw new UserError(`Only the reviewer (${s.reviewer_email}) can deploy.`, 403);
+  const { data: build } = await admin.from('ticket_review_builds').select('*').eq('id', buildId).eq('session_id', sessionId).maybeSingle();
+  if (!build || build.status !== 'approved') throw new UserError('The build needs a human code review approval before it can be deployed.');
+
+  let loginUrl: string; let username: string; let password: string; let token: string;
+  if (b.useSaved) {
+    const { data: t } = await admin.from('tickets').select('account').eq('id', s.ticket_id).maybeSingle();
+    const account = String(t?.account ?? '').trim();
+    if (!account) throw new UserError('This ticket has no account, so there is no saved org login. Enter the sandbox login instead.');
+    const { data, error } = await admin.rpc('org_conn_get', { p_account_name: account });
+    if (error || !data) throw new UserError(`No saved org login for ${account}. Enter the sandbox login instead.`);
+    loginUrl = data.login_url; username = data.username ?? data.sf_username; password = data.secret?.password ?? ''; token = data.secret?.token ?? '';
+  } else {
+    loginUrl = loginUrlOf(String(b.loginUrl ?? 'sandbox'));
+    username = String(b.username ?? '').trim(); password = String(b.password ?? ''); token = String(b.token ?? '').trim();
+    if (!username || !password) throw new UserError('Username and password are required.');
+  }
+  const sf = await sfLogin(loginUrl, username, password, token);
+  const org = await orgInfo(sf.instanceUrl, sf.sessionId);
+  try { assertDeployable(org); } catch (e) { throw new UserError((e as DeployError).message, 403); }
+
+  const { files: ticketFiles } = await loadTicketCode(admin, s.ticket_id);
+  const pkg = await packageBuild(build, ticketFiles);
+  if (pkg.members.length === 0) throw new UserError(`Nothing deployable in this build (supported: Apex classes and triggers, LWC, Aura, Flows). Not packaged: ${pkg.skipped.join(', ')}`);
+  const tests = (build.test_classes ?? []) as string[];
+  const testLevel = tests.length ? 'RunSpecifiedTests' : 'NoTestRun';
+  const { data: deployId, error } = await admin.rpc('review_deploy_begin', {
+    p_session: sessionId, p_build: buildId, p_by: email, p_org_id: org.Id ?? null, p_org_name: org.Name ?? null,
+    p_org_type: org.IsSandbox ? 'Sandbox' : org.OrganizationType ?? null, p_is_sandbox: !!org.IsSandbox, p_username: sf.username, p_test_level: testLevel,
+  });
+  if (error) throw new UserError(error.message);
+  const log = (line: string) => admin.rpc('review_deploy_log', { p_deploy: deployId, p_line: line });
+  await log(`Logged in to ${org.Name} (${org.IsSandbox ? 'sandbox' : org.OrganizationType}) as ${sf.username}`);
+  await log(`Package: ${pkg.members.join(', ')}${pkg.skipped.length ? ` · not packaged: ${pkg.skipped.join(', ')}` : ''}`);
+  await log(`${testLevel}${tests.length ? `: ${tests.join(', ')}` : ''}`);
+
+  const work = (async () => {
+    try {
+      const { id } = await startDeploy(sf.instanceUrl, sf.sessionId, pkg.zipB64, tests);
+      await log(`Deployment ${id} queued`);
+      const started = Date.now(); let last = '';
+      while (Date.now() - started < 330_000) {
+        await new Promise((res) => setTimeout(res, 4000));
+        const st = await checkDeploy(sf.instanceUrl, sf.sessionId, id);
+        const line = `${st.status} · ${st.components}${st.testsRun ? ` · tests ${st.testsRun - st.testsFailed}/${st.testsRun} passed` : ''}${st.stateDetail ? ` · ${st.stateDetail}` : ''}`;
+        if (line !== last) { await log(line); last = line; }
+        if (st.done) {
+          for (const p of st.problems.slice(0, 20)) await log(`Component error: ${p}`);
+          for (const f of st.testFailures.slice(0, 20)) await log(`Test failure: ${f}`);
+          const cov = st.coverage.filter((c) => c.pct !== null).map((c) => `${c.name} ${c.pct}%`).join(', ');
+          if (cov) await log(`Coverage: ${cov}`);
+          await admin.rpc('review_deploy_finish', {
+            p_deploy: deployId, p_ok: st.ok, p_sf_id: id, p_tests_run: st.testsRun, p_tests_failed: st.testsFailed,
+            p_coverage: st.coverage, p_summary: st.ok ? `Deploy succeeded (${st.components})` : `Deploy ${st.status || 'failed'}${st.problems[0] ? `: ${st.problems[0]}` : st.testFailures[0] ? `: ${st.testFailures[0]}` : ''}`,
+          });
+          return;
+        }
+      }
+      await admin.rpc('review_deploy_finish', { p_deploy: deployId, p_ok: false, p_sf_id: id, p_tests_run: null, p_tests_failed: null, p_coverage: null,
+        p_summary: `Still running in Salesforce after 5.5 minutes. Check Setup → Deployment Status for ${id}, then record the result manually.` });
+    } catch (e) {
+      await admin.rpc('review_deploy_finish', { p_deploy: deployId, p_ok: false, p_sf_id: null, p_tests_run: null, p_tests_failed: null, p_coverage: null,
+        p_summary: `Deploy failed: ${(e as Error).message.slice(0, 400)}` });
+    }
+  })();
+  // @ts-expect-error Supabase edge runtime global
+  if (typeof EdgeRuntime !== 'undefined') EdgeRuntime.waitUntil(work); else await work;
+  return deployId as string;
+}
+
 // @ts-expect-error Deno global
 Deno.serve(async (req: Request) => {
   if (req.method === 'OPTIONS') return new Response(null, { headers: cors });
@@ -390,6 +521,11 @@ Deno.serve(async (req: Request) => {
     if (!email) return reply({ ok: false, error: 'Sign in required' }, 401);
 
     const b = (await req.json().catch(() => ({}))) as Row;
+    if (b.action === 'deploy') {
+      const admin = createClient(SUPABASE_URL, SERVICE_KEY, { auth: { persistSession: false } });
+      const deployId = await deploy(db, admin, email, b);
+      return reply({ ok: true, deployId });
+    }
     const sessionId = String(b.sessionId ?? '').trim();
     if (!sessionId) throw new UserError('sessionId required');
 

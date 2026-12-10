@@ -14,6 +14,10 @@
  * Input:  { ticketId: string, extraContext?: string }
  * Output: { ok, analysis: { id, analysis_md, created_at, created_by, model, inputs } }
  *
+ * v7 (10 Dec 2026): output limit 8000 -> 16000 tokens (thinking was eating the
+ * 8000 and cutting the diagnostic mid-sentence); stop_reason checked — a cut-off
+ * answer is marked "Analyse incomplète" and inputs.truncated = true.
+ *
  * Required secret: ANTHROPIC_API_KEY
  */
 
@@ -45,6 +49,7 @@ const ANTHROPIC_API_KEY = env('ANTHROPIC_API_KEY');
 const SUPABASE_URL = env('SUPABASE_URL')!;
 const SUPABASE_ANON_KEY = env('SUPABASE_ANON_KEY')!;
 const MODEL = 'claude-sonnet-5-5';
+const MAX_OUTPUT_TOKENS = 16000;
 const BUCKET = 'ticket-attachments';
 
 /* Input caps — keep one run well inside the request size and token budget. */
@@ -214,23 +219,31 @@ You are running inside Simpliigence's Delivery Cockpit, triggered by the "Analyz
 - Section 6 is mandatory: list what the AI produced and give a checklist for the Simpliigence engineer to tick as they verify each claim.
 - Output Markdown only. Start with a one-paragraph summary a delivery lead can read in 30 seconds.`;
 
-async function analyze(content: unknown[]): Promise<{ text: string; usage: Row | null }> {
+async function analyze(content: unknown[]): Promise<{ text: string; usage: Row | null; truncated: boolean }> {
   if (!ANTHROPIC_API_KEY) throw new UserError('ANTHROPIC_API_KEY secret is not set on this Supabase project', 500);
   const r = await fetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
     headers: { 'x-api-key': ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
     body: JSON.stringify({
       model: MODEL,
-      max_tokens: 8000,
+      max_tokens: MAX_OUTPUT_TOKENS,
       system: [{ type: 'text', text: `${ADLC_INCIDENT_SKILL}\n${RUN_NOTE}`, cache_control: { type: 'ephemeral' } }],
       messages: [{ role: 'user', content }],
     }),
   });
   if (!r.ok) throw new UserError(`Claude API failed: ${(await r.text()).slice(0, 300)}`, 502);
-  const j = (await r.json()) as { content?: Array<{ type: string; text?: string }>; usage?: Row };
+  const j = (await r.json()) as { content?: Array<{ type: string; text?: string }>; usage?: Row; stop_reason?: string };
   const text = (j.content ?? []).filter((b) => b.type === 'text').map((b) => b.text ?? '').join('').trim();
-  if (!text) throw new UserError('Claude returned an empty analysis — try again.', 502);
-  return { text, usage: j.usage ?? null };
+  const truncated = j.stop_reason === 'max_tokens';
+  if (!text) {
+    throw new UserError(truncated
+      ? `The analysis used its whole ${MAX_OUTPUT_TOKENS}-token output limit before writing anything — run it again.`
+      : 'Claude returned an empty analysis — try again.', 502);
+  }
+  const out = truncated
+    ? `> ⚠️ **Analyse incomplète / Incomplete analysis** — the answer hit the ${MAX_OUTPUT_TOKENS}-token output limit and stops part-way. Run the analysis again; do not accept this version.\n\n${text}\n\n> ⚠️ **Analyse tronquée ici / Cut off here.**`
+    : text;
+  return { text: out, usage: j.usage ? { ...j.usage, stop_reason: j.stop_reason ?? null } : null, truncated };
 }
 
 // @ts-expect-error Deno global
@@ -250,14 +263,14 @@ Deno.serve(async (req: Request) => {
     const extraContext = String(b.extraContext ?? '').trim().slice(0, 8000);
 
     const { content, inputs } = await buildContent(db, ticketId, extraContext);
-    const { text, usage } = await analyze(content);
+    const { text, usage, truncated } = await analyze(content);
 
     const { data: row, error } = await db.from('ticket_incident_analyses').insert({
       ticket_id: ticketId,
       analysis_md: text,
       skill_name: ADLC_INCIDENT_SKILL_NAME,
       model: MODEL,
-      inputs,
+      inputs: { ...inputs, truncated },
       usage,
       created_by: email,
     }).select('id, analysis_md, created_at, created_by, model, inputs').single();
@@ -269,7 +282,9 @@ Deno.serve(async (req: Request) => {
       ticket_id: ticketId,
       direction: 'system',
       from_email: email,
-      body_text: `ADLC Incident analysis run by ${email}.`,
+      body_text: truncated
+        ? `ADLC Incident analysis run by ${email} — INCOMPLETE (output limit reached), run it again.`
+        : `ADLC Incident analysis run by ${email}.`,
       received_at: new Date().toISOString(),
       created_by: email,
     });

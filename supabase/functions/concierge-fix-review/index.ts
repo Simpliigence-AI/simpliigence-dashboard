@@ -12,6 +12,10 @@
  * Input:  { ticketId, fileIds?: string[], pastedFix?: string, revision?: string }
  * Output: { ok, review: { id, review_md, blocking, created_at, created_by, revision, inputs } }
  *
+ * v5 (10 Dec 2026): output limit 8000 -> 16000 tokens; stop_reason checked — a
+ * cut-off review is marked "Revue incomplète", inputs.truncated = true, and
+ * blocking is left unset (a cut-off review cannot clear a fix).
+ *
  * Required secret: ANTHROPIC_API_KEY
  */
 
@@ -28,6 +32,7 @@ const ANTHROPIC_API_KEY = env('ANTHROPIC_API_KEY');
 const SUPABASE_URL = env('SUPABASE_URL')!;
 const SUPABASE_ANON_KEY = env('SUPABASE_ANON_KEY')!;
 const MODEL = 'claude-sonnet-5-5';
+const MAX_OUTPUT_TOKENS = 16000;
 const BUCKET = 'ticket-attachments';
 
 const MAX_SCREENSHOTS = 4;
@@ -178,23 +183,31 @@ You are the independent reviewer, running inside Simpliigence's Delivery Cockpit
 - End with the "Decision required" section and its exact line "Bloquant : oui/non" (French) or "Blocking: yes/no" (English).
 - Output Markdown only.`;
 
-async function review(content: unknown[]): Promise<{ text: string; usage: Row | null }> {
+async function review(content: unknown[]): Promise<{ text: string; usage: Row | null; truncated: boolean }> {
   if (!ANTHROPIC_API_KEY) throw new UserError('ANTHROPIC_API_KEY secret is not set on this Supabase project', 500);
   const r = await fetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
     headers: { 'x-api-key': ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
     body: JSON.stringify({
       model: MODEL,
-      max_tokens: 8000,
+      max_tokens: MAX_OUTPUT_TOKENS,
       system: [{ type: 'text', text: `${ADLC_INCIDENT_REVIEW_SKILL}\n${RUN_NOTE}`, cache_control: { type: 'ephemeral' } }],
       messages: [{ role: 'user', content }],
     }),
   });
   if (!r.ok) throw new UserError(`Claude API failed: ${(await r.text()).slice(0, 300)}`, 502);
-  const j = (await r.json()) as { content?: Array<{ type: string; text?: string }>; usage?: Row };
+  const j = (await r.json()) as { content?: Array<{ type: string; text?: string }>; usage?: Row; stop_reason?: string };
   const text = (j.content ?? []).filter((b) => b.type === 'text').map((b) => b.text ?? '').join('').trim();
-  if (!text) throw new UserError('Claude returned an empty review — try again.', 502);
-  return { text, usage: j.usage ?? null };
+  const truncated = j.stop_reason === 'max_tokens';
+  if (!text) {
+    throw new UserError(truncated
+      ? `The review used its whole ${MAX_OUTPUT_TOKENS}-token output limit before writing anything — run it again.`
+      : 'Claude returned an empty review — try again.', 502);
+  }
+  const out = truncated
+    ? `> ⚠️ **Revue incomplète / Incomplete review** — the answer hit the ${MAX_OUTPUT_TOKENS}-token output limit and stops part-way. Run the review again; do not rely on this version.\n\n${text}\n\n> ⚠️ **Revue tronquée ici / Cut off here.**`
+    : text;
+  return { text: out, usage: j.usage ? { ...j.usage, stop_reason: j.stop_reason ?? null } : null, truncated };
 }
 
 // @ts-expect-error Deno global
@@ -216,17 +229,17 @@ Deno.serve(async (req: Request) => {
     const revision = String(b.revision ?? '').trim().slice(0, 300);
 
     const { content, analysisId, inputs } = await buildContent(db, ticketId, fileIds, pastedFix, revision);
-    const { text, usage } = await review(content);
+    const { text, usage, truncated } = await review(content);
 
     const { data: row, error } = await db.from('ticket_fix_reviews').insert({
       ticket_id: ticketId,
       analysis_id: analysisId,
       review_md: text,
-      blocking: parseBlocking(text),
+      blocking: truncated ? null : parseBlocking(text),
       revision: revision || null,
       skill_name: ADLC_INCIDENT_REVIEW_SKILL_NAME,
       model: MODEL,
-      inputs,
+      inputs: { ...inputs, truncated },
       usage,
       created_by: email,
     }).select('id, review_md, blocking, created_at, created_by, revision, inputs').single();
@@ -237,7 +250,9 @@ Deno.serve(async (req: Request) => {
       ticket_id: ticketId,
       direction: 'system',
       from_email: email,
-      body_text: `ADLC fix review run by ${email}${row.blocking === true ? ' — blocking findings' : row.blocking === false ? ' — not blocking' : ''}.`,
+      body_text: truncated
+        ? `ADLC fix review run by ${email} — INCOMPLETE (output limit reached), run it again.`
+        : `ADLC fix review run by ${email}${row.blocking === true ? ' — blocking findings' : row.blocking === false ? ' — not blocking' : ''}.`,
       received_at: new Date().toISOString(),
       created_by: email,
     });

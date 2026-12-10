@@ -41,14 +41,58 @@ interface Item {
 }
 interface Event { id: string; at: string; actor_type: 'ai' | 'human' | 'system'; actor: string | null; stage: number | null; action: string; detail: string | null }
 interface Doc { id: string; version: number; doc_md: string; created_at: string; created_by: string | null }
+interface BuildFile { path: string; action: 'modify' | 'create'; original: string | null; content: string }
+interface Build {
+  id: string; version: number; status: 'ready' | 'approved' | 'rejected'; summary_md: string | null; files: BuildFile[];
+  test_classes: string[]; source_note: string | null; ai_assisted: boolean; reviewed_by: string | null; reviewed_at: string | null;
+  review_note: string | null; created_at: string;
+}
+interface Deploy {
+  id: string; build_id: string; status: 'running' | 'succeeded' | 'failed'; org_name: string | null; org_type: string | null;
+  sf_username: string | null; sf_deploy_id: string | null; test_level: string | null; tests_run: number | null; tests_failed: number | null;
+  log: string; started_by: string | null; started_at: string; finished_at: string | null;
+}
 
-const STAGES = ['Symptom & impact', 'Scope & impact', 'Proposed changes', 'Testing', 'Deployment', 'Design document'];
+/** Line diff for the code review (LCS; falls back to "whole file" for very large files). */
+function diffLines(a: string, b: string): { t: ' ' | '+' | '-'; l: string }[] {
+  const A = a.split('\n'); const B = b.split('\n');
+  if (A.length * B.length > 4_000_000) return [...A.map((l) => ({ t: '-' as const, l })), ...B.map((l) => ({ t: '+' as const, l }))];
+  const n = A.length; const m = B.length;
+  const L: Uint16Array[] = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
+  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) L[i][j] = A[i] === B[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+  const out: { t: ' ' | '+' | '-'; l: string }[] = [];
+  let i = 0; let j = 0;
+  while (i < n && j < m) {
+    if (A[i] === B[j]) { out.push({ t: ' ', l: A[i] }); i++; j++; } else if (L[i + 1][j] >= L[i][j + 1]) { out.push({ t: '-', l: A[i++] }); } else { out.push({ t: '+', l: B[j++] }); }
+  }
+  while (i < n) out.push({ t: '-', l: A[i++] });
+  while (j < m) out.push({ t: '+', l: B[j++] });
+  return out;
+}
+
+/** Changed lines with 3 lines of context; long unchanged runs collapsed. */
+function DiffView({ f }: { f: BuildFile }) {
+  const ops = f.original == null ? f.content.split('\n').map((l) => ({ t: '+' as const, l })) : diffLines(f.original, f.content);
+  const keep = ops.map((o, k) => o.t !== ' ' || ops.slice(Math.max(0, k - 3), k + 4).some((x) => x.t !== ' '));
+  const rows: React.ReactNode[] = [];
+  let skipped = 0;
+  ops.forEach((o, k) => {
+    if (!keep[k]) { skipped++; return; }
+    if (skipped) { rows.push(<div key={`s${k}`} className="text-slate-400">… {skipped} unchanged lines</div>); skipped = 0; }
+    rows.push(<div key={k} className={o.t === '+' ? 'bg-emerald-900/50 text-emerald-100' : o.t === '-' ? 'bg-red-900/50 text-red-100' : 'text-slate-300'}>{o.t} {o.l}</div>);
+  });
+  if (skipped) rows.push(<div key="end" className="text-slate-400">… {skipped} unchanged lines</div>);
+  return <pre className="max-h-96 overflow-auto whitespace-pre rounded bg-slate-900 p-2 font-mono text-[11px] leading-4">{rows}</pre>;
+}
+
+const STAGES = ['Symptom & impact', 'Scope & impact', 'Proposed changes', 'Testing', 'Build & deploy', 'Design document'];
 const GEN_LABEL: Record<string, string> = {
   analysis: 'Reading the ticket, diagnoses, deep dives and knowledge base for the top 3 root causes…',
   scope: 'Mapping the blast radius of the applicable root causes…',
   change: 'Proposing changes from what you verified…',
   test: 'Listing the tests the approved changes need…',
   document: 'Writing the design document and knowledge base entry…',
+  build: 'Drafting the code change and its tests from the approved changes and the attached metadata…',
 };
 const fmt = (iso: string) => new Date(iso).toLocaleString();
 const time = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
@@ -75,6 +119,13 @@ export function ReviewChecklistPanel({ ticketId, ticketNumber }: { ticketId: str
   const [items, setItems] = useState<Item[]>([]);
   const [events, setEvents] = useState<Event[]>([]);
   const [docs, setDocs] = useState<Doc[]>([]);
+  const [builds, setBuilds] = useState<Build[]>([]);
+  const [deploys, setDeploys] = useState<Deploy[]>([]);
+  const [buildCtx, setBuildCtx] = useState('');
+  const [openFile, setOpenFile] = useState<string | null>(null);
+  const [reviewNote, setReviewNote] = useState('');
+  const [login, setLogin] = useState({ mode: 'saved', url: 'sandbox', username: '', password: '', token: '' });
+  const [deploying, setDeploying] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [loadedAt, setLoadedAt] = useState(0);
   const [view, setView] = useState<number | null>(null);
@@ -100,16 +151,20 @@ export function ReviewChecklistPanel({ ticketId, ticketNumber }: { ticketId: str
     const s = (ss?.[0] as Session | undefined) ?? null;
     setSession(s);
     if (s) {
-      const [it, ev, dc] = await Promise.all([
+      const [it, ev, dc, bd, dp] = await Promise.all([
         supabase.from('ticket_review_items').select('*').eq('session_id', s.id).eq('superseded', false)
           .order('sort', { ascending: true }),
         supabase.from('ticket_review_events').select('*').eq('session_id', s.id).order('at', { ascending: false }),
         supabase.from('ticket_review_docs').select('*').eq('session_id', s.id).order('version', { ascending: false }),
+        supabase.from('ticket_review_builds').select('*').eq('session_id', s.id).eq('superseded', false).order('version', { ascending: false }),
+        supabase.from('ticket_review_deploys').select('*').eq('session_id', s.id).order('started_at', { ascending: false }).limit(10),
       ]);
+      setBuilds((bd.data ?? []) as Build[]);
+      setDeploys((dp.data ?? []) as Deploy[]);
       setItems((it.data ?? []) as Item[]);
       setEvents((ev.data ?? []) as Event[]);
       setDocs((dc.data ?? []) as Doc[]);
-    } else { setItems([]); setEvents([]); setDocs([]); }
+    } else { setItems([]); setEvents([]); setDocs([]); setBuilds([]); setDeploys([]); }
     setLoaded(true); setLoadedAt(Date.now());
   }, [ticketId]);
 
@@ -118,6 +173,14 @@ export function ReviewChecklistPanel({ ticketId, ticketNumber }: { ticketId: str
     const t = window.setTimeout(() => { void load(); }, 0);
     return () => window.clearTimeout(t);
   }, [load]);
+
+  // Poll while a deployment runs.
+  const deployRunning = deploys.some((d) => d.status === 'running');
+  useEffect(() => {
+    if (!deployRunning) return;
+    const t = setInterval(() => { void load(); }, 3000);
+    return () => clearInterval(t);
+  }, [deployRunning, load]);
 
   // Poll while the AI prepares a stage.
   useEffect(() => {
@@ -311,33 +374,146 @@ export function ReviewChecklistPanel({ ticketId, ticketNumber }: { ticketId: str
     </div>
   );
 
+  const latestBuild = builds[0];
+  const approvedBuild = builds.find((b) => b.status === 'approved');
+  const deployNow = async () => {
+    if (!session || !approvedBuild) return;
+    setDeploying(true); setError(null);
+    const body = login.mode === 'saved'
+      ? { action: 'deploy', sessionId: session.id, buildId: approvedBuild.id, useSaved: true }
+      : { action: 'deploy', sessionId: session.id, buildId: approvedBuild.id, loginUrl: login.url, username: login.username, password: login.password, token: login.token };
+    const { data, error: err } = await supabase.functions.invoke<{ ok: boolean; error?: string }>('concierge-review-checklist', { body });
+    let msg = data?.ok ? null : (data?.error ?? err?.message ?? 'Deploy failed to start');
+    const ctx = (err as { context?: Response } | null)?.context;
+    if (ctx && typeof ctx.json === 'function') { try { const j = await ctx.json(); if (j?.error) msg = j.error; } catch { /* keep */ } }
+    setDeploying(false);
+    if (msg) setError(msg);
+    setLogin((l) => ({ ...l, password: '', token: '' }));
+    await load();
+  };
+  const atStage5 = stage === 5 && !generating;
+
   const v5 = () => (
     <div className="space-y-3">
-      <p className="text-[11px] text-muted">The Cockpit does not deploy to client orgs. Deploy the approved package to a sandbox with your usual tooling (SF CLI / change set, RunSpecifiedTests), then record the result here.</p>
-      <div className="text-xs text-ink">Package: {changes.filter((c) => c.decision === 'approved').map((c) => c.code).join(', ') || '—'}</div>
-      {session?.deploy_status !== 'not_deployed' && (
-        <div className={`rounded-md border p-2 text-xs ${session?.deploy_status === 'succeeded' ? 'border-emerald-300 bg-emerald-50 text-emerald-900' : 'border-red-300 bg-red-50 text-red-900'}`}>
-          {session?.deploy_status === 'succeeded' ? 'Deploy succeeded' : 'Deploy failed'} to {session?.deploy_target}{session?.deploy_ref ? ` · ${session.deploy_ref}` : ''} · recorded by {session?.deployed_by} {session?.deployed_at ? fmt(session.deployed_at) : ''}
-          {session?.deploy_log && <pre className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap rounded bg-slate-900 p-2 font-mono text-[11px] text-slate-100">{session.deploy_log}</pre>}
+      {/* BUILD */}
+      <div className="space-y-2 rounded-md border border-line bg-surface p-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-sm font-semibold text-ink">Build</span>
+          <span className="text-[11px] text-muted">AI drafts the change and its tests from the approved changes ({changes.filter((c) => c.decision === 'approved').map((c) => c.code).join(', ') || '—'}) and the metadata attached to the ticket. A person reviews the code before anything is deployed.</span>
         </div>
-      )}
-      {isReviewer && (
-        <div className="grid gap-2 sm:grid-cols-2">
-          <Input label="Target sandbox" value={dep.target} list="review-sandboxes" disabled={!canEdit}
-            onChange={(e) => setDep({ ...dep, target: e.target.value })} placeholder="e.g. UAT (Full sandbox)" />
-          <datalist id="review-sandboxes"><option value="UAT (Full sandbox)" /><option value="QA (Partial sandbox)" /><option value={`DEV-${ticketNumber} (Developer)`} /></datalist>
-          <label className="text-xs font-semibold text-muted">Result
-            <select className="mt-1 block w-full rounded-md border border-line bg-surface px-2 py-1.5 text-sm text-ink" value={dep.status} disabled={!canEdit}
-              onChange={(e) => setDep({ ...dep, status: e.target.value })}>
-              <option value="succeeded">Succeeded</option><option value="failed">Failed</option>
-            </select>
-          </label>
-          <Input label="Deployment ID or reference" value={dep.ref} disabled={!canEdit} onChange={(e) => setDep({ ...dep, ref: e.target.value })} placeholder="0Af… or release tag" />
-          <div className="sm:col-span-2"><Textarea label="Deploy log (paste)" rows={3} value={dep.log} disabled={!canEdit} onChange={(e) => setDep({ ...dep, log: e.target.value })} /></div>
-          <div className="sm:col-span-2"><Button size="sm" variant="secondary" disabled={!canEdit || !dep.target.trim()}
-            onClick={() => { void call('review_record_deploy', { p_session: session!.id, p_target: dep.target, p_status: dep.status, p_ref: dep.ref, p_log: dep.log }); }}>Record sandbox deployment</Button></div>
+        {isReviewer && atStage5 && (
+          <div className="flex flex-wrap items-end gap-2">
+            <div className="min-w-[16rem] flex-1"><Input label="Build instructions (optional)" value={buildCtx} onChange={(e) => setBuildCtx(e.target.value)}
+              placeholder="e.g. classes to change, naming, keep the existing fault path" /></div>
+            <Button size="sm" variant={latestBuild ? 'secondary' : 'primary'} disabled={!canEdit || deployRunning}
+              onClick={() => { void call('review_request_build', { p_session: session!.id, p_context: buildCtx || null }, true).then(() => setBuildCtx('')); }}>
+              {latestBuild ? 'Build again' : 'Generate build (AI)'}</Button>
+          </div>
+        )}
+        {latestBuild && (
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center gap-2 text-[11px]">
+              <span className="font-semibold text-ink">Build v{latestBuild.version}</span>
+              {latestBuild.ai_assisted && <span className="rounded bg-violet-100 px-1.5 py-0.5 font-semibold text-violet-900">AI-assisted</span>}
+              <span className={`rounded px-1.5 py-0.5 font-semibold ${latestBuild.status === 'approved' ? 'bg-emerald-100 text-emerald-900' : latestBuild.status === 'rejected' ? 'bg-red-100 text-red-900' : 'bg-amber-100 text-amber-900'}`}>
+                {latestBuild.status === 'ready' ? 'Waiting for code review' : latestBuild.status === 'approved' ? `Code review approved by ${latestBuild.reviewed_by}` : `Rejected by ${latestBuild.reviewed_by}`}</span>
+              <span className="text-muted">{fmt(latestBuild.created_at)}{latestBuild.source_note ? ` · read ${latestBuild.source_note}` : ''}</span>
+            </div>
+            {latestBuild.review_note && <div className="text-xs text-ink/80">Review note: {latestBuild.review_note}</div>}
+            {latestBuild.summary_md && <div className={`text-xs ${proseClass}`} dangerouslySetInnerHTML={{ __html: markdownToHtml(latestBuild.summary_md) }} />}
+            <ul className="space-y-1">
+              {latestBuild.files.map((f) => (
+                <li key={f.path}>
+                  <button type="button" className="text-xs font-semibold text-primary hover:underline" onClick={() => setOpenFile(openFile === f.path ? null : f.path)}>
+                    {openFile === f.path ? '▾' : '▸'} {f.path} <span className="font-normal text-muted">({f.action === 'create' ? 'new' : 'changed'})</span></button>
+                  {openFile === f.path && <DiffView f={f} />}
+                </li>
+              ))}
+            </ul>
+            <div className="text-[11px] text-muted">Tests to run: {latestBuild.test_classes.join(', ') || 'none'}</div>
+            {latestBuild.status === 'ready' && stage === 5 && (
+              <div className="flex flex-wrap items-end gap-2 border-t border-line pt-2">
+                <div className="min-w-[16rem] flex-1"><Input label={`Human code review (signed in as ${me || '—'})`} value={reviewNote}
+                  onChange={(e) => setReviewNote(e.target.value)} placeholder="Review note (required to reject)" /></div>
+                <Button size="sm" disabled={busy || generating}
+                  onClick={() => { void call('review_build_decide', { p_build: latestBuild.id, p_approve: true, p_note: reviewNote || null }).then(() => setReviewNote('')); }}>Approve code</Button>
+                <Button size="sm" variant="secondary" disabled={busy || generating || !reviewNote.trim()}
+                  onClick={() => { void call('review_build_decide', { p_build: latestBuild.id, p_approve: false, p_note: reviewNote }).then(() => setReviewNote('')); }}>Reject</Button>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* DEPLOY */}
+      <div className="space-y-2 rounded-md border border-line bg-surface p-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-sm font-semibold text-ink">Deploy to sandbox</span>
+          <span className="text-[11px] text-muted">Metadata API deploy of the approved build with its tests (RunSpecifiedTests). Sandboxes and Developer Edition orgs only; production orgs are refused.</span>
         </div>
-      )}
+        {isReviewer && atStage5 && approvedBuild && !deployRunning && (
+          <div className="space-y-2">
+            <div className="flex flex-wrap gap-3 text-xs">
+              <label className="inline-flex items-center gap-1"><input type="radio" checked={login.mode === 'saved'} onChange={() => setLogin({ ...login, mode: 'saved' })} /> Saved login for this ticket's account</label>
+              <label className="inline-flex items-center gap-1"><input type="radio" checked={login.mode === 'enter'} onChange={() => setLogin({ ...login, mode: 'enter' })} /> Enter a sandbox login</label>
+            </div>
+            {login.mode === 'enter' && (
+              <div className="grid gap-2 sm:grid-cols-2">
+                <label className="text-xs font-semibold text-muted">Org
+                  <select className="mt-1 block w-full rounded-md border border-line bg-surface px-2 py-1.5 text-sm text-ink" value={login.url}
+                    onChange={(e) => setLogin({ ...login, url: e.target.value })}>
+                    <option value="sandbox">Sandbox (test.salesforce.com)</option>
+                    <option value="production">Developer Edition (login.salesforce.com)</option>
+                  </select>
+                </label>
+                <Input label="Username" value={login.username} onChange={(e) => setLogin({ ...login, username: e.target.value })} autoComplete="off" />
+                <Input label="Password" type="password" value={login.password} onChange={(e) => setLogin({ ...login, password: e.target.value })} autoComplete="new-password" />
+                <Input label="Security token" type="password" value={login.token} onChange={(e) => setLogin({ ...login, token: e.target.value })} autoComplete="off" />
+              </div>
+            )}
+            <Button size="sm" disabled={deploying || busy || (login.mode === 'enter' && (!login.username || !login.password))} onClick={() => { void deployNow(); }}>
+              {deploying ? <Loader2 size={14} className="animate-spin" /> : null} Deploy build v{approvedBuild.version} to sandbox</Button>
+            <p className="text-[11px] text-muted">The password is used for this deploy only and is not saved.</p>
+          </div>
+        )}
+        {!approvedBuild && <p className="text-xs text-muted">Waiting for an approved build.</p>}
+        {deploys.map((d, k) => (
+          <div key={d.id} className={`rounded-md border p-2 text-xs ${d.status === 'succeeded' ? 'border-emerald-300 bg-emerald-50 text-emerald-900' : d.status === 'failed' ? 'border-red-300 bg-red-50 text-red-900' : 'border-sky-300 bg-sky-50 text-sky-900'}`}>
+            <div className="flex flex-wrap items-center gap-2">
+              {d.status === 'running' && <Loader2 size={12} className="animate-spin" />}
+              <span className="font-semibold">{d.status === 'running' ? 'Deploying' : d.status === 'succeeded' ? 'Deploy succeeded' : 'Deploy failed'}</span>
+              <span>build v{builds.find((b) => b.id === d.build_id)?.version ?? '—'} → {d.org_name} ({d.org_type}) as {d.sf_username}</span>
+              {d.sf_deploy_id && <span>· {d.sf_deploy_id}</span>}
+              {d.tests_run != null && <span>· {d.tests_run - (d.tests_failed ?? 0)}/{d.tests_run} tests passed</span>}
+              <span className="ml-auto text-muted">{d.started_by} · {fmt(d.started_at)}</span>
+            </div>
+            {(k === 0 || d.status === 'running') && <pre className="mt-2 max-h-60 overflow-auto whitespace-pre-wrap rounded bg-slate-900 p-2 font-mono text-[11px] text-slate-100">{d.log || 'Starting…'}</pre>}
+          </div>
+        ))}
+        {session?.deploy_status !== 'not_deployed' && (
+          <div className="text-[11px] text-muted">Deployment record: {session?.deploy_status} · {session?.deploy_target}{session?.deploy_ref ? ` · ${session.deploy_ref}` : ''} · {session?.deployed_by} {session?.deployed_at ? fmt(session.deployed_at) : ''}</div>
+        )}
+        {isReviewer && (
+          <details className="text-xs">
+            <summary className="cursor-pointer text-muted">Deployed outside the Cockpit? Record it manually</summary>
+            <div className="mt-2 grid gap-2 sm:grid-cols-2">
+              <Input label="Target sandbox" value={dep.target} list="review-sandboxes" disabled={!canEdit}
+                onChange={(e) => setDep({ ...dep, target: e.target.value })} placeholder="e.g. UAT (Full sandbox)" />
+              <datalist id="review-sandboxes"><option value="UAT (Full sandbox)" /><option value="QA (Partial sandbox)" /><option value={`DEV-${ticketNumber} (Developer)`} /></datalist>
+              <label className="text-xs font-semibold text-muted">Result
+                <select className="mt-1 block w-full rounded-md border border-line bg-surface px-2 py-1.5 text-sm text-ink" value={dep.status} disabled={!canEdit}
+                  onChange={(e) => setDep({ ...dep, status: e.target.value })}>
+                  <option value="succeeded">Succeeded</option><option value="failed">Failed</option>
+                </select>
+              </label>
+              <Input label="Deployment ID or reference" value={dep.ref} disabled={!canEdit} onChange={(e) => setDep({ ...dep, ref: e.target.value })} placeholder="0Af… or release tag" />
+              <div className="sm:col-span-2"><Textarea label="Deploy log (paste)" rows={3} value={dep.log} disabled={!canEdit} onChange={(e) => setDep({ ...dep, log: e.target.value })} /></div>
+              <div className="sm:col-span-2"><Button size="sm" variant="secondary" disabled={!canEdit || !dep.target.trim()}
+                onClick={() => { void call('review_record_deploy', { p_session: session!.id, p_target: dep.target, p_status: dep.status, p_ref: dep.ref, p_log: dep.log }); }}>Record sandbox deployment</Button></div>
+            </div>
+          </details>
+        )}
+      </div>
       {prodBlock()}
       {bar(4, 'Generate design document')}
     </div>

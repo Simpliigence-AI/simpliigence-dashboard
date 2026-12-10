@@ -48,7 +48,7 @@ interface Build {
   review_note: string | null; created_at: string;
 }
 interface Deploy {
-  id: string; build_id: string; status: 'running' | 'succeeded' | 'failed'; org_name: string | null; org_type: string | null;
+  id: string; build_id: string | null; kind?: 'build' | 'baseline'; check_only?: boolean; status: 'running' | 'succeeded' | 'failed'; org_name: string | null; org_type: string | null;
   sf_username: string | null; sf_deploy_id: string | null; test_level: string | null; tests_run: number | null; tests_failed: number | null;
   log: string; started_by: string | null; started_at: string; finished_at: string | null;
 }
@@ -126,6 +126,10 @@ export function ReviewChecklistPanel({ ticketId, ticketNumber }: { ticketId: str
   const [reviewNote, setReviewNote] = useState('');
   const [login, setLogin] = useState({ mode: 'saved', url: 'sandbox', username: '', password: '', token: '' });
   const [deploying, setDeploying] = useState(false);
+  const [checkOnly, setCheckOnly] = useState(false);
+  const [baselines, setBaselines] = useState<Deploy[]>([]);
+  const [loadOnly, setLoadOnly] = useState(false);
+  const [loading, setLoading] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [loadedAt, setLoadedAt] = useState(0);
   const [view, setView] = useState<number | null>(null);
@@ -146,6 +150,9 @@ export function ReviewChecklistPanel({ ticketId, ticketNumber }: { ticketId: str
   const [noteState, setNoteState] = useState<'idle' | 'posting' | 'posted'>('idle');
 
   const load = useCallback(async () => {
+    const { data: bl } = await supabase.from('ticket_review_deploys').select('*')
+      .eq('ticket_id', ticketId).eq('kind', 'baseline').order('started_at', { ascending: false }).limit(5);
+    setBaselines((bl ?? []) as Deploy[]);
     const { data: ss } = await supabase.from('ticket_review_sessions').select('*')
       .eq('ticket_id', ticketId).neq('status', 'archived').order('created_at', { ascending: false }).limit(1);
     const s = (ss?.[0] as Session | undefined) ?? null;
@@ -175,7 +182,7 @@ export function ReviewChecklistPanel({ ticketId, ticketNumber }: { ticketId: str
   }, [load]);
 
   // Poll while a deployment runs.
-  const deployRunning = deploys.some((d) => d.status === 'running');
+  const deployRunning = deploys.some((d) => d.status === 'running') || baselines.some((d) => d.status === 'running');
   useEffect(() => {
     if (!deployRunning) return;
     const t = setInterval(() => { void load(); }, 3000);
@@ -380,8 +387,8 @@ export function ReviewChecklistPanel({ ticketId, ticketNumber }: { ticketId: str
     if (!session || !approvedBuild) return;
     setDeploying(true); setError(null);
     const body = login.mode === 'saved'
-      ? { action: 'deploy', sessionId: session.id, buildId: approvedBuild.id, useSaved: true }
-      : { action: 'deploy', sessionId: session.id, buildId: approvedBuild.id, loginUrl: login.url, username: login.username, password: login.password, token: login.token };
+      ? { action: 'deploy', sessionId: session.id, buildId: approvedBuild.id, useSaved: true, checkOnly }
+      : { action: 'deploy', sessionId: session.id, buildId: approvedBuild.id, loginUrl: login.url, username: login.username, password: login.password, token: login.token, checkOnly };
     const { data, error: err } = await supabase.functions.invoke<{ ok: boolean; error?: string }>('concierge-review-checklist', { body });
     let msg = data?.ok ? null : (data?.error ?? err?.message ?? 'Deploy failed to start');
     const ctx = (err as { context?: Response } | null)?.context;
@@ -392,6 +399,75 @@ export function ReviewChecklistPanel({ ticketId, ticketNumber }: { ticketId: str
     await load();
   };
   const atStage5 = stage === 5 && !generating;
+
+  const loadPackage = async () => {
+    setLoading(true); setError(null);
+    const body = login.mode === 'saved'
+      ? { action: 'load', ticketId, useSaved: true, checkOnly: loadOnly }
+      : { action: 'load', ticketId, loginUrl: login.url, username: login.username, password: login.password, token: login.token, checkOnly: loadOnly };
+    const { data, error: err } = await supabase.functions.invoke<{ ok: boolean; error?: string }>('concierge-review-checklist', { body });
+    let msg = data?.ok ? null : (data?.error ?? err?.message ?? 'Package load failed to start');
+    const ctx = (err as { context?: Response } | null)?.context;
+    if (ctx && typeof ctx.json === 'function') { try { const j = await ctx.json(); if (j?.error) msg = j.error; } catch { /* keep */ } }
+    setLoading(false);
+    if (msg) setError(msg);
+    setLogin((l) => ({ ...l, password: '', token: '' }));
+    await load();
+  };
+
+  const loginFields = () => (
+    <div className="space-y-2">
+      <div className="flex flex-wrap gap-3 text-xs">
+        <label className="inline-flex items-center gap-1"><input type="radio" checked={login.mode === 'saved'} onChange={() => setLogin({ ...login, mode: 'saved' })} /> Saved login for this ticket's account</label>
+        <label className="inline-flex items-center gap-1"><input type="radio" checked={login.mode === 'enter'} onChange={() => setLogin({ ...login, mode: 'enter' })} /> Enter a sandbox / Developer Edition login</label>
+      </div>
+      {login.mode === 'enter' && (
+        <div className="grid gap-2 sm:grid-cols-2">
+          <label className="text-xs font-semibold text-muted">Org
+            <select className="mt-1 block w-full rounded-md border border-line bg-surface px-2 py-1.5 text-sm text-ink" value={login.url}
+              onChange={(e) => setLogin({ ...login, url: e.target.value })}>
+              <option value="sandbox">Sandbox (test.salesforce.com)</option>
+              <option value="production">Developer Edition (login.salesforce.com)</option>
+            </select>
+          </label>
+          <Input label="Username" value={login.username} onChange={(e) => setLogin({ ...login, username: e.target.value })} autoComplete="off" />
+          <Input label="Password" type="password" value={login.password} onChange={(e) => setLogin({ ...login, password: e.target.value })} autoComplete="new-password" />
+          <Input label="Security token" type="password" value={login.token} onChange={(e) => setLogin({ ...login, token: e.target.value })} autoComplete="off" />
+        </div>
+      )}
+      <p className="text-[11px] text-muted">Sandboxes and Developer Edition orgs only; production orgs are refused. The password is used for this run only and is not saved.</p>
+    </div>
+  );
+
+  const loadCard = () => (
+    <details className="rounded-md border border-line bg-surface p-3 text-xs" open={baselines.length > 0 && baselines[0].status === 'running'}>
+      <summary className="cursor-pointer text-sm font-semibold text-ink">Load the ticket's package into an org <span className="font-normal text-muted">(e.g. the client's metadata, before the fix)</span></summary>
+      <div className="mt-2 space-y-2">
+        <p className="text-muted">Deploys everything attached to this ticket (zip in source or Metadata API format: Apex, LWC, Aura, flows, objects and fields, layouts, permission sets…) so the org mirrors the client's starting point. No tests run. Components that cannot deploy are listed; the rest are kept.</p>
+        {!baselines.some((d) => d.status === 'running') && (
+          <>
+            {loginFields()}
+            <div className="flex flex-wrap items-center gap-3">
+              <label className="inline-flex items-center gap-1"><input type="checkbox" checked={loadOnly} onChange={(e) => setLoadOnly(e.target.checked)} /> Validate only (change nothing)</label>
+              <Button size="sm" disabled={loading || deployRunning || (login.mode === 'enter' && (!login.username || !login.password))} onClick={() => { void loadPackage(); }}>
+                {loading ? <Loader2 size={14} className="animate-spin" /> : null} {loadOnly ? 'Validate package' : 'Load package into org'}</Button>
+            </div>
+          </>
+        )}
+        {baselines.slice(0, 2).map((d, k) => (
+          <div key={d.id} className={`rounded-md border p-2 ${d.status === 'succeeded' ? 'border-emerald-300 bg-emerald-50 text-emerald-900' : d.status === 'failed' ? 'border-red-300 bg-red-50 text-red-900' : 'border-sky-300 bg-sky-50 text-sky-900'}`}>
+            <div className="flex flex-wrap items-center gap-2">
+              {d.status === 'running' && <Loader2 size={12} className="animate-spin" />}
+              <span className="font-semibold">{d.check_only ? 'Validation' : 'Package load'} {d.status === 'running' ? 'running' : d.status}</span>
+              <span>→ {d.org_name} ({d.org_type}) as {d.sf_username}</span>
+              <span className="ml-auto text-muted">{d.started_by} · {fmt(d.started_at)}</span>
+            </div>
+            {(k === 0 || d.status === 'running') && <pre className="mt-2 max-h-60 overflow-auto whitespace-pre-wrap rounded bg-slate-900 p-2 font-mono text-[11px] text-slate-100">{d.log || 'Starting…'}</pre>}
+          </div>
+        ))}
+      </div>
+    </details>
+  );
 
   const v5 = () => (
     <div className="space-y-3">
@@ -453,27 +529,10 @@ export function ReviewChecklistPanel({ ticketId, ticketNumber }: { ticketId: str
         </div>
         {isReviewer && atStage5 && approvedBuild && !deployRunning && (
           <div className="space-y-2">
-            <div className="flex flex-wrap gap-3 text-xs">
-              <label className="inline-flex items-center gap-1"><input type="radio" checked={login.mode === 'saved'} onChange={() => setLogin({ ...login, mode: 'saved' })} /> Saved login for this ticket's account</label>
-              <label className="inline-flex items-center gap-1"><input type="radio" checked={login.mode === 'enter'} onChange={() => setLogin({ ...login, mode: 'enter' })} /> Enter a sandbox login</label>
-            </div>
-            {login.mode === 'enter' && (
-              <div className="grid gap-2 sm:grid-cols-2">
-                <label className="text-xs font-semibold text-muted">Org
-                  <select className="mt-1 block w-full rounded-md border border-line bg-surface px-2 py-1.5 text-sm text-ink" value={login.url}
-                    onChange={(e) => setLogin({ ...login, url: e.target.value })}>
-                    <option value="sandbox">Sandbox (test.salesforce.com)</option>
-                    <option value="production">Developer Edition (login.salesforce.com)</option>
-                  </select>
-                </label>
-                <Input label="Username" value={login.username} onChange={(e) => setLogin({ ...login, username: e.target.value })} autoComplete="off" />
-                <Input label="Password" type="password" value={login.password} onChange={(e) => setLogin({ ...login, password: e.target.value })} autoComplete="new-password" />
-                <Input label="Security token" type="password" value={login.token} onChange={(e) => setLogin({ ...login, token: e.target.value })} autoComplete="off" />
-              </div>
-            )}
+            {loginFields()}
+            <label className="inline-flex items-center gap-1 text-xs"><input type="checkbox" checked={checkOnly} onChange={(e) => setCheckOnly(e.target.checked)} /> Validate only (compile and run the tests, change nothing)</label>
             <Button size="sm" disabled={deploying || busy || (login.mode === 'enter' && (!login.username || !login.password))} onClick={() => { void deployNow(); }}>
-              {deploying ? <Loader2 size={14} className="animate-spin" /> : null} Deploy build v{approvedBuild.version} to sandbox</Button>
-            <p className="text-[11px] text-muted">The password is used for this deploy only and is not saved.</p>
+              {deploying ? <Loader2 size={14} className="animate-spin" /> : null} {checkOnly ? `Validate build v${approvedBuild.version}` : `Deploy build v${approvedBuild.version} to sandbox`}</Button>
           </div>
         )}
         {!approvedBuild && <p className="text-xs text-muted">Waiting for an approved build.</p>}
@@ -481,7 +540,7 @@ export function ReviewChecklistPanel({ ticketId, ticketNumber }: { ticketId: str
           <div key={d.id} className={`rounded-md border p-2 text-xs ${d.status === 'succeeded' ? 'border-emerald-300 bg-emerald-50 text-emerald-900' : d.status === 'failed' ? 'border-red-300 bg-red-50 text-red-900' : 'border-sky-300 bg-sky-50 text-sky-900'}`}>
             <div className="flex flex-wrap items-center gap-2">
               {d.status === 'running' && <Loader2 size={12} className="animate-spin" />}
-              <span className="font-semibold">{d.status === 'running' ? 'Deploying' : d.status === 'succeeded' ? 'Deploy succeeded' : 'Deploy failed'}</span>
+              <span className="font-semibold">{d.check_only ? (d.status === 'running' ? 'Validating' : d.status === 'succeeded' ? 'Validation passed' : 'Validation failed') : (d.status === 'running' ? 'Deploying' : d.status === 'succeeded' ? 'Deploy succeeded' : 'Deploy failed')}</span>
               <span>build v{builds.find((b) => b.id === d.build_id)?.version ?? '—'} → {d.org_name} ({d.org_type}) as {d.sf_username}</span>
               {d.sf_deploy_id && <span>· {d.sf_deploy_id}</span>}
               {d.tests_run != null && <span>· {d.tests_run - (d.tests_failed ?? 0)}/{d.tests_run} tests passed</span>}
@@ -589,6 +648,7 @@ export function ReviewChecklistPanel({ ticketId, ticketNumber }: { ticketId: str
               {busy ? <Loader2 size={14} className="animate-spin" /> : <ListChecks size={14} />} Start review</Button>
           </div>
           <p className="text-[11px] text-muted">You become the reviewer. Only the reviewer can decide items; the approver unlocks production.</p>
+          {loadCard()}
         </div>
       )}
 
@@ -607,6 +667,8 @@ export function ReviewChecklistPanel({ ticketId, ticketNumber }: { ticketId: str
               <Button size="sm" variant="ghost" onClick={() => setEditPeople(false)}>Cancel</Button>
             </div>
           )}
+
+          {loadCard()}
 
           <nav className="flex flex-wrap gap-1" aria-label="Review fix steps">
             {STAGES.map((n, i) => {

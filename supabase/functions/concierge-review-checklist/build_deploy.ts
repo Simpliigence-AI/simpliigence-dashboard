@@ -22,6 +22,7 @@ type Row = Record<string, any>;
 const BUCKET = 'ticket-attachments';
 const API_VERSION = '62.0';
 const CODE_RE = /\.(cls|trigger|js|html|css|xml|json|page|component|cmp|app|evt|design|svg|auradoc|flow|object|field|labels|md|txt)$/i;
+const BINARY_RE = /\.(png|jpe?g|gif|ico|pdf|zip|jar|resource|woff2?|ttf|eot|mp4|mp3|docx?|xlsx?|pptx?|DS_Store)$/i;
 const MAX_FILE = 300 * 1024;
 const MAX_SEND = 160 * 1024;
 
@@ -48,7 +49,7 @@ export async function loadTicketCode(admin: Db, ticketId: string): Promise<{ fil
       let n = 0;
       const entries = Object.values(zip.files) as Row[];
       for (const e of entries) {
-        if (e.dir || !CODE_RE.test(e.name) || /(^|\/)(__MACOSX|node_modules|\.sfdx|\.sf|\.git)\//.test(e.name)) continue;
+        if (e.dir || BINARY_RE.test(e.name) || /(^|\/)(__MACOSX|node_modules|\.sfdx|\.sf|\.git)\//.test(e.name)) continue;
         const text = await e.async('string');
         if (text.length > MAX_FILE) continue;
         files.push({ path: e.name, content: text }); n++;
@@ -233,10 +234,12 @@ async function mdCall(instanceUrl: string, sessionId: string, body: string): Pro
   return xml;
 }
 
-export async function startDeploy(instanceUrl: string, sessionId: string, zipB64: string, tests: string[]): Promise<{ id: string; testLevel: string }> {
+export async function startDeploy(instanceUrl: string, sessionId: string, zipB64: string, tests: string[],
+  opts: { checkOnly?: boolean; rollbackOnError?: boolean } = {}): Promise<{ id: string; testLevel: string }> {
   const testLevel = tests.length ? 'RunSpecifiedTests' : 'NoTestRun';
+  // DeployOptions elements must follow the WSDL order.
   const xml = await mdCall(instanceUrl, sessionId,
-    `<met:deploy><met:ZipFile>${zipB64}</met:ZipFile><met:DeployOptions><met:rollbackOnError>true</met:rollbackOnError>${tests.map((t) => `<met:runTests>${xmlEsc(t)}</met:runTests>`).join('')}<met:singlePackage>true</met:singlePackage><met:testLevel>${testLevel}</met:testLevel></met:DeployOptions></met:deploy>`);
+    `<met:deploy><met:ZipFile>${zipB64}</met:ZipFile><met:DeployOptions>${opts.checkOnly ? '<met:checkOnly>true</met:checkOnly>' : ''}<met:ignoreWarnings>true</met:ignoreWarnings><met:rollbackOnError>${opts.rollbackOnError === false ? 'false' : 'true'}</met:rollbackOnError>${tests.map((t) => `<met:runTests>${xmlEsc(t)}</met:runTests>`).join('')}<met:singlePackage>true</met:singlePackage><met:testLevel>${testLevel}</met:testLevel></met:DeployOptions></met:deploy>`);
   const id = tag(xml, 'id');
   if (!id) throw new Error('Metadata API returned no deployment id');
   return { id, testLevel };
@@ -276,4 +279,149 @@ export function assertDeployable(org: Row) {
   if (!org.IsSandbox && !devEdition) {
     throw new DeployError(`${org.Name ?? 'This org'} is not a sandbox or Developer Edition org (${org.OrganizationType ?? 'production'}). The Cockpit deploys only to sandboxes and Developer Edition orgs; production needs the approver and your release process.`, 403);
   }
+}
+
+/* ------------------------------------------------------------ whole package → Metadata API */
+
+/** Source-format folder → Metadata API type and file suffix. */
+const FOLDERS: Record<string, { type: string; ext: string }> = {
+  classes: { type: 'ApexClass', ext: 'cls' }, triggers: { type: 'ApexTrigger', ext: 'trigger' },
+  pages: { type: 'ApexPage', ext: 'page' }, components: { type: 'ApexComponent', ext: 'component' },
+  flows: { type: 'Flow', ext: 'flow' }, layouts: { type: 'Layout', ext: 'layout' },
+  flexipages: { type: 'FlexiPage', ext: 'flexipage' }, permissionsets: { type: 'PermissionSet', ext: 'permissionset' },
+  permissionsetgroups: { type: 'PermissionSetGroup', ext: 'permissionsetgroup' },
+  tabs: { type: 'CustomTab', ext: 'tab' }, applications: { type: 'CustomApplication', ext: 'app' },
+  customMetadata: { type: 'CustomMetadata', ext: 'md' }, labels: { type: 'CustomLabels', ext: 'labels' },
+  quickActions: { type: 'QuickAction', ext: 'quickAction' }, globalValueSets: { type: 'GlobalValueSet', ext: 'globalValueSet' },
+  standardValueSets: { type: 'StandardValueSet', ext: 'standardValueSet' }, remoteSiteSettings: { type: 'RemoteSiteSetting', ext: 'remoteSite' },
+  customPermissions: { type: 'CustomPermission', ext: 'customPermission' }, workflows: { type: 'Workflow', ext: 'workflow' },
+  sharingRules: { type: 'SharingRules', ext: 'sharingRules' }, duplicateRules: { type: 'DuplicateRule', ext: 'duplicateRule' },
+  matchingRules: { type: 'MatchingRules', ext: 'matchingRule' }, pathAssistants: { type: 'PathAssistant', ext: 'pathAssistant' },
+  assignmentRules: { type: 'AssignmentRules', ext: 'assignmentRules' }, queues: { type: 'Queue', ext: 'queue' },
+  groups: { type: 'Group', ext: 'group' }, roles: { type: 'Role', ext: 'role' },
+  customNotificationTypes: { type: 'CustomNotificationType', ext: 'notiftype' },
+  namedCredentials: { type: 'NamedCredential', ext: 'namedCredential' },
+  platformEventChannels: { type: 'PlatformEventChannel', ext: 'platformEventChannel' },
+};
+/** Children of a decomposed object folder → element name inside <CustomObject>. */
+const OBJECT_CHILDREN: Record<string, string> = {
+  fields: 'fields', validationRules: 'validationRules', recordTypes: 'recordTypes', listViews: 'listViews',
+  compactLayouts: 'compactLayouts', webLinks: 'webLinks', fieldSets: 'fieldSets', businessProcesses: 'businessProcesses',
+  sharingReasons: 'sharingReasons', indexes: 'indexes',
+};
+/** Left out on purpose: binaries we read as text, folder-based types, and types that rarely deploy cleanly into another org. */
+const SKIP_FOLDERS = new Set(['staticresources', 'documents', 'reports', 'dashboards', 'email', 'profiles', 'translations',
+  'objectTranslations', 'contentassets', 'settings', 'sites', 'experiences', 'networks', 'navigationMenus', 'audience']);
+
+const NS = 'http://soap.sforce.com/2006/04/metadata';
+const innerOf = (xml: string) => {
+  const body = xml.replace(/<\?xml[^>]*\?>/, '').trim();
+  const m = body.match(/^<([\w:]+)[^>]*>([\s\S]*)<\/\1>\s*$/);
+  return m ? m[2] : '';
+};
+
+/** Top-level child elements of an XML fragment, in order. */
+function topLevel(fragment: string): { tag: string; xml: string }[] {
+  const out: { tag: string; xml: string }[] = [];
+  const re = /<(\/?)([\w:]+)([^>]*?)(\/?)>/g;
+  let depth = 0; let start = -1; let tag = '';
+  for (let m = re.exec(fragment); m; m = re.exec(fragment)) {
+    const closing = m[1] === '/'; const selfClosing = m[4] === '/';
+    if (m[2].startsWith('?') || m[2].startsWith('!')) continue;
+    if (!closing) {
+      if (depth === 0) { start = m.index; tag = m[2]; }
+      if (selfClosing) { if (depth === 0) out.push({ tag, xml: fragment.slice(start, re.lastIndex) }); continue; }
+      depth++;
+    } else {
+      depth--;
+      if (depth === 0) out.push({ tag, xml: fragment.slice(start, re.lastIndex) });
+    }
+  }
+  return out;
+}
+
+export interface Converted { zipB64: string; members: string[]; skipped: string[]; format: 'mdapi' | 'source'; fileCount: number; hasApex: boolean }
+
+/** Turns the attached package (Metadata API format with package.xml, or SFDX source format) into a deployable zip. */
+export async function convertPackage(files: CodeFile[]): Promise<Converted> {
+  const zip = new JSZip();
+  // 1. Already Metadata API format: deploy as is, from the folder that holds package.xml.
+  const pkgFile = files.find((f) => /(^|\/)package\.xml$/.test(f.path) && !/\/(force-app|main\/default)\//.test(f.path));
+  if (pkgFile) {
+    const root = pkgFile.path.replace(/package\.xml$/, '');
+    let n = 0;
+    for (const f of files) if (f.path.startsWith(root)) { zip.file(f.path.slice(root.length), f.content); n++; }
+    const members = [...pkgFile.content.matchAll(/<members>([^<]+)<\/members>[\s\S]*?/g)].map((m) => m[1]);
+    return { zipB64: await zip.generateAsync({ type: 'base64' }), members, skipped: [], format: 'mdapi', fileCount: n,
+      hasApex: /<name>Apex(Class|Trigger)<\/name>/.test(pkgFile.content) };
+  }
+
+  // 2. Source format.
+  const out = new Map<string, string>();
+  const types = new Map<string, Set<string>>();
+  const skipped: string[] = [];
+  const objects = new Map<string, { own: string | null; children: { el: string; xml: string }[] }>();
+  const add = (type: string, member: string, path: string, content: string) => {
+    out.set(path, content);
+    if (!types.has(type)) types.set(type, new Set());
+    types.get(type)!.add(member);
+  };
+  for (const f of files) {
+    const rel = f.path.includes('/default/') ? f.path.slice(f.path.lastIndexOf('/default/') + 9) : f.path.replace(/^.*?\/(?=(classes|triggers|lwc|aura|objects|flows)\/)/, '');
+    const parts = rel.split('/');
+    const folder = parts[0];
+    if (/\.(md|txt|json)$/i.test(f.path) && !folder.match(/^customMetadata$/)) continue; // readme, sfdx-project.json
+    if (SKIP_FOLDERS.has(folder)) { skipped.push(rel); continue; }
+    if (folder === 'lwc' || folder === 'aura') {
+      if (parts.length < 3) continue;
+      add(folder === 'lwc' ? 'LightningComponentBundle' : 'AuraDefinitionBundle', parts[1], rel, f.content);
+      continue;
+    }
+    if (folder === 'objects') {
+      const obj = parts[1];
+      if (!obj) continue;
+      if (!objects.has(obj)) objects.set(obj, { own: null, children: [] });
+      const o = objects.get(obj)!;
+      if (parts.length === 3 && /\.object-meta\.xml$/.test(parts[2])) { o.own = f.content; continue; }
+      const el = OBJECT_CHILDREN[parts[2]];
+      if (el && parts.length === 4) { o.children.push({ el, xml: innerOf(f.content) }); continue; }
+      skipped.push(rel); continue;
+    }
+    const t = FOLDERS[folder];
+    if (!t || parts.length !== 2) { skipped.push(rel); continue; }
+    const name = parts[1];
+    const code = ['cls', 'trigger', 'page', 'component'].includes(t.ext);
+    if (code) {
+      const m = name.match(new RegExp(`^(.+)\\.${t.ext}(-meta\\.xml)?$`));
+      if (!m) { skipped.push(rel); continue; }
+      add(t.type, m[1], `${folder}/${name}`, f.content);
+      continue;
+    }
+    const m = name.match(new RegExp(`^(.+)\\.${t.ext}-meta\\.xml$`));
+    if (!m) { skipped.push(rel); continue; }
+    add(t.type, t.type === 'CustomLabels' ? 'CustomLabels' : m[1], `${folder}/${m[1]}.${t.ext}`, f.content);
+  }
+  // Rebuild decomposed objects; CustomObject children must be in alphabetical element order.
+  for (const [obj, o] of objects) {
+    const own = o.own ? topLevel(innerOf(o.own)) : [];
+    const kids = o.children.map((c) => ({ tag: c.el, xml: `<${c.el}>${c.xml}</${c.el}>` }));
+    const all = [...own, ...kids].sort((a, b) => (a.tag < b.tag ? -1 : a.tag > b.tag ? 1 : 0));
+    add('CustomObject', obj, `objects/${obj}.object`,
+      `<?xml version="1.0" encoding="UTF-8"?>\n<CustomObject xmlns="${NS}">\n${all.map((e) => e.xml).join('\n')}\n</CustomObject>\n`);
+  }
+  // Apex and triggers need their meta files.
+  for (const [type, members] of types) {
+    if (type !== 'ApexClass' && type !== 'ApexTrigger') continue;
+    const [folder, ext] = type === 'ApexClass' ? ['classes', 'cls'] : ['triggers', 'trigger'];
+    for (const m of members) if (!out.has(`${folder}/${m}.${ext}-meta.xml`)) out.set(`${folder}/${m}.${ext}-meta.xml`, metaXml(type));
+  }
+  if (types.size === 0) throw new DeployError(`Nothing deployable found in the attached package.${skipped.length ? ` Not packaged: ${skipped.slice(0, 10).join(', ')}` : ''}`);
+  const pkg = `<?xml version="1.0" encoding="UTF-8"?>\n<Package xmlns="${NS}">\n${[...types].map(([t, ms]) => `    <types>\n${[...ms].sort().map((m) => `        <members>${m}</members>`).join('\n')}\n        <name>${t}</name>\n    </types>`).join('\n')}\n    <version>${API_VERSION}</version>\n</Package>\n`;
+  zip.file('package.xml', pkg);
+  for (const [p, c] of out) zip.file(p, c);
+  return {
+    zipB64: await zip.generateAsync({ type: 'base64' }), skipped, format: 'source', fileCount: out.size,
+    members: [...types].flatMap(([t, ms]) => [...ms].map((m) => `${t}:${m}`)),
+    hasApex: types.has('ApexClass') || types.has('ApexTrigger'),
+  };
 }

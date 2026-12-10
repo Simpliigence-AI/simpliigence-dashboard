@@ -24,7 +24,10 @@
  *
  * Input:  { sessionId }                                → runs the pending AI step
  *         { action: 'deploy', sessionId, buildId, useSaved | loginUrl, username, password, token }
- *                                                      → deploys an approved build to a sandbox
+ *                                                      → deploys an approved build to a sandbox (checkOnly: validate)
+ *         { action: 'load', ticketId, useSaved | loginUrl, username, password, token, checkOnly }
+ *                                                      → loads ALL the metadata attached to the ticket into a sandbox /
+ *                                                        Developer Edition org (e.g. the client's package), no tests
  * Output: { ok, generating } / { ok, deployId }
  *
  * Secrets: ANTHROPIC_API_KEY (SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY are
@@ -38,7 +41,7 @@ const env = (name: string) => Deno.env.get(name);
 
 // @ts-expect-error esm.sh
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
-import { buildStep, loadTicketCode, packageBuild, startDeploy, checkDeploy, assertDeployable, DeployError } from './build_deploy.ts';
+import { buildStep, loadTicketCode, packageBuild, convertPackage, startDeploy, checkDeploy, assertDeployable, DeployError } from './build_deploy.ts';
 
 const ANTHROPIC_API_KEY = env('ANTHROPIC_API_KEY');
 const SUPABASE_URL = env('SUPABASE_URL')!;
@@ -443,22 +446,8 @@ async function deploy(db: Db, admin: Db, email: string, b: Row) {
   const { data: build } = await admin.from('ticket_review_builds').select('*').eq('id', buildId).eq('session_id', sessionId).maybeSingle();
   if (!build || build.status !== 'approved') throw new UserError('The build needs a human code review approval before it can be deployed.');
 
-  let loginUrl: string; let username: string; let password: string; let token: string;
-  if (b.useSaved) {
-    const { data: t } = await admin.from('tickets').select('account').eq('id', s.ticket_id).maybeSingle();
-    const account = String(t?.account ?? '').trim();
-    if (!account) throw new UserError('This ticket has no account, so there is no saved org login. Enter the sandbox login instead.');
-    const { data, error } = await admin.rpc('org_conn_get', { p_account_name: account });
-    if (error || !data) throw new UserError(`No saved org login for ${account}. Enter the sandbox login instead.`);
-    loginUrl = data.login_url; username = data.username ?? data.sf_username; password = data.secret?.password ?? ''; token = data.secret?.token ?? '';
-  } else {
-    loginUrl = loginUrlOf(String(b.loginUrl ?? 'sandbox'));
-    username = String(b.username ?? '').trim(); password = String(b.password ?? ''); token = String(b.token ?? '').trim();
-    if (!username || !password) throw new UserError('Username and password are required.');
-  }
-  const sf = await sfLogin(loginUrl, username, password, token);
-  const org = await orgInfo(sf.instanceUrl, sf.sessionId);
-  try { assertDeployable(org); } catch (e) { throw new UserError((e as DeployError).message, 403); }
+  const { sf, org } = await targetOrg(admin, s.ticket_id, b);
+  const checkOnly = !!b.checkOnly;
 
   const { files: ticketFiles } = await loadTicketCode(admin, s.ticket_id);
   const pkg = await packageBuild(build, ticketFiles);
@@ -468,16 +457,45 @@ async function deploy(db: Db, admin: Db, email: string, b: Row) {
   const { data: deployId, error } = await admin.rpc('review_deploy_begin', {
     p_session: sessionId, p_build: buildId, p_by: email, p_org_id: org.Id ?? null, p_org_name: org.Name ?? null,
     p_org_type: org.IsSandbox ? 'Sandbox' : org.OrganizationType ?? null, p_is_sandbox: !!org.IsSandbox, p_username: sf.username, p_test_level: testLevel,
+    p_check_only: checkOnly,
   });
   if (error) throw new UserError(error.message);
   const log = (line: string) => admin.rpc('review_deploy_log', { p_deploy: deployId, p_line: line });
   await log(`Logged in to ${org.Name} (${org.IsSandbox ? 'sandbox' : org.OrganizationType}) as ${sf.username}`);
   await log(`Package: ${pkg.members.join(', ')}${pkg.skipped.length ? ` · not packaged: ${pkg.skipped.join(', ')}` : ''}`);
-  await log(`${testLevel}${tests.length ? `: ${tests.join(', ')}` : ''}`);
+  await log(`${checkOnly ? 'VALIDATE ONLY (nothing is changed in the org) · ' : ''}${testLevel}${tests.length ? `: ${tests.join(', ')}` : ''}`);
+  watchDeploy(admin, deployId as string, sf, () => startDeploy(sf.instanceUrl, sf.sessionId, pkg.zipB64, tests, { checkOnly }), checkOnly);
+  return deployId as string;
+}
 
+/** Logs in to the target org (saved login for the ticket's account, or entered) and refuses non-sandbox orgs. */
+async function targetOrg(admin: Db, ticketId: string, b: Row) {
+  let loginUrl: string; let username: string; let password: string; let token: string;
+  if (b.useSaved) {
+    const { data: t } = await admin.from('tickets').select('account').eq('id', ticketId).maybeSingle();
+    const account = String(t?.account ?? '').trim();
+    if (!account) throw new UserError('This ticket has no account, so there is no saved org login. Enter the org login instead.');
+    const { data, error } = await admin.rpc('org_conn_get', { p_account_name: account });
+    if (error || !data) throw new UserError(`No saved org login for ${account}. Enter the org login instead.`);
+    loginUrl = data.login_url; username = data.username ?? data.sf_username; password = data.secret?.password ?? ''; token = data.secret?.token ?? '';
+  } else {
+    loginUrl = loginUrlOf(String(b.loginUrl ?? 'sandbox'));
+    username = String(b.username ?? '').trim(); password = String(b.password ?? ''); token = String(b.token ?? '').trim();
+    if (!username || !password) throw new UserError('Username and password are required.');
+  }
+  const sf = await sfLogin(loginUrl, username, password, token);
+  const org = await orgInfo(sf.instanceUrl, sf.sessionId);
+  try { assertDeployable(org); } catch (e) { throw new UserError((e as DeployError).message, 403); }
+  return { sf, org };
+}
+
+/** Starts a Metadata API deployment and follows it in the background, writing the log and the result. */
+function watchDeploy(admin: Db, deployId: string, sf: { instanceUrl: string; sessionId: string }, start: () => Promise<{ id: string }>, checkOnly: boolean) {
+  const log = (line: string) => admin.rpc('review_deploy_log', { p_deploy: deployId, p_line: line });
+  const verb = checkOnly ? 'Validation' : 'Deploy';
   const work = (async () => {
     try {
-      const { id } = await startDeploy(sf.instanceUrl, sf.sessionId, pkg.zipB64, tests);
+      const { id } = await start();
       await log(`Deployment ${id} queued`);
       const started = Date.now(); let last = '';
       while (Date.now() - started < 330_000) {
@@ -486,13 +504,13 @@ async function deploy(db: Db, admin: Db, email: string, b: Row) {
         const line = `${st.status} · ${st.components}${st.testsRun ? ` · tests ${st.testsRun - st.testsFailed}/${st.testsRun} passed` : ''}${st.stateDetail ? ` · ${st.stateDetail}` : ''}`;
         if (line !== last) { await log(line); last = line; }
         if (st.done) {
-          for (const p of st.problems.slice(0, 20)) await log(`Component error: ${p}`);
+          for (const p of st.problems.slice(0, 40)) await log(`Component error: ${p}`);
           for (const f of st.testFailures.slice(0, 20)) await log(`Test failure: ${f}`);
           const cov = st.coverage.filter((c) => c.pct !== null).map((c) => `${c.name} ${c.pct}%`).join(', ');
           if (cov) await log(`Coverage: ${cov}`);
           await admin.rpc('review_deploy_finish', {
             p_deploy: deployId, p_ok: st.ok, p_sf_id: id, p_tests_run: st.testsRun, p_tests_failed: st.testsFailed,
-            p_coverage: st.coverage, p_summary: st.ok ? `Deploy succeeded (${st.components})` : `Deploy ${st.status || 'failed'}${st.problems[0] ? `: ${st.problems[0]}` : st.testFailures[0] ? `: ${st.testFailures[0]}` : ''}`,
+            p_coverage: st.coverage, p_summary: st.ok ? `${verb} succeeded (${st.components})` : `${verb} ${st.status || 'failed'}${st.problems.length ? ` · ${st.problems.length} component errors, first: ${st.problems[0]}` : st.testFailures[0] ? `: ${st.testFailures[0]}` : ''}`,
           });
           return;
         }
@@ -501,11 +519,40 @@ async function deploy(db: Db, admin: Db, email: string, b: Row) {
         p_summary: `Still running in Salesforce after 5.5 minutes. Check Setup → Deployment Status for ${id}, then record the result manually.` });
     } catch (e) {
       await admin.rpc('review_deploy_finish', { p_deploy: deployId, p_ok: false, p_sf_id: null, p_tests_run: null, p_tests_failed: null, p_coverage: null,
-        p_summary: `Deploy failed: ${(e as Error).message.slice(0, 400)}` });
+        p_summary: `${verb} failed: ${(e as Error).message.slice(0, 400)}` });
     }
   })();
   // @ts-expect-error Supabase edge runtime global
-  if (typeof EdgeRuntime !== 'undefined') EdgeRuntime.waitUntil(work); else await work;
+  if (typeof EdgeRuntime !== 'undefined') EdgeRuntime.waitUntil(work); else return work;
+}
+
+/** Loads ALL the metadata attached to the ticket into a sandbox / Developer Edition org (the client's package). */
+async function loadPackage(db: Db, admin: Db, email: string, b: Row) {
+  const ticketId = String(b.ticketId ?? '');
+  const { data: t } = await db.from('tickets').select('id').eq('id', ticketId).maybeSingle();
+  if (!t) throw new UserError('Ticket not found, or you do not have access to it.', 404);
+  const { files, note } = await loadTicketCode(admin, ticketId);
+  if (files.length === 0) throw new UserError('No package on this ticket. Attach the metadata (.zip) to the ticket first.');
+  let pkg;
+  try { pkg = await convertPackage(files); } catch (e) { throw new UserError((e as Error).message); }
+  const { sf, org } = await targetOrg(admin, ticketId, b);
+  const checkOnly = !!b.checkOnly;
+  const summary = `${note} · ${pkg.format === 'mdapi' ? 'Metadata API format' : 'source format, converted'} · ${pkg.members.length} components`;
+  const { data: deployId, error } = await admin.rpc('review_baseline_begin', {
+    p_ticket: ticketId, p_by: email, p_org_id: org.Id ?? null, p_org_name: org.Name ?? null,
+    p_org_type: org.IsSandbox ? 'Sandbox' : org.OrganizationType ?? null, p_is_sandbox: !!org.IsSandbox, p_username: sf.username,
+    p_check_only: checkOnly, p_summary: summary,
+  });
+  if (error) throw new UserError(error.message);
+  const log = (line: string) => admin.rpc('review_deploy_log', { p_deploy: deployId, p_line: line });
+  await log(`Logged in to ${org.Name} (${org.IsSandbox ? 'sandbox' : org.OrganizationType}) as ${sf.username}`);
+  await log(`${checkOnly ? 'VALIDATE ONLY (nothing is changed in the org) · ' : ''}Package: ${summary}`);
+  const byType = new Map<string, number>();
+  for (const m of pkg.members) { const ty = m.split(':')[0]; byType.set(ty, (byType.get(ty) ?? 0) + 1); }
+  await log(`Components: ${[...byType].map(([ty, n]) => `${ty} ${n}`).join(', ')}`);
+  if (pkg.skipped.length) await log(`Not loaded (${pkg.skipped.length}): ${pkg.skipped.slice(0, 25).join(', ')}${pkg.skipped.length > 25 ? ' …' : ''}`);
+  // A partial load is more useful than none in a demo org: keep what deploys, list what fails.
+  watchDeploy(admin, deployId as string, sf, () => startDeploy(sf.instanceUrl, sf.sessionId, pkg.zipB64, [], { checkOnly, rollbackOnError: false }), checkOnly);
   return deployId as string;
 }
 
@@ -524,6 +571,11 @@ Deno.serve(async (req: Request) => {
     if (b.action === 'deploy') {
       const admin = createClient(SUPABASE_URL, SERVICE_KEY, { auth: { persistSession: false } });
       const deployId = await deploy(db, admin, email, b);
+      return reply({ ok: true, deployId });
+    }
+    if (b.action === 'load') {
+      const admin = createClient(SUPABASE_URL, SERVICE_KEY, { auth: { persistSession: false } });
+      const deployId = await loadPackage(db, admin, email, b);
       return reply({ ok: true, deployId });
     }
     const sessionId = String(b.sessionId ?? '').trim();

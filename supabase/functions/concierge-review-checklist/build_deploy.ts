@@ -63,6 +63,60 @@ export async function loadTicketCode(admin: Db, ticketId: string): Promise<{ fil
   return { files, note: read.join(', ') };
 }
 
+/** Plain text of a Word .docx (paragraphs and tables). */
+export async function docxToText(buf: ArrayBuffer): Promise<string> {
+  try {
+    const zip = await JSZip.loadAsync(buf);
+    const xml = await zip.file('word/document.xml')?.async('string');
+    if (!xml) return '';
+    return String(xml).replace(/<\/w:tc>/gi, ' | ').split(/<\/w:p>/i)
+      .map((p: string) => p.replace(/<w:tab\b[^>]*\/?>/gi, '\t').replace(/<w:br\b[^>]*\/?>/gi, '\n').replace(/<[^>]+>/g, ''))
+      .join('\n').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;|&#39;/g, "'")
+      .replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+  } catch { return ''; }
+}
+
+const toB64 = (buf: ArrayBuffer) => {
+  const bytes = new Uint8Array(buf); let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+};
+
+/**
+ * The documents attached to the ticket, for the AI to read: PDFs as document blocks, Word (.docx)
+ * and text files as text. Code zips are left to the build step.
+ */
+export async function ticketDocuments(admin: Db, ticketId: string): Promise<{ blocks: Row[]; used: string[]; skipped: string[] }> {
+  const { data } = await admin.from('ticket_attachments').select('file_name, content_type, storage_path, size_bytes, is_inline')
+    .eq('ticket_id', ticketId).order('created_at', { ascending: true });
+  const blocks: Row[] = []; const used: string[] = []; const skipped: string[] = [];
+  let pdfs = 0; let textChars = 0;
+  for (const a of ((data ?? []) as Row[]).filter((x) => x.storage_path)) {
+    const name = String(a.file_name ?? 'file'); const ct = String(a.content_type ?? '').toLowerCase();
+    const size = Number(a.size_bytes ?? 0);
+    const isPdf = /\.pdf$/i.test(name) || ct === 'application/pdf';
+    const isDocx = /\.docx$/i.test(name) || ct.includes('wordprocessingml');
+    const isText = /\.(md|txt|csv|json|xml|cls|trigger|js|html|log)$/i.test(name) || ct.startsWith('text/');
+    if (!isPdf && !isDocx && !isText) continue;
+    if (size > 10 * 1024 * 1024) { skipped.push(`${name} (over 10 MB)`); continue; }
+    if (isPdf && pdfs >= 4) { skipped.push(`${name} (PDF limit 4)`); continue; }
+    const { data: blob } = await admin.storage.from(BUCKET).download(a.storage_path);
+    if (!blob) { skipped.push(`${name} (could not download)`); continue; }
+    const buf = await blob.arrayBuffer();
+    if (isPdf) {
+      blocks.push({ type: 'document', title: name, source: { type: 'base64', media_type: 'application/pdf', data: toB64(buf) } });
+      pdfs++; used.push(name); continue;
+    }
+    let text = isDocx ? await docxToText(buf) : new TextDecoder().decode(buf);
+    if (!text.trim()) { skipped.push(`${name} (no readable text)`); continue; }
+    if (textChars >= 120_000) { skipped.push(`${name} (text limit reached)`); continue; }
+    text = text.slice(0, Math.min(60_000, 120_000 - textChars)); textChars += text.length;
+    blocks.push({ type: 'text', text: `ATTACHED DOCUMENT: ${name}${isDocx ? ' (Word, text extracted)' : ''}\n${text}` });
+    used.push(name);
+  }
+  return { blocks, used, skipped };
+}
+
 const base = (p: string) => p.split('/').pop()!.replace(/(-meta)?\.xml$/i, '').replace(/\.[^.]+$/, '');
 const bundleOf = (p: string) => p.match(/(?:^|\/)(lwc|aura)\/([^/]+)\//)?.[2] ?? null;
 

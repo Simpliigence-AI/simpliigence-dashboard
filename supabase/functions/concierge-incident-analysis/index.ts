@@ -25,6 +25,21 @@ const env = (name: string) => Deno.env.get(name);
 // @ts-expect-error esm.sh
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { ADLC_INCIDENT_SKILL, ADLC_INCIDENT_SKILL_NAME } from './skill.ts';
+// @ts-expect-error esm.sh
+import JSZip from 'https://esm.sh/jszip@3.10.1';
+
+/** Plain text of a Word .docx (paragraphs and tables). */
+async function docxToText(buf: ArrayBuffer): Promise<string> {
+  try {
+    const zip = await JSZip.loadAsync(buf);
+    const xml = await zip.file('word/document.xml')?.async('string');
+    if (!xml) return '';
+    return String(xml).replace(/<\/w:tc>/gi, ' | ').split(/<\/w:p>/i)
+      .map((p: string) => p.replace(/<w:tab\b[^>]*\/?>/gi, '\t').replace(/<w:br\b[^>]*\/?>/gi, '\n').replace(/<[^>]+>/g, ''))
+      .join('\n').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;|&#39;/g, "'")
+      .replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+  } catch { return ''; }
+}
 
 const ANTHROPIC_API_KEY = env('ANTHROPIC_API_KEY');
 const SUPABASE_URL = env('SUPABASE_URL')!;
@@ -154,6 +169,14 @@ async function buildContent(db: Db, ticketId: string, extraContext: string) {
       if (!buf) { skipped.push(`${name} (could not download)`); continue; }
       blocks.push({ type: 'document', title: name, source: { type: 'base64', media_type: 'application/pdf', data: toBase64(buf) } });
       pdfs += 1; used.push(name);
+    } else if (e === 'docx' || ctype === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') {
+      if (size > MAX_PDF_BYTES) { skipped.push(`${name} (over 10 MB)`); continue; }
+      const buf = await download(db, f.storage_path);
+      if (!buf) { skipped.push(`${name} (could not download)`); continue; }
+      const text = await docxToText(buf);
+      if (!text) { skipped.push(`${name} (Word file has no readable text — export as PDF)`); continue; }
+      blocks.push({ type: 'text', text: `FILE: ${name} (Word document, text extracted)\n${clip(text, 60_000)}` });
+      used.push(name);
     } else if (TEXT_EXT.has(e) || ctype.startsWith('text/') || /-meta\.xml$/i.test(name)) {
       if (size > MAX_TEXT_FILE_BYTES || textBytes + size > MAX_TEXT_FILES_TOTAL) { skipped.push(`${name} (too large)`); continue; }
       const buf = await download(db, f.storage_path);
@@ -162,7 +185,7 @@ async function buildContent(db: Db, ticketId: string, extraContext: string) {
       blocks.push({ type: 'text', text: `FILE: ${name}\n\`\`\`${e}\n${new TextDecoder().decode(buf)}\n\`\`\`` });
       used.push(name);
     } else {
-      skipped.push(`${name} (file type not readable — export as PDF, image or text)`);
+      skipped.push(`${name} (file type not readable — export as PDF, Word .docx, image or text)`);
     }
   }
 

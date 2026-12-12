@@ -11,7 +11,7 @@
  */
 import type { NavGroup } from './navConfig';
 import { useAuthStore } from '../store/useAuthStore';
-import { Gauge, FolderKanban, ListChecks, Headset, Contact, Timer } from 'lucide-react';
+import { Gauge, FolderKanban, ListChecks, Headset, Contact, Timer, CalendarCheck, PhoneCall } from 'lucide-react';
 
 /** Paths a partner may open. Anything else redirects to /concierge. */
 const PARTNER_PATH_PREFIXES = [
@@ -21,6 +21,8 @@ const PARTNER_PATH_PREFIXES = [
   '/delivery-home',
   '/candidates',
   '/my-time',
+  '/leave',
+  '/dialer',
   '/settings',
 ];
 
@@ -43,6 +45,7 @@ export const PARTNER_NAV: NavGroup[] = [
       { to: '/projects',      icon: FolderKanban, label: 'Current Projects', desc: 'Projects in flight' },
       { to: '/project-plans', icon: ListChecks,   label: 'Project Plans',    desc: 'Plans, issues, check-ins, documents' },
       { to: '/delivery-home', icon: Gauge,        label: 'Delivery Home',    desc: 'Flags, issues and upcoming meetings' },
+      { to: '/dialer',        icon: PhoneCall,    label: 'Dialer',           desc: 'Outbound calling with AI call notes', keywords: 'phone call softphone' },
     ],
   },
   {
@@ -53,10 +56,11 @@ export const PARTNER_NAV: NavGroup[] = [
     ],
   },
   {
-    key: 'mywork', label: 'My Work', tagline: 'Your time', accent: 'sky', icon: Timer,
+    key: 'mywork', label: 'My Work', tagline: 'Your time and leave', accent: 'sky', icon: Timer,
     roles: ['admin', 'manager', 'employee'],
     items: [
-      { to: '/my-time', icon: Timer, label: 'My Time', desc: 'Log your own time', keywords: 'timesheet' },
+      { to: '/my-time', icon: Timer,         label: 'My Time', desc: 'Log your own time', keywords: 'timesheet' },
+      { to: '/leave',   icon: CalendarCheck, label: 'Leave',   desc: 'Request and track your leave', keywords: 'pto vacation' },
     ],
   },
 ];

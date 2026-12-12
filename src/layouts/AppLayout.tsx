@@ -5,6 +5,7 @@ import { Sidebar } from './Sidebar';
 import { DemoBanner } from '../components/DemoBanner';
 import { RouteTracker } from '../components/RouteTracker';
 import { useAuthStore } from '../store/useAuthStore';
+import { isRouteHidden } from '../lib/edition';
 import { useStaffingStore } from '../store/useStaffingStore';
 import { useTimeMode } from '../hooks/useTimeMode';
 import { useSidebarWidth } from '../hooks/useSidebarWidth';
@@ -154,6 +155,8 @@ export default function AppLayout() {
             <div className="text-sm text-muted/70 text-center py-20">Checking permissions…</div>
           ) : isEmployeeBlocked ? (
             <Navigate to="/my-time" replace />
+          ) : isRouteHidden(location.pathname) ? (
+            <Navigate to="/home" replace />
           ) : (
             <Suspense fallback={<PageSkeleton />}>
               <Outlet />

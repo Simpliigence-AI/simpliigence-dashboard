@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { IS_FDF } from '../../lib/edition';
 import { Drawer } from '../../components/ui/Drawer';
 import { Button } from '../../components/ui/Button';
 import { Input, Select, Textarea } from '../../components/ui/Input';
@@ -268,7 +269,7 @@ export function TicketDrawer({ ticket, onClose }: Props) {
             }}
             placeholder="e.g. 4"
           />
-          <div>
+          {!IS_FDF && <div>
             <Input label="Bill in" type="month"
               value={billingMonthDraft}
               onChange={(e) => {
@@ -282,7 +283,7 @@ export function TicketDrawer({ ticket, onClose }: Props) {
                 ? 'Counts toward this month on the Billing tab.'
                 : 'Empty — bills in the month it was raised.'}
             </p>
-          </div>
+          </div>}
         </section>
         </TicketSection>
 

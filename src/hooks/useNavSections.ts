@@ -15,6 +15,7 @@ import { useShowFinancials } from './usePageAccess';
 import { useTabPermission } from './useTabPermission';
 import { normalizePageKey } from '../lib/pageCatalog';
 import { NAV_GROUPS, type NavGroup, type NavRole } from '../lib/navConfig';
+import { IS_FDF, FDF_HIDDEN_GROUPS, isRouteHidden } from '../lib/edition';
 
 export function useNavSections(): NavGroup[] {
   const role = useAuthStore((s) => s.currentUser?.role);
@@ -38,12 +39,14 @@ export function useNavSections(): NavGroup[] {
     };
     return NAV_GROUPS
       .filter((g) => g.roles.includes(navRole))
+      .filter((g) => !(IS_FDF && FDF_HIDDEN_GROUPS.has(g.key)))
       .map((g) => ({
         ...g,
         items: g.items.filter((item) => {
           if (item.roles && !item.roles.includes(navRole)) return false;
           if (item.tabKey && navRole !== 'admin' && !tabAllowed[item.tabKey]) return false;
           if (item.financial && !showFinancials) return false;
+          if (IS_FDF && (item.financial || item.href || isRouteHidden(item.to))) return false;
           if (item.href) return true;
           return !blockedByMatrix(item.to);
         }),

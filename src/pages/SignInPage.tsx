@@ -9,9 +9,78 @@
  */
 import { useState, useEffect } from 'react';
 import { Zap, AlertCircle, Loader2 } from 'lucide-react';
-import { signInWithMicrosoft } from '../lib/auth';
+import { signInWithMicrosoft, signInWithPassword } from '../lib/auth';
+import { IS_FDF } from '../lib/edition';
 
 export default function SignInPage() {
+  if (IS_FDF) return <PasswordSignIn />;
+  return <MicrosoftSignIn />;
+}
+
+/** FDF partner edition: email + password, no Microsoft SSO. */
+function PasswordSignIn() {
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setLoading(true);
+    try {
+      const res = await signInWithPassword(email, password);
+      if (!res.ok) setError(res.error ?? 'Sign-in failed.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="min-h-screen flex items-center justify-center bg-gradient-to-br from-slate-900 via-slate-950 to-indigo-950 p-6">
+      <div className="w-full max-w-md">
+        <div className="flex items-center justify-center gap-3 mb-8">
+          <div className="w-12 h-12 bg-primary rounded-xl flex items-center justify-center shadow-lg">
+            <Zap size={24} className="text-white" />
+          </div>
+          <div>
+            <div className="text-white text-xl font-bold tracking-tight">Simpliigence</div>
+            <div className="text-muted/70 text-xs uppercase tracking-widest">Delivery Cockpit · FDF</div>
+          </div>
+        </div>
+        <form onSubmit={submit} className="bg-surface rounded-2xl shadow-2xl p-8 space-y-4">
+          <div>
+            <h1 className="text-xl font-bold text-ink mb-1">Sign in to continue</h1>
+            <p className="text-sm text-muted">Use the partner login you were given.</p>
+          </div>
+          <label className="block">
+            <span className="text-xs font-semibold text-muted">Email</span>
+            <input type="email" autoComplete="username" required value={email} onChange={(e) => setEmail(e.target.value)}
+              className="mt-1 w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm text-ink focus:outline-none focus:ring-2 focus:ring-primary/40" />
+          </label>
+          <label className="block">
+            <span className="text-xs font-semibold text-muted">Password</span>
+            <input type="password" autoComplete="current-password" required value={password} onChange={(e) => setPassword(e.target.value)}
+              className="mt-1 w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm text-ink focus:outline-none focus:ring-2 focus:ring-primary/40" />
+          </label>
+          <button type="submit" disabled={loading}
+            className="w-full py-3 px-4 bg-primary text-white rounded-lg font-semibold text-sm hover:bg-primary/90 disabled:opacity-50 transition-colors flex items-center justify-center gap-2 shadow-sm">
+            {loading && <Loader2 size={15} className="animate-spin" />}
+            {loading ? 'Signing in…' : 'Sign in'}
+          </button>
+          {error && (
+            <div className="rounded-lg border border-red-200 bg-red-50 p-3 flex items-start gap-2">
+              <AlertCircle size={14} className="text-red-600 mt-0.5 flex-shrink-0" />
+              <span className="text-xs text-red-700">{error}</span>
+            </div>
+          )}
+        </form>
+      </div>
+    </div>
+  );
+}
+
+function MicrosoftSignIn() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 

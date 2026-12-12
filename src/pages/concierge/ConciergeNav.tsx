@@ -1,4 +1,5 @@
 import { useState, type JSX } from 'react';
+import { IS_FDF, FDF_HIDDEN_CONCIERGE_TABS } from '../../lib/edition';
 import { BookOpen, ChevronsLeft, ChevronsRight, ClipboardCheck, Home, LayoutGrid, Package, Receipt, Sparkles, Ticket } from 'lucide-react';
 
 /**
@@ -33,7 +34,9 @@ export function ConciergeNav({ tab, onTab, employeeMode, counts }: {
     try { window.localStorage.setItem('concierge-nav-slim', v ? '0' : '1'); } catch { /* ignore */ }
     return !v;
   });
-  const items = ITEMS.filter((i) => !employeeMode || i.key === 'tickets');
+  const items = ITEMS
+    .filter((i) => !(IS_FDF && FDF_HIDDEN_CONCIERGE_TABS.has(i.key)))
+    .filter((i) => !employeeMode || i.key === 'tickets');
   // "slim" only applies to the side menu (lg and up); the narrow row always shows labels.
   const hideOnSlim = slim ? 'lg:hidden' : '';
   const item = (i: (typeof ITEMS)[number]) => {

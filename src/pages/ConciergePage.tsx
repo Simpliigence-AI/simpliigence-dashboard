@@ -11,6 +11,7 @@
  *      feature, ranked by upsell revenue potential.
  *   4. Billing  — monthly billing history per account with sparkline trend.
  */
+import { IS_FDF, FDF_HIDDEN_CONCIERGE_TABS } from '../lib/edition';
 import { ConciergeWeeklyTab } from './concierge/ConciergeWeeklyTab';
 import { useCallback, useEffect, useRef, useState, useMemo } from 'react';
 import { useSearchParams } from 'react-router-dom';
@@ -202,6 +203,7 @@ type Tab = 'home' | 'weekly' | 'overview' | 'tickets' | 'backlog' | 'billing' | 
 const TAB_KEYS: readonly Tab[] = ['home', 'weekly', 'overview', 'tickets', 'backlog', 'billing', 'catalog', 'cases'];
 const DEFAULT_TAB: Tab = 'home';
 function isTab(v: unknown): v is Tab {
+  if (IS_FDF && typeof v === 'string' && FDF_HIDDEN_CONCIERGE_TABS.has(v)) return false;
   return typeof v === 'string' && (TAB_KEYS as readonly string[]).includes(v);
 }
 
@@ -283,7 +285,7 @@ function AccountCard({ account, features, openTickets, monthAmount, onOpen }: Ac
               <div className="text-xs text-muted truncate">{account.industry}</div>
             )}
             <div className="flex flex-wrap gap-1.5 mt-1">
-              <Badge variant="neutral" className={billing.cls}>{billing.label}</Badge>
+              {!IS_FDF && <Badge variant="neutral" className={billing.cls}>{billing.label}</Badge>}
               {dormant ? (
                 <Badge variant="danger" className="bg-rose-200 text-rose-900">Dormant — Re-engage</Badge>
               ) : (
@@ -292,10 +294,12 @@ function AccountCard({ account, features, openTickets, monthAmount, onOpen }: Ac
             </div>
           </div>
         </div>
-        <div className="text-right flex-shrink-0">
-          <div className="text-xs text-muted">Monthly</div>
-          <div className="text-sm font-semibold text-ink">{fmtUSD(account.monthlyRate, { compact: true })}</div>
-        </div>
+        {!IS_FDF && (
+          <div className="text-right flex-shrink-0">
+            <div className="text-xs text-muted">Monthly</div>
+            <div className="text-sm font-semibold text-ink">{fmtUSD(account.monthlyRate, { compact: true })}</div>
+          </div>
+        )}
       </div>
 
       {/* Feature heat bar */}
@@ -527,7 +531,7 @@ function AccountDrawer({
 
         {/* Contract + status */}
         <section className="grid grid-cols-2 gap-4">
-          <div>
+          {!IS_FDF && <div>
             <label className="text-xs font-medium text-muted uppercase tracking-wider">Billing Model</label>
             <Select
               value={account.billingModel}
@@ -538,7 +542,7 @@ function AccountDrawer({
                 <option key={k} value={k}>{v.label}</option>
               ))}
             </Select>
-          </div>
+          </div>}
           <div>
             <label className="text-xs font-medium text-muted uppercase tracking-wider">Health</label>
             <Select
@@ -551,7 +555,7 @@ function AccountDrawer({
               ))}
             </Select>
           </div>
-          <div>
+          {!IS_FDF && <div>
             <label className="text-xs font-medium text-muted uppercase tracking-wider">Monthly Rate (USD)</label>
             <Input
               type="number"
@@ -560,7 +564,7 @@ function AccountDrawer({
               placeholder="e.g. 5000"
               className="mt-1"
             />
-          </div>
+          </div>}
           <div>
             <label className="text-xs font-medium text-muted uppercase tracking-wider">Owner Email</label>
             <Input
@@ -737,8 +741,8 @@ function AccountDrawer({
           </section>
         )}
 
-        {/* Billing history */}
-        <section>
+        {/* Billing history (not in the FDF edition) */}
+        {!IS_FDF && <section>
           <div className="flex items-center justify-between mb-2">
             <h3 className="text-sm font-semibold text-ink flex items-center gap-2">
               <Receipt size={16} /> Billing History ({billing.length})
@@ -785,7 +789,7 @@ function AccountDrawer({
           ) : (
             <p className="text-sm text-muted italic">No billing entries yet.</p>
           )}
-        </section>
+        </section>}
 
         {/* Danger zone */}
         <section className="pt-4 border-t border-line/60">

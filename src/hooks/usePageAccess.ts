@@ -15,6 +15,7 @@ import { useAccessStore } from '../store/useAccessStore';
 import { useIsOwner } from '../components/OwnerOnly';
 import { useFinancialsRevealStore } from '../store/useFinancialsRevealStore';
 import type { AccessLevel } from '../types/access';
+import { IS_FDF } from '../lib/edition';
 
 export function usePageAccess(pageKey: string): AccessLevel {
   const email = useAuthStore((s) => s.currentUser?.email);
@@ -43,5 +44,6 @@ export function useShowFinancials(): boolean {
 export function useCanRevealFinancials(): boolean {
   const isOwner = useIsOwner();
   const canView = useAuthStore((s) => !!s.currentUser?.canViewFinancials);
+  if (IS_FDF) return false;
   return isOwner || canView;
 }

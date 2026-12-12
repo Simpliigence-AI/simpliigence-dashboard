@@ -42,6 +42,14 @@ export async function signInWithMicrosoft(): Promise<{ ok: boolean; error?: stri
   return { ok: true };
 }
 
+/** Email + password sign-in. Used only by the FDF partner edition, which has
+ *  a single shared partner login and no Microsoft tenant. */
+export async function signInWithPassword(email: string, password: string): Promise<{ ok: boolean; error?: string }> {
+  const { error } = await supabase.auth.signInWithPassword({ email: email.trim().toLowerCase(), password });
+  if (error) return { ok: false, error: error.message === 'Invalid login credentials' ? 'Wrong email or password.' : error.message };
+  return { ok: true };
+}
+
 /** Sign the user out, clearing the local session. */
 export async function signOut(): Promise<void> {
   // 'local' ends only this browser's session. The default ('global') revoked

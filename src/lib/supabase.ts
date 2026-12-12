@@ -7,6 +7,13 @@
 import { createClient } from '@supabase/supabase-js';
 import { nanoid } from 'nanoid';
 
+import { IS_FDF } from './edition';
+
+// The FDF edition must never fall back to the internal project.
+if (IS_FDF && (!import.meta.env.VITE_SUPABASE_URL || !import.meta.env.VITE_SUPABASE_ANON_KEY)) {
+  throw new Error('FDF edition build is missing VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY');
+}
+
 const SUPABASE_URL =
   import.meta.env.VITE_SUPABASE_URL || 'https://mhmxlubithnidopmkwgt.supabase.co';
 const SUPABASE_ANON_KEY =

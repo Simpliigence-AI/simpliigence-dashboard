@@ -30,6 +30,7 @@ import { useCanRevealFinancials } from '../hooks/usePageAccess';
 import { useNavSections } from '../hooks/useNavSections';
 import { NAV_ACCENT, navMatches, type NavGroup, type NavItem } from '../lib/navConfig';
 import { CommandPalette } from '../components/CommandPalette';
+import { IS_FDF, BRAND_SUBTITLE } from '../lib/edition';
 import type { SidebarWidth } from '../hooks/useSidebarWidth';
 
 interface SidebarProps {
@@ -126,7 +127,7 @@ export function Sidebar({ collapsed, onToggle, mobileOpen = false, onMobileClose
         {!eff && (
           <div className="min-w-0 leading-tight">
             <div className="text-white font-bold text-[1.0625rem] tracking-tight truncate">Simpliigence</div>
-            <div className="text-[11px] text-sidebar-dim truncate">Delivery Cockpit</div>
+            <div className="text-[11px] text-sidebar-dim truncate">{BRAND_SUBTITLE}</div>
           </div>
         )}
       </div>
@@ -168,8 +169,9 @@ export function Sidebar({ collapsed, onToggle, mobileOpen = false, onMobileClose
 
       {/* Footer */}
       <div className={`${eff ? 'px-2' : 'px-3'} pt-2 pb-3 border-t border-sidebar-line space-y-1`}>
-        {/* Financials reveal toggle — hides the Financials page and masks values when off. */}
-        <button
+        {/* Financials reveal toggle — hides the Financials page and masks values when off.
+            Not part of the FDF edition, which has no commercials at all. */}
+        {!IS_FDF && <button
           type="button"
           onClick={() => { if (canReveal) toggleReveal(); }}
           title={
@@ -189,7 +191,7 @@ export function Sidebar({ collapsed, onToggle, mobileOpen = false, onMobileClose
         >
           {revealed && canReveal ? <Eye size={17} className="flex-shrink-0" /> : <EyeOff size={17} className="flex-shrink-0" />}
           {!eff && <span className="flex-1 text-left">{revealed && canReveal ? 'Financials shown' : 'Financials hidden'}</span>}
-        </button>
+        </button>}
 
         {/* User */}
         {email && (

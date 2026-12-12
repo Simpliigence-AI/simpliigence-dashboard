@@ -1,4 +1,5 @@
 import { useState, useEffect, Suspense } from 'react';
+import { isPartnerPathAllowed, PARTNER_HOME } from '../lib/partner';
 import { Outlet, useLocation, Navigate } from 'react-router-dom';
 import { Menu, PanelLeftOpen } from 'lucide-react';
 import { Sidebar } from './Sidebar';
@@ -154,6 +155,8 @@ export default function AppLayout() {
             <div className="text-sm text-muted/70 text-center py-20">Checking permissions…</div>
           ) : isEmployeeBlocked ? (
             <Navigate to="/my-time" replace />
+          ) : role === 'partner' && !isPartnerPathAllowed(location.pathname) ? (
+            <Navigate to={PARTNER_HOME} replace />
           ) : (
             <Suspense fallback={<PageSkeleton />}>
               <Outlet />

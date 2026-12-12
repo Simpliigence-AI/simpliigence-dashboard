@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { useIsPartner } from '../../lib/partner';
 import { Drawer } from '../../components/ui/Drawer';
 import { Button } from '../../components/ui/Button';
 import { Input, Select, Textarea } from '../../components/ui/Input';
@@ -18,6 +19,7 @@ function currentMonthKey(): string {
 }
 
 export function NewTicketModal({ open, onClose, defaultAccountId }: Props) {
+  const hideCommercials = useIsPartner();
   const createTicket = useConciergeStore((s) => s.createTicket);
   const uploadAttachment = useConciergeStore((s) => s.uploadAttachment);
   /* Account Management accounts (the parent of tickets_account_id_fkey) merged
@@ -128,10 +130,10 @@ export function NewTicketModal({ open, onClose, defaultAccountId }: Props) {
           <Input label="Assignee email" type="email" value={assigneeEmail} onChange={(e) => setAssigneeEmail(e.target.value)} placeholder="you@simpliigence.com" />
           <Input label="Estimated hours" type="number" step="0.25" min="0" value={estimatedHours} onChange={(e) => setEstimatedHours(e.target.value)} placeholder="e.g. 4" />
         </div>
-        <div>
+        {!hideCommercials && <div>
           <Input label="Bill in" type="month" value={billingMonth} onChange={(e) => setBillingMonth(e.target.value)} className="max-w-[12rem]" />
           <p className="mt-1 text-[11px] text-muted">Which month this ticket lands in on the Billing tab.</p>
-        </div>
+        </div>}
         <div className="grid grid-cols-2 gap-3">
           <Input label="Reporter email" type="email" value={senderEmail} onChange={(e) => setSenderEmail(e.target.value)} placeholder="client@example.com" />
           <Input label="Reporter name" value={senderName} onChange={(e) => setSenderName(e.target.value)} placeholder="Jane Doe" />

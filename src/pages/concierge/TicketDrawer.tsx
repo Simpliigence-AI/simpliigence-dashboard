@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useIsPartner } from '../../lib/partner';
 import { Drawer } from '../../components/ui/Drawer';
 import { Button } from '../../components/ui/Button';
 import { Input, Select, Textarea } from '../../components/ui/Input';
@@ -49,6 +50,7 @@ const NO_ENTRIES: ConciergeTimeEntry[] = [];
 const NO_ATTACHMENTS: ConciergeAttachment[] = [];
 
 export function TicketDrawer({ ticket, onClose }: Props) {
+  const hideCommercials = useIsPartner();
   /* Per-action / per-slice selectors, NOT `useConciergeStore()`.
    * Subscribing to the whole store handed this component a new state object
    * after every `set()` anywhere in the store; with `store` in the effect's
@@ -268,7 +270,7 @@ export function TicketDrawer({ ticket, onClose }: Props) {
             }}
             placeholder="e.g. 4"
           />
-          <div>
+          {!hideCommercials && <div>
             <Input label="Bill in" type="month"
               value={billingMonthDraft}
               onChange={(e) => {
@@ -282,7 +284,7 @@ export function TicketDrawer({ ticket, onClose }: Props) {
                 ? 'Counts toward this month on the Billing tab.'
                 : 'Empty — bills in the month it was raised.'}
             </p>
-          </div>
+          </div>}
         </section>
         </TicketSection>
 

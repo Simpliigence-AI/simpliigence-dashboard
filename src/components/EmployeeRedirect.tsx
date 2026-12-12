@@ -15,5 +15,6 @@ export function EmployeeRedirect({ children }: { children: React.ReactNode }) {
   // Cold start only — a background refresh must not unmount the page.
   if (loading && !role) return null; // wait for auth profile before deciding
   if (role === 'employee') return <Navigate to="/my-time" replace />;
+  if (role === 'partner') return <Navigate to="/concierge" replace />;
   return <>{children}</>;
 }

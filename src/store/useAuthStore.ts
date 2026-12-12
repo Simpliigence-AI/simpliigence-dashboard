@@ -11,7 +11,8 @@
 import { create } from 'zustand';
 import { supabase } from '../lib/supabase';
 
-export type UserRole = 'admin' | 'manager' | 'employee';
+/** 'partner' = outside delivery partner, see lib/partner.ts. */
+export type UserRole = 'admin' | 'manager' | 'employee' | 'partner';
 
 export interface CurrentUser {
   id: string;

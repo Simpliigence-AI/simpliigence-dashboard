@@ -485,7 +485,8 @@ export default function ProjectPipelinePage() {
   const role = useAuthStore((s) => s.currentUser?.role);
   const isAdmin = useAuthStore((s) => !!s.currentUser?.isAdmin) || role === 'admin';
   const [params, setParams] = useSearchParams();
-  const tab: CpTab = !isAdmin || params.get('tab') === 'roster' ? 'roster' : 'projects';
+  const isPartner = role === 'partner';
+  const tab: CpTab = isPartner ? 'projects' : !isAdmin || params.get('tab') === 'roster' ? 'roster' : 'projects';
   const setTab = (t: CpTab) => setParams(t === 'projects' ? {} : { tab: t }, { replace: true });
   return (
     <>

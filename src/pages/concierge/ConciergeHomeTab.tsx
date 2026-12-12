@@ -20,6 +20,7 @@ import { useCollapsed } from '../../components/ui/useCollapsed';
 import { MeetingCalendar } from '../../components/delivery/MeetingCalendar';
 import { supabase } from '../../lib/supabase';
 import { useTabPermission } from '../../hooks/useTabPermission';
+import { useIsPartner } from '../../lib/partner';
 import { fmtAgo, fmtIn, type CalendarEvent } from '../../lib/deliveryHome';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -44,6 +45,7 @@ const MODEL: Record<string, string> = { hourly: 'Hourly', monthly_retainer: 'Ret
 
 export function ConciergeHomeTab({ onOpenTicket }: { onOpenTicket: (id: string) => void }) {
   const perm = useTabPermission('concierge');
+  const isPartner = useIsPartner();
   const [accounts, setAccounts] = useState<HomeAccount[]>([]);
   const [tickets, setTickets] = useState<HomeTicket[]>([]);
   const [events, setEvents] = useState<CalendarEvent[]>([]);
@@ -104,6 +106,8 @@ export function ConciergeHomeTab({ onOpenTicket }: { onOpenTicket: (id: string) 
 
   if (loading) return <div className="flex items-center justify-center gap-2 py-20 text-sm text-muted"><Loader2 size={16} className="animate-spin" /> Loading Concierge Home…</div>;
 
+  // Partners (outside clients) never see rates, billing or the billing floor.
+  const hideCommercials = isPartner;
   const go = (k: string) => document.getElementById(`ch-${k}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
 
   return (
@@ -116,23 +120,23 @@ export function ConciergeHomeTab({ onOpenTicket }: { onOpenTicket: (id: string) 
         <Tile icon={<Hourglass size={16} />} label="Not being worked" value={stalled.length} bad={stalled.length > 0} onClick={() => go('tickets')} />
         <Tile icon={<Timer size={16} />} label="No estimate" value={noEst.length} bad={noEst.length > 0} onClick={() => go('tickets')} />
         <Tile icon={<UserX size={16} />} label="Unassigned" value={unassigned.length} bad={unassigned.length > 0} onClick={() => go('tickets')} />
-        <Tile icon={<DollarSign size={16} />} label={`Billing < ${usd(settings.billingFloor)}`} value={lowBill.length} bad={lowBill.length > 0} onClick={() => go('billing')} />
+        {!hideCommercials && <Tile icon={<DollarSign size={16} />} label={`Billing < ${usd(settings.billingFloor)}`} value={lowBill.length} bad={lowBill.length > 0} onClick={() => go('billing')} />}
         <Tile icon={<CalendarX size={16} />} label="No meeting booked" value={noMeeting.length} bad={noMeeting.length > 0} onClick={() => go('cadence')} />
         <Tile icon={<CalendarDays size={16} />} label="Meetings next 14d" value={upcoming.length} onClick={() => go('calendar')} />
       </div>
 
-      <div className="flex flex-wrap items-center gap-2 text-xs text-muted">
+      {!hideCommercials && <div className="flex flex-wrap items-center gap-2 text-xs text-muted">
         <span>Rules: no ticket in <b className="text-ink">{settings.quietDays} days</b> · open ticket idle <b className="text-ink">{settings.staleDays} days</b> · billing floor <b className="text-ink">{usd(settings.billingFloor)}</b> this month.</span>
         {perm.canEdit && <button onClick={() => setEditing((v) => !v)} className="inline-flex items-center gap-1 rounded-md border border-line px-2 py-0.5 font-semibold text-ink/80 hover:bg-surface-2"><Settings2 size={12} /> Change</button>}
-      </div>
-      {editing && <SettingsForm value={settings} onSaved={(s) => { setSettings(s); setEditing(false); void load(); }} />}
+      </div>}
+      {editing && !hideCommercials && <SettingsForm value={settings} onSaved={(s) => { setSettings(s); setEditing(false); void load(); }} />}
 
       <Section id="accounts" title="Accounts" count={accounts.length}>
         <div className="overflow-x-auto">
           <table className="w-full text-sm">
             <thead><tr className="text-left text-[11px] uppercase tracking-wide text-muted border-b border-line/60">
               <th className="px-5 py-2 font-semibold">Account</th><th className="px-3 py-2 font-semibold text-right">Open</th>
-              <th className="px-3 py-2 font-semibold">Last ticket</th><th className="px-3 py-2 font-semibold text-right">This month</th>
+              <th className="px-3 py-2 font-semibold">Last ticket</th>{!hideCommercials && <th className="px-3 py-2 font-semibold text-right">This month</th>}
               <th className="px-3 py-2 font-semibold">Next meeting</th><th className="px-3 py-2 font-semibold">Flags</th>
             </tr></thead>
             <tbody>
@@ -140,17 +144,17 @@ export function ConciergeHomeTab({ onOpenTicket }: { onOpenTicket: (id: string) 
                 const clean = !(a.quiet || a.stalled || a.noEstimate || a.unassigned || a.belowFloor || a.noUpcomingMeeting);
                 return (
                   <tr key={a.id} className="border-b border-line/30 last:border-b-0 hover:bg-surface-2/40">
-                    <td className="px-5 py-2.5"><div className="font-semibold text-ink">{a.name}</div><div className="text-xs text-muted">{MODEL[a.billingModel ?? ''] ?? a.billingModel ?? '—'}{a.monthlyRate ? ` · ${usd(a.monthlyRate)}${a.billingModel === 'hourly' ? '/hr' : '/mo'}` : ''}</div></td>
+                    <td className="px-5 py-2.5"><div className="font-semibold text-ink">{a.name}</div>{!hideCommercials && <div className="text-xs text-muted">{MODEL[a.billingModel ?? ''] ?? a.billingModel ?? '—'}{a.monthlyRate ? ` · ${usd(a.monthlyRate)}${a.billingModel === 'hourly' ? '/hr' : '/mo'}` : ''}</div>}</td>
                     <td className="px-3 py-2.5 text-right tabular-nums">{a.openTickets}</td>
                     <td className="px-3 py-2.5 text-xs whitespace-nowrap">{fmtAgo(a.lastTicketAt)}</td>
-                    <td className={`px-3 py-2.5 text-right tabular-nums ${a.belowFloor ? 'text-rose font-semibold' : ''}`} title={`Fixed ${usd(a.fixedAmount)} + T&M ${usd(a.tmAmount)}`}>{usd(a.monthBilling)}</td>
+                    {!hideCommercials && <td className={`px-3 py-2.5 text-right tabular-nums ${a.belowFloor ? 'text-rose font-semibold' : ''}`} title={`Fixed ${usd(a.fixedAmount)} + T&M ${usd(a.tmAmount)}`}>{usd(a.monthBilling)}</td>}
                     <td className="px-3 py-2.5 text-xs whitespace-nowrap">{a.nextMeetingAt ? fmtIn(a.nextMeetingAt) : <span className="text-muted">none booked</span>}</td>
                     <td className="px-3 py-2.5"><div className="flex flex-wrap gap-1">
                       {a.quiet && <Badge variant="warning">No ticket {settings.quietDays}d</Badge>}
                       {a.stalled > 0 && <Badge variant="danger">{a.stalled} not worked</Badge>}
                       {a.noEstimate > 0 && <Badge variant="warning">{a.noEstimate} no estimate</Badge>}
                       {a.unassigned > 0 && <Badge variant="warning">{a.unassigned} unassigned</Badge>}
-                      {a.belowFloor && <Badge variant="danger">Billing low</Badge>}
+                      {a.belowFloor && !hideCommercials && <Badge variant="danger">Billing low</Badge>}
                       {a.noUpcomingMeeting && <Badge variant="neutral">No meeting</Badge>}
                       {clean && <Badge variant="success">On track</Badge>}
                     </div></td>
@@ -175,7 +179,7 @@ export function ConciergeHomeTab({ onOpenTicket }: { onOpenTicket: (id: string) 
           </List>
         </Section>
 
-        <Section id="billing" title={`Billing below ${usd(settings.billingFloor)} this month`} count={lowBill.length}
+        {!hideCommercials && <Section id="billing" title={`Billing below ${usd(settings.billingFloor)} this month`} count={lowBill.length}
           note="Fixed cost (stored, or the retainer's monthly amount) + T&M (estimated hours on tickets billed this month × hourly rate) — the Billing tab's maths.">
           <List empty="Every account is at or above the floor this month.">
             {lowBill.map((a) => (
@@ -188,7 +192,7 @@ export function ConciergeHomeTab({ onOpenTicket }: { onOpenTicket: (id: string) 
               </li>
             ))}
           </List>
-        </Section>
+        </Section>}
 
         <Section id="tickets" title="Tickets needing follow-up" count={chase.length}
           note={`Open tickets with no activity (time logged, reply sent, update) in ${settings.staleDays} days, no estimated hours, or nobody assigned. Click one to open it.`}>

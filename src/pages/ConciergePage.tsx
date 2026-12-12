@@ -1393,7 +1393,8 @@ export default function ConciergePage() {
       </header>
 
       {/* AI query bar — hidden for employees (tickets-only view). */}
-      {!employeeMode && (tab === 'home' || tab === 'overview') && <ConciergeAskAI />}
+      {/* Ask AI reads across every account, so partners don't get it. */}
+      {!employeeMode && !isPartner && (tab === 'home' || tab === 'overview') && <ConciergeAskAI />}
 
       {/* Stat cards — Accounts only; Home has its own row of numbers. */}
       {!employeeMode && tab === 'overview' && (

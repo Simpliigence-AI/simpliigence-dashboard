@@ -136,6 +136,8 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       for (const row of (data ?? []) as Array<{ email: string; full_name: string | null; role: string | null; avatar_url: string | null; gender: string | null }>) {
         const e = (row.email || '').toLowerCase();
         if (!e) continue;
+        // Outside partners never show up in staff pickers or people lists.
+        if (row.role === 'partner') continue;
         dir[e] = {
           email: e,
           fullName: row.full_name ?? null,

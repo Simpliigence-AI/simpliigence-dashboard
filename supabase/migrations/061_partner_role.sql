@@ -50,7 +50,7 @@ $$;
 create or replace function public.partner_ticket_ok(p_ticket_id text)
 returns boolean language sql stable security definer set search_path to 'public', 'pg_temp' as $$
   select exists (select 1 from public.tickets t
-                  where t.id = p_ticket_id and t.account_id = any ((select public.partner_accounts())));
+                  where t.id = p_ticket_id and t.account_id in (select unnest(public.partner_accounts())));
 $$;
 
 create or replace function public.partner_session_ok(p_session_id text)
@@ -69,14 +69,14 @@ create or replace function public.partner_project_ok(p_project_id text)
 returns boolean language sql stable security definer set search_path to 'public', 'pg_temp' as $$
   select exists (select 1 from public.delivery_projects dp
                    join public.delivery_accounts da on da.id = dp.account_id
-                  where dp.id = p_project_id and da.concierge_account_id = any ((select public.partner_accounts())));
+                  where dp.id = p_project_id and da.concierge_account_id in (select unnest(public.partner_accounts())));
 $$;
 
 create or replace function public.partner_pipeline_ok(p_pipeline_id text)
 returns boolean language sql stable security definer set search_path to 'public', 'pg_temp' as $$
   select exists (select 1 from public.delivery_projects dp
                    join public.delivery_accounts da on da.id = dp.account_id
-                  where dp.pipeline_project_id = p_pipeline_id and da.concierge_account_id = any ((select public.partner_accounts())));
+                  where dp.pipeline_project_id = p_pipeline_id and da.concierge_account_id in (select unnest(public.partner_accounts())));
 $$;
 
 -- 4. Scoped tables: a partner sees and writes only rows of their accounts.
@@ -84,14 +84,14 @@ do $$
 declare r record;
 begin
   for r in select * from (values
-    ('concierge_accounts',          'id = any ((select public.partner_accounts()))'),
-    ('concierge_account_documents', 'account_id = any ((select public.partner_accounts()))'),
-    ('concierge_account_profile',   'account_id = any ((select public.partner_accounts()))'),
-    ('concierge_features',          'account_id = any ((select public.partner_accounts()))'),
-    ('concierge_checkins',          'account_id = any ((select public.partner_accounts()))'),
-    ('concierge_issues',            'account_id = any ((select public.partner_accounts()))'),
-    ('concierge_org_connections',   'account_key = any ((select public.partner_accounts()))'),
-    ('tickets',                     'account_id = any ((select public.partner_accounts()))'),
+    ('concierge_accounts',          'id in (select unnest(public.partner_accounts()))'),
+    ('concierge_account_documents', 'account_id in (select unnest(public.partner_accounts()))'),
+    ('concierge_account_profile',   'account_id in (select unnest(public.partner_accounts()))'),
+    ('concierge_features',          'account_id in (select unnest(public.partner_accounts()))'),
+    ('concierge_checkins',          'account_id in (select unnest(public.partner_accounts()))'),
+    ('concierge_issues',            'account_id in (select unnest(public.partner_accounts()))'),
+    ('concierge_org_connections',   'account_key in (select unnest(public.partner_accounts()))'),
+    ('tickets',                     'account_id in (select unnest(public.partner_accounts()))'),
     ('ticket_messages',             'public.partner_ticket_ok(ticket_id)'),
     ('ticket_attachments',          'public.partner_ticket_ok(ticket_id)'),
     ('ticket_time_entries',         'public.partner_ticket_ok(ticket_id)'),
@@ -107,7 +107,7 @@ begin
     ('ticket_review_docs',          'public.partner_session_ok(session_id::text)'),
     ('ticket_review_builds',        'public.partner_session_ok(session_id::text)'),
     ('ticket_review_deploys',       'public.partner_session_ok(session_id::text)'),
-    ('delivery_accounts',           'concierge_account_id = any ((select public.partner_accounts()))'),
+    ('delivery_accounts',           'concierge_account_id in (select unnest(public.partner_accounts()))'),
     ('delivery_projects',           'public.partner_project_ok(id)'),
     ('delivery_ai_jobs',            'public.partner_project_ok(project_id)'),
     ('delivery_audit',              'public.partner_project_ok(project_id)'),
@@ -123,8 +123,8 @@ begin
     ('delivery_story_sets',         'public.partner_project_ok(project_id)'),
     ('delivery_tasks',              'public.partner_project_ok(project_id)'),
     ('delivery_user_stories',       'public.partner_project_ok(project_id)'),
-    ('delivery_calendar_events',    '(public.partner_project_ok(project_id) or concierge_account_id = any ((select public.partner_accounts())))'),
-    ('extracted_issues',            '(public.partner_project_ok(project_id) or concierge_account_id = any ((select public.partner_accounts())))'),
+    ('delivery_calendar_events',    '(public.partner_project_ok(project_id) or concierge_account_id in (select unnest(public.partner_accounts())))'),
+    ('extracted_issues',            '(public.partner_project_ok(project_id) or concierge_account_id in (select unnest(public.partner_accounts())))'),
     ('ado_work_items',              'public.partner_project_ok(plan_id)'),
     ('pipeline_projects',           'public.partner_pipeline_ok(id)')
   ) as v(tbl, expr) loop

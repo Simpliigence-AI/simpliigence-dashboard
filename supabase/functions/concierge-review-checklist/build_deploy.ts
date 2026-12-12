@@ -142,6 +142,9 @@ async function claudeText(apiKey: string, model: string, system: string, prompt:
   });
   if (!r.ok) throw new Error(`Claude API failed: ${(await r.text()).slice(0, 300)}`);
   const out = await r.json();
+  if (out.stop_reason === 'max_tokens') {
+    throw new Error(`The AI answer was cut off at its ${maxTokens}-token output limit, so it is incomplete and was not used. Retry.`);
+  }
   return { text: ((out.content ?? []) as Row[]).filter((c) => c.type === 'text').map((c) => c.text).join('\n'), usage: out.usage ?? {} };
 }
 
@@ -165,7 +168,7 @@ export async function buildStep(admin: Db, apiKey: string, model: string, s: Row
   let chosen = pickByNames(files, brief);
   if (chosen.length === 0) {
     const paths = files.map((f) => f.path).slice(0, 3000).join('\n');
-    const r = await claudeText(apiKey, model, BUILD_SYSTEM, `${brief}\n\nFILES AVAILABLE (paths only)\n${paths}\n\nList the paths you need to read to make the approved changes (at most 15), one per line, nothing else.`, 1500);
+    const r = await claudeText(apiKey, model, BUILD_SYSTEM, `${brief}\n\nFILES AVAILABLE (paths only)\n${paths}\n\nList the paths you need to read to make the approved changes (at most 15), one per line, nothing else.`, 6000);
     add(r.usage);
     const want = new Set(r.text.split('\n').map((l) => l.trim().replace(/^[-*\d.\s]+/, '')).filter(Boolean));
     chosen = files.filter((f) => want.has(f.path));

@@ -11,6 +11,7 @@
  *      feature, ranked by upsell revenue potential.
  *   4. Billing  — monthly billing history per account with sparkline trend.
  */
+import { useIsPartner } from '../lib/partner';
 import { ConciergeWeeklyTab } from './concierge/ConciergeWeeklyTab';
 import { useCallback, useEffect, useRef, useState, useMemo } from 'react';
 import { useSearchParams } from 'react-router-dom';
@@ -251,6 +252,7 @@ interface AccountCardProps {
 }
 
 function AccountCard({ account, features, openTickets, monthAmount, onOpen }: AccountCardProps) {
+  const hideCommercials = useIsPartner();
   const total = features.length;
   const implemented = features.filter((f) => f.status === 'implemented').length;
   const inProgress = features.filter((f) => f.status === 'in_progress').length;
@@ -283,7 +285,7 @@ function AccountCard({ account, features, openTickets, monthAmount, onOpen }: Ac
               <div className="text-xs text-muted truncate">{account.industry}</div>
             )}
             <div className="flex flex-wrap gap-1.5 mt-1">
-              <Badge variant="neutral" className={billing.cls}>{billing.label}</Badge>
+              {!hideCommercials && <Badge variant="neutral" className={billing.cls}>{billing.label}</Badge>}
               {dormant ? (
                 <Badge variant="danger" className="bg-rose-200 text-rose-900">Dormant — Re-engage</Badge>
               ) : (
@@ -292,10 +294,12 @@ function AccountCard({ account, features, openTickets, monthAmount, onOpen }: Ac
             </div>
           </div>
         </div>
-        <div className="text-right flex-shrink-0">
-          <div className="text-xs text-muted">Monthly</div>
-          <div className="text-sm font-semibold text-ink">{fmtUSD(account.monthlyRate, { compact: true })}</div>
-        </div>
+        {!hideCommercials && (
+          <div className="text-right flex-shrink-0">
+            <div className="text-xs text-muted">Monthly</div>
+            <div className="text-sm font-semibold text-ink">{fmtUSD(account.monthlyRate, { compact: true })}</div>
+          </div>
+        )}
       </div>
 
       {/* Feature heat bar */}
@@ -368,6 +372,7 @@ function AccountDrawer({
   onClose: () => void;
 }) {
   const store = useConciergeAccountsStore();
+  const hideCommercials = useIsPartner();
   const featureCatalog = useFeatureCatalogStore((s) => s.entries);
   const [drawerTab, setDrawerTab] = useState<'overview' | 'documents' | 'meetings' | 'profile' | 'opportunities'>('overview');
   const [newFeatureName, setNewFeatureName] = useState('');
@@ -527,7 +532,7 @@ function AccountDrawer({
 
         {/* Contract + status */}
         <section className="grid grid-cols-2 gap-4">
-          <div>
+          {!hideCommercials && <div>
             <label className="text-xs font-medium text-muted uppercase tracking-wider">Billing Model</label>
             <Select
               value={account.billingModel}
@@ -538,7 +543,7 @@ function AccountDrawer({
                 <option key={k} value={k}>{v.label}</option>
               ))}
             </Select>
-          </div>
+          </div>}
           <div>
             <label className="text-xs font-medium text-muted uppercase tracking-wider">Health</label>
             <Select
@@ -551,7 +556,7 @@ function AccountDrawer({
               ))}
             </Select>
           </div>
-          <div>
+          {!hideCommercials && <div>
             <label className="text-xs font-medium text-muted uppercase tracking-wider">Monthly Rate (USD)</label>
             <Input
               type="number"
@@ -560,7 +565,7 @@ function AccountDrawer({
               placeholder="e.g. 5000"
               className="mt-1"
             />
-          </div>
+          </div>}
           <div>
             <label className="text-xs font-medium text-muted uppercase tracking-wider">Owner Email</label>
             <Input
@@ -737,8 +742,8 @@ function AccountDrawer({
           </section>
         )}
 
-        {/* Billing history */}
-        <section>
+        {/* Billing history (never shown to partners) */}
+        {!hideCommercials && <section>
           <div className="flex items-center justify-between mb-2">
             <h3 className="text-sm font-semibold text-ink flex items-center gap-2">
               <Receipt size={16} /> Billing History ({billing.length})
@@ -785,7 +790,7 @@ function AccountDrawer({
           ) : (
             <p className="text-sm text-muted italic">No billing entries yet.</p>
           )}
-        </section>
+        </section>}
 
         {/* Danger zone */}
         <section className="pt-4 border-t border-line/60">
@@ -948,7 +953,8 @@ export default function ConciergePage() {
 
   const [searchParams, setSearchParams] = useSearchParams();
   const tabParam = searchParams.get('tab');
-  const tab: Tab = isTab(tabParam) ? tabParam : DEFAULT_TAB;
+  const isPartner = useIsPartner();
+  const tab: Tab = isTab(tabParam) && !(isPartner && tabParam === 'billing') ? tabParam : DEFAULT_TAB;
   const openTicketId = searchParams.get('ticket');
 
   /** Opening/closing a ticket pushes, so Back closes the drawer. */
@@ -1387,7 +1393,8 @@ export default function ConciergePage() {
       </header>
 
       {/* AI query bar — hidden for employees (tickets-only view). */}
-      {!employeeMode && (tab === 'home' || tab === 'overview') && <ConciergeAskAI />}
+      {/* Ask AI reads across every account, so partners don't get it. */}
+      {!employeeMode && !isPartner && (tab === 'home' || tab === 'overview') && <ConciergeAskAI />}
 
       {/* Stat cards — Accounts only; Home has its own row of numbers. */}
       {!employeeMode && tab === 'overview' && (

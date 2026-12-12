@@ -43,5 +43,7 @@ export function useShowFinancials(): boolean {
 export function useCanRevealFinancials(): boolean {
   const isOwner = useIsOwner();
   const canView = useAuthStore((s) => !!s.currentUser?.canViewFinancials);
+  const isPartner = useAuthStore((s) => s.currentUser?.role === 'partner');
+  if (isPartner) return false; // partners never see commercials
   return isOwner || canView;
 }

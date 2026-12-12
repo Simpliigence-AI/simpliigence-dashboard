@@ -74,7 +74,7 @@ export const router = createBrowserRouter(
         // these in neither the sidebar nor when typing the URL directly.
         { path: 'team', element: <RoleOnly allow={['admin']}><TeamRosterPage /></RoleOnly> },
         { path: 'actual-hours', element: <RoleOnly allow={['admin']}><ActualHoursPage /></RoleOnly> },
-        { path: 'projects', element: <RoleOnly allow={['admin', 'manager']}><ProjectPipelinePage /></RoleOnly> },
+        { path: 'projects', element: <RoleOnly allow={['admin', 'manager', 'partner']}><ProjectPipelinePage /></RoleOnly> },
         { path: 'pipeline', element: <Navigate to="/projects" replace /> }, // retired Nov 2026
         // Gated by the 'project-plans' tab (role + per-user grants), not by role alone —
         // BAs and project leads with role='employee' own plans too. Pages redirect if denied.

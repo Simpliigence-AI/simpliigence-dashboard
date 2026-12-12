@@ -460,6 +460,17 @@ Deno.serve(async (req: Request) => {
     return new Response(JSON.stringify({ ok: false, error: (e as Error).message }), { status: 400, headers: corsHeaders });
   }
 
+  // Ask AI reads across every Concierge account with the service role, so an
+  // outside partner (role='partner', scoped to their own accounts) may not use it.
+  const authHeader = req.headers.get('Authorization') ?? '';
+  if (authHeader) {
+    const asCaller = createClient(SUPABASE_URL, env('SUPABASE_ANON_KEY') ?? SUPABASE_SERVICE_ROLE_KEY, { global: { headers: { Authorization: authHeader } } });
+    const { data: isPartner } = await asCaller.rpc('is_partner');
+    if (isPartner === true) {
+      return new Response(JSON.stringify({ ok: false, error: 'Ask AI is not available for partner accounts.' }), { status: 403, headers: corsHeaders });
+    }
+  }
+
   const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY);
   try {
     const digest = await buildDigest(supabase);

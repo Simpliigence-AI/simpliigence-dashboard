@@ -9,11 +9,26 @@
  */
 import { useState, useEffect } from 'react';
 import { Zap, AlertCircle, Loader2 } from 'lucide-react';
-import { signInWithMicrosoft } from '../lib/auth';
+import { signInWithMicrosoft, signInWithPassword } from '../lib/auth';
 
 export default function SignInPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [partnerMode, setPartnerMode] = useState(false);
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+
+  const handlePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setLoading(true);
+    try {
+      const res = await signInWithPassword(email, password);
+      if (!res.ok) setError(res.error ?? 'Sign-in failed.');
+    } finally {
+      setLoading(false);
+    }
+  };
 
   /* If the user just came back from an OAuth round-trip and Supabase couldn't
    * establish a session, the callback URL (or its hash fragment) carries the
@@ -75,8 +90,30 @@ export default function SignInPage() {
             {loading ? 'Redirecting to Microsoft…' : 'Continue with Microsoft'}
           </button>
           <p className="text-[11px] text-muted text-center mt-3">
-            Sign-in is Microsoft 365 only. If your account isn't authorized, contact your admin.
+            Simpliigence staff sign in with Microsoft 365. If your account isn't authorized, contact your admin.
           </p>
+
+          {/* Partner sign-in: outside delivery partners get an email + password login. */}
+          {!partnerMode ? (
+            <button type="button" onClick={() => { setPartnerMode(true); setError(null); }}
+              className="mt-5 w-full text-xs font-semibold text-primary hover:underline">
+              Partner sign-in
+            </button>
+          ) : (
+            <form onSubmit={handlePassword} className="mt-5 space-y-3 border-t border-line pt-5">
+              <input type="email" autoComplete="username" required placeholder="Partner email" value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                className="w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm text-ink focus:outline-none focus:ring-2 focus:ring-primary/40" />
+              <input type="password" autoComplete="current-password" required placeholder="Password" value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                className="w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm text-ink focus:outline-none focus:ring-2 focus:ring-primary/40" />
+              <button type="submit" disabled={loading}
+                className="w-full py-2.5 px-4 border border-line text-ink rounded-lg font-semibold text-sm hover:bg-surface-2 disabled:opacity-50 flex items-center justify-center gap-2">
+                {loading && <Loader2 size={15} className="animate-spin" />}
+                Sign in as partner
+              </button>
+            </form>
+          )}
 
           {error && (
             <div className="mt-4 rounded-lg border border-red-200 bg-red-50 p-3 flex items-start gap-2">

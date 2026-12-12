@@ -1248,13 +1248,24 @@ const CAND_COLS = 'id,requisition_id,name,experience,years_of_experience,stage,s
 
 /** Every candidate, keyset-paginated. ~9 MB — never await this on the startup
  *  path; App loads it in the background after the shell has rendered. */
+/** What an outside partner may read: the resume, never contact, pay, recruiter
+ *  or client fields. Served by the partner_candidates view (065_partner_lockdown). */
+const PARTNER_CAND_COLS = 'id,name,experience,years_of_experience,skills,profile_summary,location,availability,notice_period_days,willing_to_relocate,resume_filename,resume_url,resume_uploaded_at,parsed_at,created_at,updated_at';
+
+function candidateSource(): { table: string; cols: string } {
+  return useAuthStore.getState().currentUser?.role === 'partner'
+    ? { table: 'partner_candidates', cols: PARTNER_CAND_COLS }
+    : { table: 'india_staffing_candidates', cols: CAND_COLS };
+}
+
 export async function fetchIndiaCandidates(): Promise<StaffingCandidate[] | null> {
+  const src = candidateSource();
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const all: any[] = [];
   const pageSize = 1000;
   let lastId: string | null = null;
   while (true) {
-    let q = supabase.from('india_staffing_candidates').select(CAND_COLS).order('id', { ascending: true }).limit(pageSize);
+    let q = supabase.from(src.table).select(src.cols).order('id', { ascending: true }).limit(pageSize);
     if (lastId) q = q.gt('id', lastId);
     // eslint-disable-next-line no-await-in-loop
     const { data, error } = await q;
@@ -1275,10 +1286,11 @@ export async function fetchIndiaCandidates(): Promise<StaffingCandidate[] | null
 
 /** Just these candidates — used by realtime so one edit doesn't refetch all ~9 MB. */
 export async function fetchIndiaCandidatesByIds(ids: string[]): Promise<StaffingCandidate[] | null> {
+  const src = candidateSource();
   const out: StaffingCandidate[] = [];
   for (let i = 0; i < ids.length; i += 200) {
     // eslint-disable-next-line no-await-in-loop
-    const { data, error } = await supabase.from('india_staffing_candidates').select(CAND_COLS).in('id', ids.slice(i, i + 200));
+    const { data, error } = await supabase.from(src.table).select(src.cols).in('id', ids.slice(i, i + 200));
     if (error) { console.warn('[candidates] fetch by id failed:', error.message); return null; }
     out.push(...(data || []).map(rowToCandidate));
   }

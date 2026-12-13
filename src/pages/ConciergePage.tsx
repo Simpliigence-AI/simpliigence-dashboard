@@ -954,7 +954,8 @@ export default function ConciergePage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const tabParam = searchParams.get('tab');
   const isPartner = useIsPartner();
-  const tab: Tab = isTab(tabParam) && !(isPartner && tabParam === 'billing') ? tabParam : DEFAULT_TAB;
+  // Partners (FDF) get a single "Incidents" view: the ticket list only.
+  const tab: Tab = isPartner ? 'tickets' : isTab(tabParam) ? tabParam : DEFAULT_TAB;
   const openTicketId = searchParams.get('ticket');
 
   /** Opening/closing a ticket pushes, so Back closes the drawer. */
@@ -1305,8 +1306,8 @@ export default function ConciergePage() {
       {/* Compact header: title, the two everyday actions, the rest in a menu. */}
       <header className="mb-5 flex flex-wrap items-center gap-3">
         <div className="min-w-0 mr-auto">
-          <h1 className="text-2xl font-bold tracking-tight text-ink">Concierge</h1>
-          <p className="text-sm text-muted">Managed-services accounts, tickets and billing</p>
+          <h1 className="text-2xl font-bold tracking-tight text-ink">{isPartner ? 'Incidents' : 'Concierge'}</h1>
+          <p className="text-sm text-muted">{isPartner ? 'Incidents FDF : analyse, correction et suivi' : 'Managed-services accounts, tickets and billing'}</p>
         </div>
         {activeGraphSub && (
           <span
@@ -1317,14 +1318,14 @@ export default function ConciergePage() {
           </span>
         )}
         <Button variant="secondary" onClick={() => setShowNewTicket(true)}>
-          <Plus size={14} /> New ticket
+          <Plus size={14} /> {isPartner ? 'Nouvel incident' : 'New ticket'}
         </Button>
-        {!employeeMode && (
+        {!employeeMode && !isPartner && (
           <Button onClick={() => { setSeedName(undefined); setShowNewAccount(true); }}>
             <Plus size={14} /> New account
           </Button>
         )}
-        <div className="relative">
+        {!isPartner && <div className="relative">
           <button
             type="button"
             onClick={() => setMoreOpen((v) => !v)}
@@ -1389,7 +1390,7 @@ export default function ConciergePage() {
               </div>
             </>
           )}
-        </div>
+        </div>}
       </header>
 
       {/* AI query bar — hidden for employees (tickets-only view). */}
@@ -1410,12 +1411,12 @@ export default function ConciergePage() {
 
       {/* Concierge navigation: a side menu on wide screens, a scrolling row on narrow ones. */}
       <div className="lg:flex lg:items-start lg:gap-6">
-      <ConciergeNav
+      {!isPartner && <ConciergeNav
         tab={tab}
         onTab={setTab}
         employeeMode={employeeMode}
         counts={{ tickets: stats.openTickets, overview: stats.accountCount }}
-      />
+      />}
       <div className="min-w-0 flex-1">
       {/* ── HOME ─────────────────────────────── */}
       {tab === 'home' && <ConciergeHomeTab onOpenTicket={setOpenTicketId} />}

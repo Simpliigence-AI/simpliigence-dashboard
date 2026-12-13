@@ -77,7 +77,12 @@ export default function AppLayout() {
   const role = useAuthStore((s) => s.currentUser?.role);
   // Partner accounts (FDF) see the whole app in French; staff stay in English.
   useEffect(() => {
-    if (role === 'partner') return startPartnerFrench();
+    if (role === 'partner') {
+      const prev = document.title;
+      document.title = 'FDF Delivery Platform · powered by Simpliigence';
+      const stop = startPartnerFrench();
+      return () => { stop(); document.title = prev; };
+    }
   }, [role]);
   const authLoading = useAuthStore((s) => s.loading);
   const hasProfile = useAuthStore((s) => s.currentUser !== null);

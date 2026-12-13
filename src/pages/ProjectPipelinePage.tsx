@@ -496,7 +496,9 @@ export default function ProjectPipelinePage() {
         title="Current Projects"
         subtitle={tab === 'roster'
           ? 'T&M placements under Strategic Placement — India roster synced from Sales Planning 2026. Managed by Vivek Royan.'
-          : 'Strategic accounts, SMB and strategic placements in flight. Click a row for phases, team and actuals.'}
+          : isPartner
+            ? 'Fondation de France : les projets en cours. Cliquez sur une ligne pour voir les phases.'
+            : 'Strategic accounts, SMB and strategic placements in flight. Click a row for phases, team and actuals.'}
         action={isAdmin ? (
           <Link to="/project-plans" className="flex items-center gap-1.5 text-xs font-semibold px-3 py-1.5 rounded-lg border border-line text-ink hover:bg-surface-2">
             <Link2 size={14} /> Project Plans
@@ -521,6 +523,7 @@ export default function ProjectPipelinePage() {
 }
 
 function ProjectsTab() {
+  const isPartner = useAuthStore((s) => s.currentUser?.role === 'partner');
   const assignments = useForecastStore((s) => s.assignments);
   const allProjects = usePipelineStore((s) => s.projects);
   const updateProject = usePipelineStore((s) => s.updateProject);
@@ -713,7 +716,8 @@ function ProjectsTab() {
                   const count = rows.length + roster.filter((c) => !rosterAccount(c.client)).length;
                   return [
                     <div key={`seg-${sg.key}`} className="flex items-baseline gap-2 px-5 py-2 bg-surface-2/70 border-b border-line/60">
-                      <span className="text-sm font-bold text-ink">{sg.label}</span>
+                      {/* Partners see one account (FDF) with its projects, not our segments. */}
+                      <span className="text-sm font-bold text-ink">{isPartner ? 'Fondation de France (FDF)' : sg.label}</span>
                       <span className="text-xs text-muted">{count} project{count === 1 ? '' : 's'}</span>
                       {sg.key === 'placement' && <span className="text-xs text-muted">· T&M, managed by Vivek</span>}
                     </div>,
@@ -722,7 +726,7 @@ function ProjectsTab() {
                       const rost = roster.filter((c) => acctOfRoster(c.client) === acct);
                       const billable = rost.reduce((n, c) => n + c.billable, 0);
                       const bench = rost.reduce((n, c) => n + c.bench, 0);
-                      const showHead = acct && (inAcct.length > 1 || sg.key !== 'smb' || rost.length > 0);
+                      const showHead = !isPartner && acct && (inAcct.length > 1 || sg.key !== 'smb' || rost.length > 0);
                       return [
                         showHead
                           ? <div key={`acct-${sg.key}-${acct}`} className="flex items-center gap-2 px-5 pl-8 py-1.5 border-b border-line/40 text-xs font-semibold text-ink/80">

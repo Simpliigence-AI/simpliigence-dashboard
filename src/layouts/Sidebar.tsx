@@ -28,6 +28,8 @@ import { useThemeStore, type ThemePreference } from '../store/useThemeStore';
 import { useFinancialsRevealStore } from '../store/useFinancialsRevealStore';
 import { useCanRevealFinancials } from '../hooks/usePageAccess';
 import { useNavSections } from '../hooks/useNavSections';
+import { useIsPartner } from '../lib/partner';
+import { PartnerBrand } from '../components/PartnerBrand';
 import { NAV_ACCENT, navMatches, type NavGroup, type NavItem } from '../lib/navConfig';
 import { CommandPalette } from '../components/CommandPalette';
 import type { SidebarWidth } from '../hooks/useSidebarWidth';
@@ -50,6 +52,7 @@ export function Sidebar({ collapsed, onToggle, mobileOpen = false, onMobileClose
   const [email, setEmail] = useState<string | null>(null);
   /** "Effectively collapsed" — icon rail on desktop only; the mobile drawer is always full. */
   const eff = collapsed && !mobileOpen;
+  const isPartner = useIsPartner();
 
   const groups = useNavSections();
 
@@ -119,6 +122,9 @@ export function Sidebar({ collapsed, onToggle, mobileOpen = false, onMobileClose
       )}
 
       {/* Brand */}
+      {isPartner ? (
+        <PartnerBrand compact={eff} />
+      ) : (
       <div className={`flex items-center ${eff ? 'justify-center px-2' : 'px-5'} pt-5 pb-4 gap-2.5`}>
         <div className="w-9 h-9 bg-primary rounded-xl flex items-center justify-center flex-shrink-0 shadow-[0_6px_18px_rgba(59,130,246,0.35)]">
           <Zap size={18} className="text-white" />
@@ -130,6 +136,7 @@ export function Sidebar({ collapsed, onToggle, mobileOpen = false, onMobileClose
           </div>
         )}
       </div>
+      )}
 
       {/* Search */}
       <div className={`${eff ? 'px-2' : 'px-3'} pb-3`}>

@@ -1259,6 +1259,8 @@ function candidateSource(): { table: string; cols: string } {
 }
 
 export async function fetchIndiaCandidates(): Promise<StaffingCandidate[] | null> {
+  // 13 Dec 2026: the FDF partner no longer gets the resume database (Team page instead).
+  if (useAuthStore.getState().currentUser?.role === 'partner') return [];
   const src = candidateSource();
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const all: any[] = [];

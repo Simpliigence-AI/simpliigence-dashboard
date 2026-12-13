@@ -16,6 +16,7 @@ const USRosterPage = lazyWithReload(() => import('../pages/USRosterPage'));
 const TnmAccountsPage = lazyWithReload(() => import('../pages/TnmAccountsPage'));
 const TADailyLogPage = lazyWithReload(() => import('../pages/TADailyLogPage'));
 const CandidatesPage = lazyWithReload(() => import('../pages/CandidatesPage'));
+const FdfTeamPage = lazyWithReload(() => import('../pages/FdfTeamPage'));
 const TAMetricsPage = lazyWithReload(() => import('../pages/TAMetricsPage'));
 const IndiaDemandAnalyticsPage = lazyWithReload(() => import('../pages/IndiaDemandAnalyticsPage'));
 const MarginCalculatorPage = lazyWithReload(() => import('../pages/MarginCalculatorPage'));
@@ -95,6 +96,7 @@ export const router = createBrowserRouter(
         { path: 'ta-metrics', element: <TAMetricsPage /> },                 // NEW — TA performance dashboard
         { path: 'margin-calculator', element: <MarginCalculatorPage /> },   // client budget -> approved candidate cost
         { path: 'candidates', element: <CandidatesPage /> },                // NEW — bulk candidate CRUD
+        { path: 'equipe', element: <FdfTeamPage /> },                       // FDF partner: bid team, CVs, availability
         { path: 'profile-format', element: <ProfileFormatPage /> },         // NEW — Claude-powered resume reformatter
 
         // US T&M section

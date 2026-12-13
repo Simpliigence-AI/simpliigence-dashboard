@@ -1,5 +1,6 @@
 import { useState, useEffect, Suspense } from 'react';
 import { isPartnerPathAllowed, PARTNER_HOME } from '../lib/partner';
+import { startPartnerFrench } from '../lib/partnerFrench';
 import { Outlet, useLocation, Navigate } from 'react-router-dom';
 import { Menu, PanelLeftOpen } from 'lucide-react';
 import { Sidebar } from './Sidebar';
@@ -74,6 +75,10 @@ export default function AppLayout() {
   const sidebarWidth = useSidebarWidth();
   const location = useLocation();
   const role = useAuthStore((s) => s.currentUser?.role);
+  // Partner accounts (FDF) see the whole app in French; staff stay in English.
+  useEffect(() => {
+    if (role === 'partner') return startPartnerFrench();
+  }, [role]);
   const authLoading = useAuthStore((s) => s.loading);
   const hasProfile = useAuthStore((s) => s.currentUser !== null);
   // Block the page ONLY on a cold start. A background profile refresh (which

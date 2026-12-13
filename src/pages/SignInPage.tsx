@@ -24,7 +24,7 @@ export default function SignInPage() {
     setLoading(true);
     try {
       const res = await signInWithPassword(email, password);
-      if (!res.ok) setError(res.error ?? 'Sign-in failed.');
+      if (!res.ok) setError(`Connexion impossible : vérifiez l'e-mail et le mot de passe.${res.error ? ` (${res.error})` : ''}`);
     } finally {
       setLoading(false);
     }
@@ -97,20 +97,20 @@ export default function SignInPage() {
           {!partnerMode ? (
             <button type="button" onClick={() => { setPartnerMode(true); setError(null); }}
               className="mt-5 w-full text-xs font-semibold text-primary hover:underline">
-              Partner sign-in
+              Partner sign-in · Connexion partenaire
             </button>
           ) : (
             <form onSubmit={handlePassword} className="mt-5 space-y-3 border-t border-line pt-5">
-              <input type="email" autoComplete="username" required placeholder="Partner email" value={email}
+              <input type="email" autoComplete="username" required placeholder="E-mail partenaire" value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 className="w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm text-ink focus:outline-none focus:ring-2 focus:ring-primary/40" />
-              <input type="password" autoComplete="current-password" required placeholder="Password" value={password}
+              <input type="password" autoComplete="current-password" required placeholder="Mot de passe" value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 className="w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm text-ink focus:outline-none focus:ring-2 focus:ring-primary/40" />
               <button type="submit" disabled={loading}
                 className="w-full py-2.5 px-4 border border-line text-ink rounded-lg font-semibold text-sm hover:bg-surface-2 disabled:opacity-50 flex items-center justify-center gap-2">
                 {loading && <Loader2 size={15} className="animate-spin" />}
-                Sign in as partner
+                Se connecter
               </button>
             </form>
           )}

@@ -38,7 +38,7 @@ export const PARTNER_HOME = '/concierge';
 /** The partner's whole sidebar. */
 export const PARTNER_NAV: NavGroup[] = [
   {
-    key: 'delivery', label: 'Delivery', tagline: 'Concierge, projects and plans', accent: 'indigo', icon: Headset,
+    key: 'delivery', label: 'Livraison', tagline: 'Concierge, projets et plans', accent: 'indigo', icon: Headset,
     roles: ['admin', 'manager', 'employee'],
     items: [
       { to: '/concierge',     icon: Headset,      label: 'Concierge',        desc: 'Accounts, tickets, AI incident analysis and fix review' },
@@ -49,14 +49,14 @@ export const PARTNER_NAV: NavGroup[] = [
     ],
   },
   {
-    key: 'talent', label: 'Resumes', tagline: 'Resume database', accent: 'violet', icon: Contact,
+    key: 'talent', label: 'CV', tagline: 'Base de CV', accent: 'violet', icon: Contact,
     roles: ['admin', 'manager', 'employee'],
     items: [
       { to: '/candidates', icon: Contact, label: 'Candidates', desc: 'Resume database with Ask Claude search', keywords: 'resume cv pool skills' },
     ],
   },
   {
-    key: 'mywork', label: 'My Work', tagline: 'Your time and leave', accent: 'sky', icon: Timer,
+    key: 'mywork', label: 'Mon travail', tagline: 'Votre temps et vos congés', accent: 'sky', icon: Timer,
     roles: ['admin', 'manager', 'employee'],
     items: [
       { to: '/my-time', icon: Timer,         label: 'My Time', desc: 'Log your own time', keywords: 'timesheet' },

@@ -2,7 +2,7 @@
  * Partner access — role='partner' in authorized_users.
  *
  * An outside delivery partner (first: the Fondation de France team) gets the
- * delivery surface only: Incidents (Concierge), Current Projects, Project Plans,
+ * delivery surface only: Tickets (Concierge), Current Projects, Project Plans,
  * Delivery Home, the FDF Team page, their own time and the Dialer. No financials, no people data (rosters,
  * team allocations, other people's time or leave, the staff list), no staffing
  * or recruiting operations, no admin. The database enforces the people and
@@ -35,13 +35,13 @@ export const PARTNER_HIDDEN_CONCIERGE_TABS = new Set<string>(['billing']);
 
 export const PARTNER_HOME = '/concierge';
 
-/** The partner's whole sidebar (order per Raghu, 13 Dec: Incidents first, Dialer last). */
+/** The partner's whole sidebar (order per Raghu, 13 Dec: Tickets first, Dialer last). */
 export const PARTNER_NAV: NavGroup[] = [
   {
-    key: 'delivery', label: 'Livraison', tagline: 'Incidents, projets et plans', accent: 'indigo', icon: Headset,
+    key: 'delivery', label: 'Livraison', tagline: 'Tickets, projets et plans', accent: 'indigo', icon: Headset,
     roles: ['admin', 'manager', 'employee'],
     items: [
-      { to: '/concierge',     icon: Headset,      label: 'Incidents',        desc: 'Incidents FDF : analyse, correction et suivi', keywords: 'tickets concierge' },
+      { to: '/concierge',     icon: Headset,      label: 'Tickets',          desc: 'Incidents, changements et bugs : analyse, correction et suivi', keywords: 'incidents tickets concierge' },
       { to: '/projects',      icon: FolderKanban, label: 'Current Projects', desc: 'Projects in flight' },
       { to: '/project-plans', icon: ListChecks,   label: 'Project Plans',    desc: 'Plans, issues, check-ins, documents' },
       { to: '/delivery-home', icon: Gauge,        label: 'Delivery Home',    desc: 'Flags, issues and upcoming meetings' },

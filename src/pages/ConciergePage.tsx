@@ -954,7 +954,7 @@ export default function ConciergePage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const tabParam = searchParams.get('tab');
   const isPartner = useIsPartner();
-  // Partners (FDF) get a single "Incidents" view: the ticket list only.
+  // Partners (FDF) get a single "Tickets" view: the ticket list only.
   const tab: Tab = isPartner ? 'tickets' : isTab(tabParam) ? tabParam : DEFAULT_TAB;
   const openTicketId = searchParams.get('ticket');
 
@@ -1306,8 +1306,8 @@ export default function ConciergePage() {
       {/* Compact header: title, the two everyday actions, the rest in a menu. */}
       <header className="mb-5 flex flex-wrap items-center gap-3">
         <div className="min-w-0 mr-auto">
-          <h1 className="text-2xl font-bold tracking-tight text-ink">{isPartner ? 'Incidents' : 'Concierge'}</h1>
-          <p className="text-sm text-muted">{isPartner ? 'Incidents FDF : analyse, correction et suivi' : 'Managed-services accounts, tickets and billing'}</p>
+          <h1 className="text-2xl font-bold tracking-tight text-ink">{isPartner ? 'Tickets' : 'Concierge'}</h1>
+          <p className="text-sm text-muted">{isPartner ? 'Tickets FDF (incidents, changements, bugs) : analyse, correction et suivi' : 'Managed-services accounts, tickets and billing'}</p>
         </div>
         {activeGraphSub && (
           <span
@@ -1318,7 +1318,7 @@ export default function ConciergePage() {
           </span>
         )}
         <Button variant="secondary" onClick={() => setShowNewTicket(true)}>
-          <Plus size={14} /> {isPartner ? 'Nouvel incident' : 'New ticket'}
+          <Plus size={14} /> {isPartner ? 'Nouveau ticket' : 'New ticket'}
         </Button>
         {!employeeMode && !isPartner && (
           <Button onClick={() => { setSeedName(undefined); setShowNewAccount(true); }}>

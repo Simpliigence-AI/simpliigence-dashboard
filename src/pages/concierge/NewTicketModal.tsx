@@ -3,7 +3,9 @@ import { useIsPartner } from '../../lib/partner';
 import { Drawer } from '../../components/ui/Drawer';
 import { Button } from '../../components/ui/Button';
 import { Input, Select, Textarea } from '../../components/ui/Input';
-import { MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_MB, useConciergeStore } from '../../store/useConciergeStore';
+import { MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_MB, useConciergeStore, TICKET_TYPE_LABEL, type TicketType } from '../../store/useConciergeStore';
+
+const TYPE_OPTIONS = (Object.keys(TICKET_TYPE_LABEL) as TicketType[]).map((k) => ({ value: k, label: TICKET_TYPE_LABEL[k] }));
 import { resolveTicketAccount, useTicketAccountOptions } from '../../lib/ticketAccountOptions';
 
 interface Props {
@@ -32,6 +34,7 @@ export function NewTicketModal({ open, onClose, defaultAccountId }: Props) {
   const [subject, setSubject] = useState('');
   const [description, setDescription] = useState('');
   const [priority, setPriority] = useState('medium');
+  const [ticketType, setTicketType] = useState<TicketType | ''>('incident');
   const [accountValue, setAccountValue] = useState<string>(defaultValue);
   const [assigneeEmail, setAssigneeEmail] = useState('');
   const [estimatedHours, setEstimatedHours] = useState('');
@@ -70,6 +73,7 @@ export function NewTicketModal({ open, onClose, defaultAccountId }: Props) {
       subject: subject.trim(),
       description: description.trim() || undefined,
       priority,
+      ticketType: ticketType || null,
       account,
       // Only Account Management ids are persisted — a concierge-only account
       // has no row behind tickets_account_id_fkey, so it is stored by name.
@@ -101,7 +105,7 @@ export function NewTicketModal({ open, onClose, defaultAccountId }: Props) {
       setError(`Ticket created, but ${failed.length} of ${files.length} file(s) did not attach: ${failed.join('; ')} — add them from the ticket's Attachments section.`);
       return;
     }
-    setSubject(''); setDescription(''); setPriority('medium'); setAccountValue(defaultValue);
+    setSubject(''); setDescription(''); setPriority('medium'); setTicketType('incident'); setAccountValue(defaultValue);
     setAssigneeEmail(''); setEstimatedHours(''); setBillingMonth(currentMonthKey());
     setSenderEmail(''); setSenderName('');
     dismiss();
@@ -113,6 +117,9 @@ export function NewTicketModal({ open, onClose, defaultAccountId }: Props) {
         <Input label="Subject" value={subject} onChange={(e) => setSubject(e.target.value)} placeholder="Brief summary of the request" />
         <Textarea label="Description" value={description} onChange={(e) => setDescription(e.target.value)} rows={4} placeholder="What's the ask?" />
         <div className="grid grid-cols-2 gap-3">
+          <Select label="Ticket type" value={ticketType} onChange={(e) => setTicketType(e.target.value as TicketType | '')}
+            options={TYPE_OPTIONS}
+          />
           <Select label="Priority" value={priority} onChange={(e) => setPriority(e.target.value)}
             options={[
               { value: 'low', label: 'Low' },

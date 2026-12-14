@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight, ExternalLink, Search, X } from 'lucide-react';
 import { Badge, Button } from '../../components/ui';
-import type { ConciergeTicket } from '../../store/useConciergeStore';
+import { TICKET_TYPE_LABEL, type ConciergeTicket } from '../../store/useConciergeStore';
 import { isTicketClosed, isTicketOpen, isTicketStatus } from '../../lib/ticketStatus';
 
 /**
@@ -151,12 +151,13 @@ export function TicketsBoard({ tickets, me, selected, onToggleTicket, onToggleGr
                 <div className={`grid transition-[grid-template-rows] duration-200 ease-out ${open ? 'grid-rows-[1fr]' : 'grid-rows-[0fr]'}`}>
                   <div className="overflow-hidden">
                     <div className="overflow-x-auto border-t border-line/60">
-                      <table className="w-full min-w-[640px] table-fixed text-sm">
-                        <colgroup><col className="w-10" /><col /><col className="w-28" /><col className="w-24" /><col className="w-36" /><col className="w-20" /></colgroup>
+                      <table className="w-full min-w-[740px] table-fixed text-sm">
+                        <colgroup><col className="w-10" /><col /><col className="w-28" /><col className="w-28" /><col className="w-24" /><col className="w-36" /><col className="w-20" /></colgroup>
                         <thead>
                           <tr className="text-left text-[11px] font-semibold uppercase tracking-wide text-muted">
                             <th className="w-10 px-4 py-2" />
                             <th className="py-2 pr-4">Ticket</th>
+                            <th className="py-2 pr-4">Ticket type</th>
                             <th className="py-2 pr-4">Status</th>
                             <th className="py-2 pr-4">Priority</th>
                             <th className="py-2 pr-4">Assignee</th>
@@ -176,6 +177,7 @@ export function TicketsBoard({ tickets, me, selected, onToggleTicket, onToggleGr
                                 <span className="mr-1.5 font-mono text-xs text-muted">#{t.ticketNumber}</span>
                                 <span className="font-medium text-ink">{t.subject}</span>
                               </td>
+                              <td className="py-2.5 pr-4">{t.ticketType ? <Badge variant={t.ticketType === 'bug' ? 'danger' : t.ticketType === 'change' ? 'info' : 'warning'}>{TICKET_TYPE_LABEL[t.ticketType]}</Badge> : <span className="text-xs text-muted">—</span>}</td>
                               <td className="py-2.5 pr-4"><Badge variant={statusVariant(t.status)}>{t.status}</Badge></td>
                               <td className="py-2.5 pr-4"><Badge variant={priVariant(t.priority)}>{t.priority ?? 'None'}</Badge></td>
                               <td className="truncate py-2.5 pr-4 text-xs">{who(t.assigneeEmail) ?? <span className="font-medium text-amber-700">Unassigned</span>}</td>

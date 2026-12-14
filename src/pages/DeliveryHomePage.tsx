@@ -11,6 +11,7 @@
  * All the rules live in SQL (v_delivery_home_projects, v_delivery_pod_util —
  * migration 040) so this page only lays them out.
  */
+import { PartnerSpendCard } from '../components/delivery/PartnerSpendCard';
 import { useIsPartner } from '../lib/partner';
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Link, Navigate } from 'react-router-dom';
@@ -178,6 +179,7 @@ export default function DeliveryHomePage() {
 
       {view === 'overview' ? (
         <>
+          {isPartner && <PartnerSpendCard />}
           {/* Portfolio health — one bar, then the five checks as buttons into the panel below */}
           <Card>
             <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)] lg:items-center">

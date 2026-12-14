@@ -6,7 +6,7 @@ import { Input, Select, Textarea } from '../../components/ui/Input';
 import {
   MAX_ATTACHMENT_MB,
   useConciergeStore,
-  TICKET_TYPE_LABEL,
+  TICKET_TYPE_LABEL, TICKET_TYPE_LABEL_FR,
   type TicketType,
   type ConciergeAttachment,
   type ConciergeTicket,
@@ -15,6 +15,7 @@ import {
 } from '../../store/useConciergeStore';
 
 const TYPE_OPTIONS = (Object.keys(TICKET_TYPE_LABEL) as TicketType[]).map((k) => ({ value: k, label: TICKET_TYPE_LABEL[k] }));
+const TYPE_OPTIONS_FR = (Object.keys(TICKET_TYPE_LABEL_FR) as TicketType[]).map((k) => ({ value: k, label: TICKET_TYPE_LABEL_FR[k] }));
 import { useAuthStore } from '../../store/useAuthStore';
 import { resolveTicketAccount, useTicketAccountOptions, ticketAccountValue } from '../../lib/ticketAccountOptions';
 import { EmailBody } from './EmailBody';
@@ -217,7 +218,7 @@ export function TicketDrawer({ ticket, onClose }: Props) {
           />
           <Select label="Ticket type" value={ticket.ticketType ?? ''}
             placeholder="— not set —"
-            options={TYPE_OPTIONS}
+            options={hideCommercials ? TYPE_OPTIONS_FR : TYPE_OPTIONS}
             onChange={(e) => updateTicket(ticket.id, { ticketType: (e.target.value || null) as TicketType | null })}
           />
           <Select label="Priority" value={ticket.priority ?? 'medium'}

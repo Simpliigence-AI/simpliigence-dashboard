@@ -69,7 +69,26 @@ const PATTERNS: Array<[RegExp, (m: RegExpMatchArray) => string]> = [
   [/^(\d+(?:\.\d+)?) pts?$/, (m) => `${m[1]} pts`],
   [/^Week of (.+)$/, (m) => `Semaine du ${translateDate(m[1])}`],
   [/^Due (.+)$/, (m) => `Échéance ${translateDate(m[1])}`],
+  [/^(\d+) items?$/, (m) => `${m[1]} élément${m[1] === '1' ? '' : 's'}`],
+  [/^(\d+) files?$/, (m) => `${m[1]} fichier${m[1] === '1' ? '' : 's'}`],
+  // Audit trail actions from the database: "<action> (AI proposal) (stage N)".
+  [/^(.+) \(stage (\d)\)$/, (m) => `${inner(m[1])} (étape ${m[2]})`],
+  [/^(.+) \(AI proposal\)$/, (m) => `${inner(m[1])} (proposition de l'IA)`],
+  [/^Reviewer: (.+)$/, (m) => `Relecteur : ${m[1]}`],
+  [/^via (manual|email|portal|api)( · .+)?$/, (m) => `via ${({ manual: 'saisie manuelle', email: 'e-mail', portal: 'portail', api: 'API' } as Record<string, string>)[m[1]]}${m[2] ?? ''}`],
+  [/^ADLC Incident analysis run by (.+?) — INCOMPLETE \(output limit reached\), run it again\.$/, (m) => `Analyse d'incident ADLC lancée par ${m[1]} — INCOMPLÈTE (limite de sortie atteinte), relancez-la.`],
+  [/^ADLC Incident analysis run by (.+)\.$/, (m) => `Analyse d'incident ADLC lancée par ${m[1]}.`],
 ];
+
+/** Dictionary lookup for a fragment inside a pattern (falls back to the fragment). */
+function inner(s: string): string {
+  const k = norm(s);
+  return DICT.get(k) ?? DICT_CI.get(k.toLowerCase()) ?? PATTERNS.reduce<string | null>((acc, [re, f]) => {
+    if (acc != null) return acc;
+    const m = k.match(re);
+    return m ? f(m) : null;
+  }, null) ?? s;
+}
 
 function translateDate(s: string): string {
   // "Dec 18" / "Dec 18, 2026" → "18 Dec" / "18 Dec 2026" (French order) before naming.

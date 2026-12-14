@@ -32,6 +32,9 @@ const nanoid = (len = 21): string => {
 
 export type TicketType = 'incident' | 'change' | 'bug';
 export const TICKET_TYPE_LABEL: Record<TicketType, string> = { incident: 'Incident', change: 'Change', bug: 'Bug' };
+/** French labels for the partner (FDF) login. Written directly so the DOM translator, which maps the
+ *  "Change" button to "Modifier", never touches them. */
+export const TICKET_TYPE_LABEL_FR: Record<TicketType, string> = { incident: 'Incident', change: 'Changement', bug: 'Bug' };
 
 export interface ConciergeTicket {
   id: string;

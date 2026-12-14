@@ -181,6 +181,7 @@ function ZohoProjectCard({ project, teamAllocation, actuals, loadedCost, cadToUs
   /** Present on archived cards only. */
   onRestore?: (id: string) => void;
 }) {
+  const hideFinancials = useAuthStore((s) => s.currentUser?.role === 'partner');
   const [expanded, setExpanded] = useState(false);
   const [confirmArchive, setConfirmArchive] = useState(false);
   const phases = useMemo(
@@ -407,6 +408,7 @@ function ZohoProjectCard({ project, teamAllocation, actuals, loadedCost, cadToUs
                 <span className="text-[10px] text-muted/70 block mt-0.5">Auto-detected from phases</span>
               )}
             </div>
+            {!hideFinancials && <>
             <div>
               <label className="text-xs text-muted block mb-1">Project Revenue</label>
               <div className="flex items-center gap-1">
@@ -461,6 +463,7 @@ function ZohoProjectCard({ project, teamAllocation, actuals, loadedCost, cadToUs
                 <span className="text-xs text-muted/70 italic">Set rate cards on team members to calculate margin</span>
               </div>
             )}
+            </>}
           </div>
 
           {teamRows.length === 0 && phases.length === 0 && (

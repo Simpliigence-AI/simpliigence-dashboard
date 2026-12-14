@@ -3,9 +3,10 @@ import { useIsPartner } from '../../lib/partner';
 import { Drawer } from '../../components/ui/Drawer';
 import { Button } from '../../components/ui/Button';
 import { Input, Select, Textarea } from '../../components/ui/Input';
-import { MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_MB, useConciergeStore, TICKET_TYPE_LABEL, type TicketType } from '../../store/useConciergeStore';
+import { MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_MB, useConciergeStore, TICKET_TYPE_LABEL, TICKET_TYPE_LABEL_FR, type TicketType } from '../../store/useConciergeStore';
 
 const TYPE_OPTIONS = (Object.keys(TICKET_TYPE_LABEL) as TicketType[]).map((k) => ({ value: k, label: TICKET_TYPE_LABEL[k] }));
+const TYPE_OPTIONS_FR = (Object.keys(TICKET_TYPE_LABEL_FR) as TicketType[]).map((k) => ({ value: k, label: TICKET_TYPE_LABEL_FR[k] }));
 import { resolveTicketAccount, useTicketAccountOptions } from '../../lib/ticketAccountOptions';
 
 interface Props {
@@ -118,7 +119,7 @@ export function NewTicketModal({ open, onClose, defaultAccountId }: Props) {
         <Textarea label="Description" value={description} onChange={(e) => setDescription(e.target.value)} rows={4} placeholder="What's the ask?" />
         <div className="grid grid-cols-2 gap-3">
           <Select label="Ticket type" value={ticketType} onChange={(e) => setTicketType(e.target.value as TicketType | '')}
-            options={TYPE_OPTIONS}
+            options={hideCommercials ? TYPE_OPTIONS_FR : TYPE_OPTIONS}
           />
           <Select label="Priority" value={priority} onChange={(e) => setPriority(e.target.value)}
             options={[

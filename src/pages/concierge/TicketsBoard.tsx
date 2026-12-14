@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight, ExternalLink, Search, X } from 'lucide-react';
 import { Badge, Button } from '../../components/ui';
-import { TICKET_TYPE_LABEL, type ConciergeTicket } from '../../store/useConciergeStore';
+import { TICKET_TYPE_LABEL, TICKET_TYPE_LABEL_FR, type ConciergeTicket } from '../../store/useConciergeStore';
+import { useIsPartner } from '../../lib/partner';
 import { isTicketClosed, isTicketOpen, isTicketStatus } from '../../lib/ticketStatus';
 
 /**
@@ -48,6 +49,7 @@ export function TicketsBoard({ tickets, me, selected, onToggleTicket, onToggleGr
   onToggleGroup: (ids: string[], next: boolean) => void;
   onOpen: (id: string) => void;
 }) {
+  const isPartner = useIsPartner();
   const [view, setView] = useState<View>(() => {
     try { return (window.localStorage.getItem(VIEW_KEY) as View) || 'open'; } catch { return 'open'; }
   });
@@ -177,7 +179,7 @@ export function TicketsBoard({ tickets, me, selected, onToggleTicket, onToggleGr
                                 <span className="mr-1.5 font-mono text-xs text-muted">#{t.ticketNumber}</span>
                                 <span className="font-medium text-ink">{t.subject}</span>
                               </td>
-                              <td className="py-2.5 pr-4">{t.ticketType ? <Badge variant={t.ticketType === 'bug' ? 'danger' : t.ticketType === 'change' ? 'info' : 'warning'}>{TICKET_TYPE_LABEL[t.ticketType]}</Badge> : <span className="text-xs text-muted">—</span>}</td>
+                              <td className="py-2.5 pr-4">{t.ticketType ? <Badge variant={t.ticketType === 'bug' ? 'danger' : t.ticketType === 'change' ? 'info' : 'warning'}>{(isPartner ? TICKET_TYPE_LABEL_FR : TICKET_TYPE_LABEL)[t.ticketType]}</Badge> : <span className="text-xs text-muted">—</span>}</td>
                               <td className="py-2.5 pr-4"><Badge variant={statusVariant(t.status)}>{t.status}</Badge></td>
                               <td className="py-2.5 pr-4"><Badge variant={priVariant(t.priority)}>{t.priority ?? 'None'}</Badge></td>
                               <td className="truncate py-2.5 pr-4 text-xs">{who(t.assigneeEmail) ?? <span className="font-medium text-amber-700">Unassigned</span>}</td>

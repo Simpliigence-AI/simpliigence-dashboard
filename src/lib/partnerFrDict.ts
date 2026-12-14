@@ -1,6 +1,12 @@
 // French dictionary for partner accounts (FDF). English UI string → French.
 // Keys are UI strings as they render (whitespace collapsed). Used by partnerFrench.ts.
 export const PARTNER_FR: Record<string, string> = {
+  "Ticket type": "Type de ticket",
+  "Incident": "Incident",
+  "Bug": "Bug",
+  "— not set —": "— non défini —",
+  "Ticket": "Ticket",
+  "Tickets": "Tickets",
   "\"? This is permanent and removes all messages, internal notes, and hours logs.": "» ? C'est définitif et supprime tous les messages, notes internes et heures saisies.",
   "% complete": "% terminé",
   "% of team": "% de l'équipe",

@@ -175,8 +175,8 @@ export function Sidebar({ collapsed, onToggle, mobileOpen = false, onMobileClose
 
       {/* Footer */}
       <div className={`${eff ? 'px-2' : 'px-3'} pt-2 pb-3 border-t border-sidebar-line space-y-1`}>
-        {/* Financials reveal toggle — hides the Financials page and masks values when off. */}
-        <button
+        {/* Financials reveal toggle — hides the Financials page and masks values when off. Not shown to partners. */}
+        {!isPartner && <button
           type="button"
           onClick={() => { if (canReveal) toggleReveal(); }}
           title={
@@ -196,7 +196,7 @@ export function Sidebar({ collapsed, onToggle, mobileOpen = false, onMobileClose
         >
           {revealed && canReveal ? <Eye size={17} className="flex-shrink-0" /> : <EyeOff size={17} className="flex-shrink-0" />}
           {!eff && <span className="flex-1 text-left">{revealed && canReveal ? 'Financials shown' : 'Financials hidden'}</span>}
-        </button>
+        </button>}
 
         {/* User */}
         {email && (

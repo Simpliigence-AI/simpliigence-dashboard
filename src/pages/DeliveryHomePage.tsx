@@ -202,11 +202,11 @@ export default function DeliveryHomePage() {
                   {tmCount > 0 && <Legend dot="bg-muted/40" n={tmCount} label="T&M (not checked)" />}
                 </div>
               </div>
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+              <div className={`grid grid-cols-2 gap-2 ${isPartner ? 'sm:grid-cols-4' : 'sm:grid-cols-5'}`}>
                 {checks.map((c) => (
                   <button key={c.key} type="button" onClick={() => { setCheck(c.key); document.getElementById('dh-attention')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); }}
                     className={`rounded-xl border px-3 py-2.5 text-left transition-colors ${c.count > 0 ? 'border-rose/25 bg-rose/[0.06] hover:bg-rose/10' : 'border-line/70 bg-surface hover:bg-surface-2/60'}`}>
-                    <div className={`flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide ${c.count > 0 ? 'text-rose' : 'text-muted'}`}>{c.icon}{c.label}</div>
+                    <div className={`flex min-w-0 items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide break-words ${c.count > 0 ? 'text-rose' : 'text-muted'}`}>{c.icon}<span className="min-w-0">{c.label}</span></div>
                     <div className={`mt-0.5 text-2xl font-bold tabular-nums ${c.count > 0 ? 'text-rose' : 'text-ink'}`}>{c.count}</div>
                   </button>
                 ))}
@@ -219,16 +219,16 @@ export default function DeliveryHomePage() {
             <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-3.5 border-b border-line/60">
               <h3 className="text-[0.9375rem] font-bold text-ink tracking-[-0.015em]">Portfolio board</h3>
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted">
-                <Legend dot="bg-green" label="Clear" /><Legend dot="bg-gold" label="Watch" /><Legend dot="bg-rose" label="Act" />
+                <Legend dot="bg-green" label={isPartner ? 'Conforme' : 'Clear'} /><Legend dot="bg-gold" label="Watch" /><Legend dot="bg-rose" label="Act" />
                 <span className="inline-flex items-center gap-1"><span className="inline-block h-3 w-px bg-brand" /> Today</span>
               </div>
             </div>
             <div className="overflow-x-auto">
               <div className="min-w-[940px]">
-                <div className="grid grid-cols-[240px_200px_minmax(0,1fr)_120px_28px] items-end gap-3 px-5 pt-3 pb-1.5 text-[10px] font-semibold uppercase tracking-wide text-muted">
+                <div className={`grid ${isPartner ? 'grid-cols-[240px_300px_minmax(0,1fr)_120px_28px]' : 'grid-cols-[240px_200px_minmax(0,1fr)_120px_28px]'} items-end gap-3 px-5 pt-3 pb-1.5 text-[10px] font-semibold uppercase tracking-wide text-muted`}>
                   <div>Project</div>
-                  <div className="grid grid-cols-5 text-center">
-                    {signals.map((sg) => <span key={sg.key} title={sg.label}>{sg.short}</span>)}
+                  <div className={`grid text-center ${isPartner ? 'grid-cols-4' : 'grid-cols-5'}`}>
+                    {signals.map((sg) => <span key={sg.key} title={sg.label}>{isPartner ? (PARTNER_SHORT[sg.key] ?? sg.short) : sg.short}</span>)}
                   </div>
                   <div className="relative h-4">
                     {months.map((m) => <span key={m} className="absolute -translate-x-1/2 whitespace-nowrap" style={{ left: `${pos(m + 15 * DAY)}%` }}>{new Date(m).toLocaleDateString(undefined, { month: 'short' })}</span>)}
@@ -242,22 +242,22 @@ export default function DeliveryHomePage() {
                   const en = p.endDate ? Date.parse(p.endDate) : null;
                   const gl = p.goLive ? Date.parse(p.goLive) : null;
                   return (
-                    <div key={p.pipelineId} className="grid grid-cols-[240px_200px_minmax(0,1fr)_120px_28px] items-center gap-3 border-t border-line/30 px-5 py-2 hover:bg-surface-2/40">
+                    <div key={p.pipelineId} className={`grid ${isPartner ? 'grid-cols-[240px_300px_minmax(0,1fr)_120px_28px]' : 'grid-cols-[240px_200px_minmax(0,1fr)_120px_28px]'} items-center gap-3 border-t border-line/30 px-5 py-2 hover:bg-surface-2/40`}>
                       <div className="min-w-0">
                         <div className="flex items-center gap-2">
                           <span className={`h-2 w-2 shrink-0 rounded-full ${LEVEL_DOT[lv]}`} />
                           <ProjectLink p={p} />
                         </div>
-                        <div className="mt-0.5 flex items-center gap-2 pl-4 text-[11px] text-muted">
+                        {!isPartner && <div className="mt-0.5 flex items-center gap-2 pl-4 text-[11px] text-muted">
                           <span className="truncate">{normOwner(p.owner) || 'No owner'} · {p.teamSize} on team</span>
                           <label className={`inline-flex shrink-0 items-center gap-1 rounded px-1 font-semibold ${p.isTm ? 'bg-gold/12 text-gold' : ''} ${perm.canEdit ? 'cursor-pointer' : ''}`} title="Time & materials projects are left out of the checks">
                             <input type="checkbox" aria-label={`${p.name} is time and materials`} checked={p.isTm} disabled={!perm.canEdit || tmBusy === p.pipelineId}
                               onChange={(e) => toggleTm(p, e.target.checked)} className="h-3 w-3 accent-amber-500" />
                             T&amp;M
                           </label>
-                        </div>
+                        </div>}
                       </div>
-                      <div className="grid grid-cols-5 justify-items-center">
+                      <div className={`grid justify-items-center ${isPartner ? 'grid-cols-4' : 'grid-cols-5'}`}>
                         {signals.map((sg) => { const r = sg.read(p); return <span key={sg.key} title={`${sg.label}: ${r.tip}`} className={`h-3.5 w-3.5 rounded-full ${p.isTm ? 'border border-dashed border-line' : LEVEL_DOT[r.level]}`} />; })}
                       </div>
                       <div className="relative h-7" title={`${fmtDate(p.startDate)} → ${fmtDate(p.endDate)}${p.goLive ? ` · go-live ${fmtDate(p.goLive)}` : ''}`}>
@@ -467,6 +467,9 @@ export default function DeliveryHomePage() {
 
 const LEVEL_DOT: Record<Level, string> = { ok: 'bg-green', warn: 'bg-gold', bad: 'bg-rose', off: 'bg-muted/40' };
 const LEVEL_BAR: Record<Level, string> = { ok: 'bg-green/70', warn: 'bg-gold/80', bad: 'bg-rose/80', off: 'bg-muted/35' };
+
+/** Partner (FDF, French) column labels, written in French so the generic dictionary can't mistranslate them. */
+const PARTNER_SHORT: Partial<Record<CheckKey, string>> = { docs: 'Docs', cadence: 'Réunions', issues: 'Problèmes', timeline: 'Dates' };
 
 /** The five checks, read off one project. Order = the column order on the board. */
 const SIGNALS: Array<{ key: CheckKey; short: string; label: string; read: (p: HomeProject) => { level: Level; tip: string } }> = [

@@ -52,9 +52,19 @@ export interface USStaffingRequisition {
   notes: string;
   /** Post this req on the Hub referral page (the Simpliigence account always posts). */
   share_to_referrals?: boolean;
+  /** Persisted JD markdown (generate-jd-us). Read-only here: written by the JD drawer, never by the row upsert. */
+  job_description?: string | null;
+  /** Work location, e.g. "Dallas, TX". Used by resume matching. */
+  location?: string;
+  /** Remote / Hybrid / Onsite. */
+  work_mode?: string;
+  /** Client budget per hour, USD. Approved cost = budget less 30%. */
+  budget_per_hour_usd?: number | null;
   created_at: string;
   updated_at: string;
 }
+
+export const US_WORK_MODES = ['Remote', 'Hybrid', 'Onsite'] as const;
 
 export const US_STAGE_COLORS: Record<USStaffingStage, string> = {
   'Onboarding': '#10b981',

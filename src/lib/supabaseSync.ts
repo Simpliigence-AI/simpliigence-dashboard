@@ -684,6 +684,8 @@ function usReqToRow(r: USStaffingRequisition) {
     initiation_date: r.initiation_date, stage: r.stage,
     closure_date: r.closure_date, notes: r.notes,
     share_to_referrals: r.share_to_referrals ?? false,
+    location: r.location || null, work_mode: r.work_mode || null,
+    budget_per_hour_usd: r.budget_per_hour_usd ?? null,
     created_at: r.created_at, updated_at: r.updated_at, updated_by: CLIENT_ID,
   };
 }
@@ -694,6 +696,9 @@ function rowToUSReq(row: any): USStaffingRequisition {
     initiation_date: row.initiation_date ?? '', stage: row.stage ?? 'New',
     closure_date: row.closure_date ?? '', notes: row.notes ?? '',
     share_to_referrals: !!row.share_to_referrals,
+    job_description: row.job_description ?? null,
+    location: row.location ?? '', work_mode: row.work_mode ?? '',
+    budget_per_hour_usd: row.budget_per_hour_usd == null ? null : Number(row.budget_per_hour_usd),
     created_at: row.created_at, updated_at: row.updated_at,
   };
 }
@@ -2526,6 +2531,40 @@ export const db = {
       size: data?.size || 0,
       skipped: data?.skipped,
     };
+  },
+
+  /** AI re-rank for "Find matching resumes": Haiku scores up to 30 profiles against the requisition. */
+  async aiRankResumes(scope: 'india' | 'us', requisitionId: string, candidateIds: string[]): Promise<
+    | { ok: true; ranked: { id: string; fit: number; reason: string }[]; costUsd: number | null }
+    | { ok: false; error: string }
+  > {
+    const { data, error } = await supabase.functions.invoke<{
+      ok?: boolean; ranked?: { id: string; fit: number; reason: string }[]; costUsd?: number | null; error?: string; detail?: string;
+    }>('match-resumes', { body: { scope, requisitionId, candidateIds } });
+    if (error) return { ok: false, error: error.message };
+    if (data?.error) return { ok: false, error: `${data.error}${data.detail ? ` — ${data.detail}` : ''}` };
+    return { ok: true, ranked: data?.ranked || [], costUsd: data?.costUsd ?? null };
+  },
+
+  /** Shortlist rows for one requisition (requisition_shortlist, 068_resume_matching). */
+  async listShortlist(scope: 'india' | 'us', requisitionId: string): Promise<{ candidate_id: string; match_score: number | null; added_by: string | null; created_at: string }[]> {
+    const { data, error } = await supabase.from('requisition_shortlist')
+      .select('candidate_id, match_score, added_by, created_at')
+      .eq('req_scope', scope).eq('requisition_id', requisitionId);
+    if (error) { console.warn('[supabase] shortlist read failed:', error.message); return []; }
+    return data || [];
+  },
+  async addToShortlist(scope: 'india' | 'us', requisitionId: string, candidateId: string, matchScore: number | null, addedBy: string | null): Promise<string | null> {
+    const { error } = await supabase.from('requisition_shortlist').upsert(
+      { req_scope: scope, requisition_id: requisitionId, candidate_id: candidateId, match_score: matchScore, added_by: addedBy },
+      { onConflict: 'req_scope,requisition_id,candidate_id' },
+    );
+    return error ? error.message : null;
+  },
+  async removeFromShortlist(scope: 'india' | 'us', requisitionId: string, candidateId: string): Promise<string | null> {
+    const { error } = await supabase.from('requisition_shortlist').delete()
+      .eq('req_scope', scope).eq('requisition_id', requisitionId).eq('candidate_id', candidateId);
+    return error ? error.message : null;
   },
 
   /** Invoke the candidate-search edge function. Semantic Claude match across

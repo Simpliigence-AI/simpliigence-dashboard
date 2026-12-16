@@ -8,6 +8,7 @@ import {
 } from 'lucide-react';
 import { useStaffingStore } from '../store/useStaffingStore';
 import { useCollapsedGroups } from '../lib/useCollapsedGroups';
+import { IndiaMatchingResumesButton } from '../components/staffing/MatchingResumes';
 import { IndiaStaffingSplitView } from './india-staffing/IndiaStaffingSplitView';
 import { JobCodeChip } from '../components/staffing/JobCodeChip';
 import { approvedCostInrPerMonth } from '../lib/margin';
@@ -773,7 +774,7 @@ export default function IndiaStaffingPage() {
               );
             })()}
           </td>
-          {/* Actions: Generate JD + Send to Vendor + Delete */}
+          {/* Actions: Generate JD + Find matching resumes + Send to Vendor + Delete */}
           <td className="p-2 whitespace-nowrap text-right">
             <button
               onClick={() => openJdDrawer(r.id)}
@@ -789,6 +790,7 @@ export default function IndiaStaffingPage() {
                 ? <Loader2 size={12} className="animate-spin" />
                 : <Sparkles size={12} className={r.job_description?.trim() ? 'fill-amber-200' : ''} />}
             </button>
+            <IndiaMatchingResumesButton requisitionId={r.id} compact className="mr-0.5 align-middle" />
             <button
               onClick={() => setSendVendorReqId(r.id)}
               className="p-1 rounded mr-0.5 align-middle transition-colors text-line hover:bg-primary/10 hover:text-primary"

@@ -16,6 +16,7 @@ import type { USStaffingStage, AccountCategory } from '../types/usStaffing';
 import { US_STAGE_COLORS } from '../types/usStaffing';
 import { db } from '../lib/supabaseSync';
 import { useCollapsedGroups } from '../lib/useCollapsedGroups';
+import { FindMatchingResumesButton } from '../components/staffing/MatchingResumes';
 import { USStaffingSplitView } from './us-staffing/USStaffingSplitView';
 import { ShareToReferralsToggle, isInternalAccountName } from '../components/staffing/ShareToReferralsToggle';
 import { Rows3, Columns3 } from 'lucide-react';
@@ -280,6 +281,11 @@ export default function USStaffingPage() {
 
   const handleCellSave = useCallback((id: string, field: string, val: string | number) => {
     if (field === 'share_to_referrals') { updateRequisition(id, { share_to_referrals: val === 'true' || val === 1 }); return; }
+    if (field === 'budget_per_hour_usd') {
+      const n = Number(val);
+      updateRequisition(id, { budget_per_hour_usd: val === '' || !Number.isFinite(n) || n <= 0 ? null : n });
+      return;
+    }
     updateRequisition(id, { [field]: val });
   }, [updateRequisition]);
 
@@ -544,6 +550,7 @@ export default function USStaffingPage() {
                                 ? <Loader2 size={13} className="animate-spin" />
                                 : <Sparkles size={13} className={req.job_description?.trim() ? 'fill-amber-200' : ''} />}
                             </button>
+                            <FindMatchingResumesButton compact className="mr-0.5" req={{ id: req.id, scope: 'us', title: req.role, job_description: req.job_description ?? req.notes, location: req.location, work_mode: req.work_mode, budget_per_hour_usd: req.budget_per_hour_usd }} />
                             <button onClick={() => { if (confirm(`Delete "${req.role}"?`)) removeRequisition(req.id); }} className="p-1 text-red-400 hover:text-red-600 hover:bg-red-50 rounded" title="Delete requisition">
                               <Trash2 size={13} />
                             </button>

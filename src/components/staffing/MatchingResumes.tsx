@@ -53,8 +53,8 @@ export function FindMatchingResumesButton({ req, compact, className = '' }: Butt
     <>
       {compact ? (
         <button type="button" onClick={() => setOpen(true)} title="Find matching resumes"
-          className={`p-1 rounded text-violet-600 hover:bg-violet-50 transition-colors ${className}`}>
-          <Search size={13} />
+          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[11px] font-semibold text-white bg-violet-600 hover:bg-violet-700 transition-colors align-middle ${className}`}>
+          <Search size={11} /> Match
         </button>
       ) : (
         <button type="button" onClick={() => setOpen(true)}

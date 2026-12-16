@@ -54,6 +54,9 @@ import {
   STANDARD_FEATURE_CATALOG,
 } from '../types/concierge';
 import { isTicketOpen, isTicketStatus } from '../lib/ticketStatus';
+import { exportRowsToCsv, csvDateStamp } from '../lib/exportCsv';
+import type { CsvColumn } from '../lib/exportCsv';
+import { ticketBillMonthKey } from './concierge/billMonth';
 import { Card, StatCard, Badge, Button, EmptyState, Drawer } from '../components/ui';
 
 /* Native form controls — the shared Input/Select/Textarea wrappers add labels
@@ -86,6 +89,7 @@ import {
   RefreshCw,
   Mail,
   ShieldOff,
+  Download,
     MoreHorizontal,
 } from 'lucide-react';
 
@@ -230,6 +234,22 @@ function readViewMirror(): { tab?: string; ticket?: string } {
 /* ── Ticket group card (preserved from old page) ── */
 
 /** Est. hours cell: the admin-set estimate, e.g. "5h"; em-dash when unset. */
+
+/** Columns for "Export CSV" on the selected-tickets bar (shared with Finance).
+ *  Hours and dates only — no rates or amounts. */
+const TICKET_CSV_COLUMNS: readonly CsvColumn<ConciergeTicket>[] = [
+  { label: 'Ticket #', value: (t) => t.ticketNumber ?? '' },
+  { label: 'Account', value: (t) => t.account ?? '' },
+  { label: 'Subject', value: (t) => t.subject ?? '' },
+  { label: 'Status', value: (t) => t.status ?? '' },
+  { label: 'Priority', value: (t) => t.priority ?? '' },
+  { label: 'Assignee', value: (t) => t.assigneeEmail ?? '' },
+  { label: 'Est. hours', value: (t) => (t.estimatedHours != null && Number.isFinite(t.estimatedHours) ? String(t.estimatedHours) : '') },
+  { label: 'Hours logged', value: (t) => (Number.isFinite(t.hoursLogged) ? String(t.hoursLogged) : '') },
+  { label: 'Bill in', value: (t) => ticketBillMonthKey(t) ?? '' },
+  { label: 'Created', value: (t) => (t.createdTime ? t.createdTime.slice(0, 10) : '') },
+  { label: 'Resolved', value: (t) => (t.resolvedAt ? t.resolvedAt.slice(0, 10) : '') },
+];
 
 interface ClientGroup {
   account: string;
@@ -1088,6 +1108,13 @@ export default function ConciergePage() {
 
   const clearSelection = useCallback(() => setSelectedTickets(new Set()), []);
 
+  /** Download the selected tickets as CSV (e.g. to send to Finance). */
+  const exportSelectedTickets = () => {
+    const rows = tickets.filter((t) => selectedTickets.has(t.id));
+    if (rows.length === 0) return;
+    exportRowsToCsv(`concierge-tickets-${csvDateStamp()}.csv`, rows, TICKET_CSV_COLUMNS);
+  };
+
   // Leaving the Tickets tab drops the selection — a Delete bar for rows that
   // are no longer on screen is a trap.
   useEffect(() => { if (tab !== 'tickets') clearSelection(); }, [tab, clearSelection]);
@@ -1519,6 +1546,17 @@ export default function ConciergePage() {
                       disabled={bulkBusy}
                       className="px-2.5 py-1.5 text-xs font-semibold rounded-md border border-line bg-surface text-muted hover:bg-surface-2/70 disabled:opacity-50"
                     >Clear</button>
+                    {!isPartner && (
+                      <button
+                        type="button"
+                        onClick={exportSelectedTickets}
+                        disabled={bulkBusy}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-md border border-line bg-surface text-ink/80 hover:bg-surface-2/70 disabled:opacity-50"
+                      >
+                        <Download size={12} />
+                        Export CSV
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => { void deleteSelectedTickets(); }}

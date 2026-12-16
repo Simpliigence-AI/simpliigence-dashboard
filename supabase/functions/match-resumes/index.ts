@@ -8,7 +8,8 @@
  *
  * Cost: one Haiku call with ~30 slim profiles, roughly 1–2 cents.
  *
- * Request:  { scope: 'india' | 'us', requisitionId: string, candidateIds: string[] }  (max 30 ids)
+ * Request:  { scope: 'india' | 'us', requisitionId: string, candidateIds: string[], context?: string }  (max 30 ids)
+ *           context = the recruiter's own note ("only strong REST and SOAP integration"); weighed above the JD.
  * Response: { ok: true, ranked: [{ id, fit, reason }] }  |  { error, detail? }
  */
 
@@ -38,7 +39,9 @@ const json = (body: unknown, status = 200) => new Response(JSON.stringify(body),
 
 const SYSTEM = `You are a senior technical recruiter at an IT consulting firm. You get one job requisition and a list of candidate profiles that a keyword pre-filter already picked. Judge how well each candidate fits THIS role, the way a hiring manager would.
 
-Weigh, in order:
+If the recruiter gives context, it is the hiring manager's must-have: weigh it ABOVE everything else. A candidate with no evidence of it in skills, title or summary scores under 40 whatever else they have, and the reason says what is missing. Judge it on evidence, not keywords: "strong REST and SOAP integration" means integration work actually described, not only the word REST in a skills list.
+
+Then weigh, in order:
 1. Core skills and platform depth the JD actually requires (not just keyword overlap; a Salesforce admin is not a Salesforce architect).
 2. Role level and seniority versus the JD (title, years, scope of past work).
 3. Location and work mode: same city is best for onsite or hybrid; same country is fine for remote. A candidate in another country is a poor fit unless the role is remote across countries.
@@ -54,7 +57,8 @@ Deno.serve(async (req: Request) => {
   if (req.method !== 'POST') return json({ error: 'POST only' }, 405);
   try {
     if (!ANTHROPIC_API_KEY) throw new Error('ANTHROPIC_API_KEY secret is not set');
-    const body = await req.json() as { scope?: string; requisitionId?: string; candidateIds?: string[] };
+    const body = await req.json() as { scope?: string; requisitionId?: string; candidateIds?: string[]; context?: string };
+    const recruiterContext = typeof body.context === 'string' ? body.context.trim().slice(0, 600) : '';
     const scope = body.scope === 'us' ? 'us' : body.scope === 'india' ? 'india' : null;
     const ids = Array.isArray(body.candidateIds) ? body.candidateIds.filter((s) => typeof s === 'string').slice(0, MAX_IDS) : [];
     if (!scope || !body.requisitionId || !ids.length) return json({ error: 'scope, requisitionId and candidateIds are required' }, 400);
@@ -96,7 +100,7 @@ Deno.serve(async (req: Request) => {
       expected_pay: c.expected_salary || undefined,
       notice_days: c.notice_period_days ?? undefined,
       skills: Array.isArray(c.skills) ? c.skills.slice(0, 30) : [],
-      summary: String(c.profile_summary || '').slice(0, 700) || undefined,
+      summary: String(c.profile_summary || '').slice(0, recruiterContext ? 1100 : 700) || undefined,
     }));
 
     const res = await fetch('https://api.anthropic.com/v1/messages', {
@@ -107,7 +111,7 @@ Deno.serve(async (req: Request) => {
         max_tokens: 3000,
         temperature: 0,
         system: SYSTEM,
-        messages: [{ role: 'user', content: `Requisition:\n${JSON.stringify(role)}\n\nCandidates (${slim.length}):\n${JSON.stringify(slim)}` }],
+        messages: [{ role: 'user', content: `${recruiterContext ? `Recruiter context (must-have, weigh above the JD): ${recruiterContext}\n\n` : ''}Requisition:\n${JSON.stringify(role)}\n\nCandidates (${slim.length}):\n${JSON.stringify(slim)}` }],
       }),
     });
     if (!res.ok) return json({ error: 'Claude API failed', detail: (await res.text()).slice(0, 400) }, 502);

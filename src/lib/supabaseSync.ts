@@ -2534,13 +2534,13 @@ export const db = {
   },
 
   /** AI re-rank for "Find matching resumes": Haiku scores up to 30 profiles against the requisition. */
-  async aiRankResumes(scope: 'india' | 'us', requisitionId: string, candidateIds: string[]): Promise<
+  async aiRankResumes(scope: 'india' | 'us', requisitionId: string, candidateIds: string[], context?: string): Promise<
     | { ok: true; ranked: { id: string; fit: number; reason: string }[]; costUsd: number | null }
     | { ok: false; error: string }
   > {
     const { data, error } = await supabase.functions.invoke<{
       ok?: boolean; ranked?: { id: string; fit: number; reason: string }[]; costUsd?: number | null; error?: string; detail?: string;
-    }>('match-resumes', { body: { scope, requisitionId, candidateIds } });
+    }>('match-resumes', { body: { scope, requisitionId, candidateIds, context } });
     if (error) return { ok: false, error: error.message };
     if (data?.error) return { ok: false, error: `${data.error}${data.detail ? ` — ${data.detail}` : ''}` };
     return { ok: true, ranked: data?.ranked || [], costUsd: data?.costUsd ?? null };

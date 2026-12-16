@@ -42,6 +42,8 @@ export interface ResumeMatch {
   score: number;
   region: Region;
   matchedSkills: string[];
+  /** Recruiter-context terms found in the profile (empty when no context was given). */
+  contextMatched: string[];
   locationFit: LocationFit;
   budgetFit: BudgetFit;
   /** The candidate's expected pay, normalised to USD/hr, when it could be read. */
@@ -213,6 +215,54 @@ export function skillVocabulary(candidates: StaffingCandidate[]): Map<string, st
   return out;
 }
 
+/* ── Recruiter context ────────────────────────────────────────────────── */
+
+const CONTEXT_STOP = new Set(['search', 'find', 'only', 'people', 'person', 'candidates', 'candidate', 'profiles', 'profile',
+  'who', 'have', 'has', 'had', 'done', 'doing', 'strong', 'good', 'solid', 'deep', 'hands', 'hand', 'with', 'and', 'or', 'the',
+  'for', 'in', 'on', 'of', 'a', 'an', 'to', 'at', 'experience', 'experienced', 'expertise', 'expert', 'knowledge', 'worked',
+  'working', 'work', 'should', 'must', 'need', 'needs', 'want', 'wants', 'looking', 'show', 'me', 'them', 'those', 'that',
+  'this', 'like', 'also', 'plus', 'least', 'more', 'than', 'years', 'year', 'yrs', 'good', 'great', 'very', 'really', 'some',
+  'any', 'all', 'from', 'into', 'their', 'there', 'is', 'are', 'be', 'been', 'can', 'will', 'should', 'prefer', 'preferred',
+  'preferably', 'ideally', 'background', 'skills', 'skill', 'level', 'senior', 'junior', 'please', 'not', 'no']);
+
+/**
+ * Terms to look for from the recruiter's context ("only people with strong REST and SOAP
+ * integration" → REST, SOAP, integration). Skill names from the database vocabulary are kept
+ * whole ("Lightning Web Components"); other words of 3+ letters are kept on their own.
+ */
+/** A context term is in a profile when the whole term is, or every word of a multi-word term is.
+ *  Words also match with a common suffix ("REST" finds "RESTful", "API" finds "APIs"). */
+export function termInProfile(profileText: string, term: string): boolean {
+  const words = term.split(/\s+/).filter(Boolean);
+  const one = (w: string) => new RegExp(`(^|[^a-z0-9])${w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(ful|s|es|api|apis)?([^a-z0-9]|$)`).test(profileText);
+  if (hasWord(profileText, term)) return true;
+  return words.length > 1 ? words.every(one) : one(term);
+}
+
+export function contextTerms(context: string | null | undefined, vocab?: Map<string, string>): string[] {
+  const c = ` ${norm(context)} `;
+  if (!c.trim()) return [];
+  const out: string[] = [];
+  const covered = new Set<string>();
+  if (vocab) {
+    const phrases: string[] = [];
+    for (const [k, label] of vocab) if (k.includes(' ') && k.length >= 5 && hasWord(c, k)) phrases.push(label);
+    phrases.sort((a, b) => b.length - a.length);
+    for (const p of phrases) {
+      if (out.some((o) => norm(o).includes(norm(p)))) continue;
+      out.push(p);
+      for (const w of norm(p).split(/\s+/)) covered.add(w);
+    }
+  }
+  for (const w of c.split(/[^a-z0-9+#./-]+/)) {
+    const t = w.replace(/^[./-]+|[./-]+$/g, '');
+    if (t.length < 2 || CONTEXT_STOP.has(t) || covered.has(t) || /^\d+$/.test(t)) continue;
+    if (t.length < 3 && !/^(ai|ml|qa|ui|ux|bi|c#|go|r)$/.test(t)) continue;
+    if (!out.some((o) => norm(o) === t)) out.push(t);
+  }
+  return out.slice(0, 12);
+}
+
 /* ── Ranking ──────────────────────────────────────────────────────────── */
 
 const STOP = new Set(['a', 'an', 'and', 'the', 'of', 'for', 'with', 'in', 'to', 'at', 'on', 'or', 'sr', 'jr', 'senior',
@@ -243,14 +293,15 @@ export function matchContext(req: MatchRequisition, candidates: StaffingCandidat
 export function matchResumes(
   req: MatchRequisition,
   candidates: StaffingCandidate[],
-  opts: { limit?: number; context?: MatchContext } = {},
+  opts: { limit?: number; context?: MatchContext; contextTerms?: string[] } = {},
 ): { context: MatchContext; matches: ResumeMatch[] } {
   const ctx = opts.context ?? matchContext(req, candidates);
   const reqPools = new Set(ctx.pools);
   const tTokens = Array.from(new Set(titleTokens(req.title)));
   const jdKeys = ctx.jdSkills.map(norm);
   const reqText = ` ${norm(req.title)} ${norm(req.job_description).slice(0, 12000)} `;
-  if (!reqPools.size && !tTokens.length && !jdKeys.length) return { context: ctx, matches: [] };
+  const cTerms = (opts.contextTerms || []).map(norm).filter(Boolean);
+  if (!reqPools.size && !tTokens.length && !jdKeys.length && !cTerms.length) return { context: ctx, matches: [] };
 
   const personKey = (c: StaffingCandidate) => norm(c.email) || norm(c.phone).replace(/\D/g, '').slice(-10) || `id:${c.id}`;
   const onRole = req.scope === 'india'
@@ -286,6 +337,10 @@ export function matchResumes(
     let titleHits = 0;
     for (const t of tTokens) if (hasWord(` ${title} ${skills.join(' ')} `, t)) titleHits++;
 
+    // Recruiter context: each term found in the profile's title, skills or summary.
+    const contextMatched: string[] = [];
+    for (let i = 0; i < cTerms.length; i++) if (termInProfile(profileText, cTerms[i])) contextMatched.push(opts.contextTerms![i]);
+
     // Must be anchored to the role: same skill pool, a title word, or two JD skills. One generic skill never counts.
     const anchored = poolHit || (!reqPools.size && titleHits > 0) || matched.length >= 2;
     if (!anchored) continue;
@@ -315,12 +370,16 @@ export function matchResumes(
     let budgetFit: BudgetFit = 'unknown';
     if (ctx.approvedUsdPerHour != null && exp != null) budgetFit = exp <= ctx.approvedUsdPerHour * 1.02 ? 'within' : 'over';
 
-    const score = Math.max(0, Math.min(100, skillScore + titleScore + locScore + expScore - (budgetFit === 'over' ? 10 : 0)));
-    if (score < 25) continue;
+    const base = Math.max(0, Math.min(100, skillScore + titleScore + locScore + expScore - (budgetFit === 'over' ? 10 : 0)));
+    // With recruiter context, context coverage carries 45% of the score, so it reorders the list.
+    const score = cTerms.length
+      ? Math.round(base * 0.55 + (45 * contextMatched.length) / cTerms.length)
+      : base;
+    if (base < 25 && !contextMatched.length) continue;
 
     const inPool = !c.requisition_id;
     const m: ResumeMatch = {
-      candidate: c, score, region, matchedSkills: matched.slice(0, 8), locationFit, budgetFit,
+      candidate: c, score, region, matchedSkills: matched.slice(0, 8), contextMatched, locationFit, budgetFit,
       expectedUsdPerHour: exp, years, inPool,
     };
     const cur = best.get(key);

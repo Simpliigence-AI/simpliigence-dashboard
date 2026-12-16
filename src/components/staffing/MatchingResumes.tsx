@@ -14,14 +14,14 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
-  Sparkles, UserPlus, Check, Star, MapPin, Wallet, Briefcase, FileText, Loader2, Search, Wand2, AlertTriangle,
+  Sparkles, UserPlus, Check, Star, MapPin, Wallet, Briefcase, FileText, Loader2, Search, Wand2, AlertTriangle, X, Target,
 } from 'lucide-react';
 import { Drawer } from '../ui';
 import { useStaffingStore } from '../../store/useStaffingStore';
 import { useAuthStore } from '../../store/useAuthStore';
 import { db } from '../../lib/supabaseSync';
 import {
-  matchResumes, matchContext, skillVocabulary, regionOf, LOCATION_FIT_LABEL, describePools,
+  matchResumes, matchContext, skillVocabulary, regionOf, contextTerms, LOCATION_FIT_LABEL, describePools,
   type MatchRequisition, type ResumeMatch, type Region,
 } from '../../lib/resumeMatch';
 import { formatRate, fromUsdPerHour } from '../../lib/margin';
@@ -85,6 +85,9 @@ export function MatchingResumesPanel({ req }: { req: MatchRequisition }) {
   const [aiNote, setAiNote] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [shown, setShown] = useState(25);
+  // Recruiter context: free text that refines the search ("only strong REST and SOAP integration").
+  const [contextDraft, setContextDraft] = useState('');
+  const [context, setContext] = useState('');
 
   useEffect(() => {
     let live = true;
@@ -94,12 +97,13 @@ export function MatchingResumesPanel({ req }: { req: MatchRequisition }) {
 
   const reqTitleById = useMemo(() => new Map(requisitions.map((r) => [r.id, r.title])), [requisitions]);
 
-  const { context, matches } = useMemo(() => {
+  const cTerms = useMemo(() => contextTerms(context, vocabFor(candidates)), [context, candidates]);
+  const { context: mctx, matches } = useMemo(() => {
     const vocab = vocabFor(candidates);
     const ctx = matchContext(req, candidates, vocab);
-    return matchResumes(req, candidates, { context: ctx, limit: 300 });
+    return matchResumes(req, candidates, { context: ctx, limit: 300, contextTerms: cTerms });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [candidates, req.id, req.title, req.job_description, req.location, req.work_mode, req.budget_per_hour_usd, req.scope]);
+  }, [candidates, req.id, req.title, req.job_description, req.location, req.work_mode, req.budget_per_hour_usd, req.scope, cTerms]);
 
   const byTab = useMemo(() => {
     const out: Record<Tab, ResumeMatch[]> = { india: [], us: [], other: [] };
@@ -113,7 +117,7 @@ export function MatchingResumesPanel({ req }: { req: MatchRequisition }) {
       // Everyone shortlisted, including people who no longer score into the ranked list.
       const ranked = new Map(matches.map((m) => [m.candidate.id, m]));
       list = candidates.filter((c) => shortlist.has(c.id)).map((c) => ranked.get(c.id) ?? {
-        candidate: c, score: 0, region: regionOf(c.location), matchedSkills: [], locationFit: 'unknown' as const,
+        candidate: c, score: 0, region: regionOf(c.location), matchedSkills: [], contextMatched: [], locationFit: 'unknown' as const,
         budgetFit: 'unknown' as const, expectedUsdPerHour: null, years: c.years_of_experience ?? null, inPool: !c.requisition_id,
       });
     }
@@ -155,18 +159,33 @@ export function MatchingResumesPanel({ req }: { req: MatchRequisition }) {
     if (url && w) w.location.href = url; else w?.close();
   };
 
-  const runAi = async () => {
-    const top = rows.slice(0, 30).map((m) => m.candidate.id);
+  const runAi = async (list: ResumeMatch[] = rows, ctxText: string = context) => {
+    const top = list.slice(0, 30).map((m) => m.candidate.id);
     if (!top.length) return;
     setAiBusy(true); setError(null);
-    const res = await db.aiRankResumes(req.scope, req.id, top);
+    const res = await db.aiRankResumes(req.scope, req.id, top, ctxText.trim() || undefined);
     setAiBusy(false);
     if (!res.ok) { setError(`AI re-rank failed: ${res.error}`); return; }
     setAi((prev) => { const n = new Map(prev); for (const r of res.ranked) n.set(r.id, { fit: r.fit, reason: r.reason }); return n; });
-    setAiNote(`AI re-ranked the top ${top.length} in ${TAB_LABEL[tab]}${res.costUsd != null ? ` · cost $${res.costUsd.toFixed(3)}` : ''}`);
+    setAiNote(`AI re-ranked the top ${top.length} in ${TAB_LABEL[tab]}${ctxText.trim() ? ' with your context' : ''}${res.costUsd != null ? ` · cost $${res.costUsd.toFixed(3)}` : ''}`);
   };
 
-  const approved = context.approvedUsdPerHour;
+  // Apply the recruiter's context: re-rank for free at once, then let the AI re-read the new top 30 with it.
+  const applyContext = (text: string) => {
+    const t = text.trim();
+    setContext(t);
+    setAi(new Map());
+    setAiNote(null);
+    setShown(25);
+    if (!t) return;
+    const terms = contextTerms(t, vocabFor(candidates));
+    const vocab = vocabFor(candidates);
+    const { matches: next } = matchResumes(req, candidates, { context: matchContext(req, candidates, vocab), limit: 300, contextTerms: terms });
+    const inTab = next.filter((m) => tabOf(m.region) === tab);
+    void runAi(poolOnly ? inTab.filter((m) => m.inPool) : inTab, t);
+  };
+
+  const approved = mctx.approvedUsdPerHour;
   const approvedLabel = approved == null ? null
     : req.scope === 'india'
       ? formatRate(fromUsdPerHour(approved, 'inr_month'), 'inr_month')
@@ -188,13 +207,13 @@ export function MatchingResumesPanel({ req }: { req: MatchRequisition }) {
             {approvedLabel ? <>Approved cost <strong className="text-ink/80">{approvedLabel}</strong> (budget less 30%)</> : 'No budget set'}
           </span>
           <span className="inline-flex items-center gap-1"><Briefcase size={12} />
-            {context.minYears != null ? `${context.minYears}+ yrs in JD` : 'No years in JD'}
+            {mctx.minYears != null ? `${mctx.minYears}+ yrs in JD` : 'No years in JD'}
           </span>
-          {context.pools.length > 0 && <span>{describePools(context.pools)} pool</span>}
+          {mctx.pools.length > 0 && <span>{describePools(mctx.pools)} pool</span>}
         </div>
-        {context.jdSkills.length > 0 ? (
+        {mctx.jdSkills.length > 0 ? (
           <div className="flex flex-wrap gap-1">
-            {context.jdSkills.slice(0, 14).map((s) => (
+            {mctx.jdSkills.slice(0, 14).map((s) => (
               <span key={s} className="text-[10px] font-medium text-violet-800 bg-violet-50 border border-violet-200 rounded-full px-1.5 py-0.5">{s}</span>
             ))}
           </div>
@@ -205,6 +224,36 @@ export function MatchingResumesPanel({ req }: { req: MatchRequisition }) {
         )}
         {req.scope === 'us' && (!req.location?.trim() || !req.budget_per_hour_usd) && (
           <p className="text-[11px] text-muted">Add a location and budget on the requisition to rank on them too.</p>
+        )}
+      </section>
+
+      {/* Recruiter context */}
+      <section className="rounded-lg border border-violet-200 bg-violet-50/40 p-3 space-y-2">
+        <label htmlFor="match-context" className="flex items-center gap-1.5 text-xs font-bold text-violet-900 uppercase tracking-wider">
+          <Target size={13} /> Recruiter context
+        </label>
+        <form className="flex gap-2" onSubmit={(e) => { e.preventDefault(); applyContext(contextDraft); }}>
+          <input id="match-context" value={contextDraft} onChange={(e) => setContextDraft(e.target.value)}
+            placeholder='e.g. "Only people who have done strong REST and SOAP integration"'
+            className="flex-1 px-3 py-2 rounded-lg border border-line text-sm bg-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-violet-400" />
+          <button type="submit" disabled={aiBusy || !contextDraft.trim()}
+            className="inline-flex items-center gap-1.5 text-xs font-semibold text-white bg-violet-600 hover:bg-violet-700 rounded-lg px-3 py-2 disabled:opacity-50">
+            {aiBusy ? <Loader2 size={13} className="animate-spin" /> : <Search size={13} />} Search again
+          </button>
+          {context && (
+            <button type="button" onClick={() => { setContextDraft(''); applyContext(''); }} title="Clear context"
+              className="inline-flex items-center gap-1 text-xs font-semibold text-muted border border-line rounded-lg px-2 py-2 hover:text-ink">
+              <X size={13} /> Clear
+            </button>
+          )}
+        </form>
+        {context ? (
+          <p className="text-[11px] text-violet-900">
+            Refined for: {cTerms.length ? cTerms.map((t) => <span key={t} className="inline-block mr-1 font-semibold bg-surface border border-violet-200 rounded-full px-1.5 py-0.5">{t}</span>) : <em>your note</em>}
+            {' '}Profiles showing these rank first; the AI re-reads the top 30 with your context as the top priority.
+          </p>
+        ) : (
+          <p className="text-[11px] text-muted">Add what matters beyond the JD and search again. The list re-ranks on it and the AI re-reads the top 30.</p>
         )}
       </section>
 
@@ -226,7 +275,7 @@ export function MatchingResumesPanel({ req }: { req: MatchRequisition }) {
           <input type="checkbox" checked={poolOnly} onChange={(e) => setPoolOnly(e.target.checked)} /> Unassigned only
         </label>
         <span className="flex-1" />
-        <button type="button" onClick={runAi} disabled={aiBusy || rows.length === 0}
+        <button type="button" onClick={() => runAi()} disabled={aiBusy || rows.length === 0}
           title="Claude reads the top 30 in this list against the full JD, location and budget (about 1–2 cents)"
           className="inline-flex items-center gap-1.5 text-xs font-semibold text-violet-700 border border-violet-300 hover:bg-violet-50 rounded-lg px-3 py-1.5 disabled:opacity-50">
           {aiBusy ? <Loader2 size={13} className="animate-spin" /> : <Wand2 size={13} />} Re-rank top 30 with AI
@@ -271,7 +320,7 @@ export function MatchingResumesPanel({ req }: { req: MatchRequisition }) {
                       <MapPin size={10} className="inline -mt-0.5" /> {c.location || 'No location'} · {LOCATION_FIT_LABEL[m.locationFit]}
                     </span>
                     {m.years != null && (
-                      <span className={context.minYears != null && m.years < context.minYears - 2 ? 'text-rose-600' : ''}>{m.years} yrs</span>
+                      <span className={mctx.minYears != null && m.years < mctx.minYears - 2 ? 'text-rose-600' : ''}>{m.years} yrs</span>
                     )}
                     {m.budgetFit !== 'unknown' && (
                       <span className={m.budgetFit === 'within' ? 'text-emerald-700' : 'text-rose-600 font-semibold'}>
@@ -287,6 +336,11 @@ export function MatchingResumesPanel({ req }: { req: MatchRequisition }) {
                         <span key={s} className="text-[10px] font-medium text-ink/75 bg-surface-2 border border-line rounded-full px-1.5 py-0.5">{s}</span>
                       ))}
                     </div>
+                  )}
+                  {context && (
+                    <p className={`mt-1 text-[11px] font-semibold ${m.contextMatched.length ? 'text-emerald-700' : 'text-rose-600'}`}>
+                      {m.contextMatched.length ? `Context: ${m.contextMatched.join(', ')}` : 'No sign of your context in this profile'}
+                    </p>
                   )}
                   {r?.reason && <p className="mt-1 text-[11px] text-violet-800 italic">{r.reason}</p>}
                 </div>

@@ -16,6 +16,7 @@ import { Plus, Trash2, Save, X, Upload, Sparkles, FileText, ExternalLink, Chevro
 import { useSearchParams } from 'react-router-dom';
 import { PageHeader } from '../components/shared/PageHeader';
 import { SKILL_POOLS, poolsForCandidate } from '../lib/skillPools';
+import { COUNTRY_OPTIONS, countryOfLocation, type CandidateCountry } from '../lib/candidateCountry';
 import { Card } from '../components/ui';
 import { useAuthStore } from '../store/useAuthStore';
 import { useStaffingStore } from '../store/useStaffingStore';
@@ -121,6 +122,17 @@ export default function CandidatesPage() {
   const [filterOwner, setFilterOwner] = useState('');
   const [filterStage, setFilterStage] = useState('');
   const [filterLocation, setFilterLocation] = useState('');
+  // Country chips: pick any mix (India + US, India + US + UK…). Empty = all countries.
+  // ?country=india,us links straight to a set.
+  const [filterCountries, setFilterCountries] = useState<Set<CandidateCountry>>(() => {
+    const ids = (searchParams.get('country') || '').split(',').map((x) => x.trim().toLowerCase());
+    return new Set(COUNTRY_OPTIONS.map((o) => o.id).filter((id) => ids.includes(id)));
+  });
+  const toggleCountry = (id: CandidateCountry) => setFilterCountries((prev) => {
+    const next = new Set(prev);
+    if (next.has(id)) next.delete(id); else next.add(id);
+    return next;
+  });
   const [adding, setAdding] = useState(false);
   const [draft, setDraft] = useState<DraftCandidate>(emptyDraft);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
@@ -206,18 +218,30 @@ export default function CandidatesPage() {
     for (const c of candidates) m.set(c.id, poolsForCandidate(c));
     return m;
   }, [candidates]);
-  /** Profiles per pool, split into all / unassigned, for the pool chips. */
+  // Country per profile, read from the free-text location (India / US / UK / other / not set).
+  const countryById = useMemo(() => {
+    const m = new Map<string, CandidateCountry>();
+    for (const c of candidates) m.set(c.id, countryOfLocation(c.location));
+    return m;
+  }, [candidates]);
+  const countryCounts = useMemo(() => {
+    const m = new Map<CandidateCountry, number>();
+    for (const c of candidates) { const k = countryById.get(c.id)!; m.set(k, (m.get(k) || 0) + 1); }
+    return m;
+  }, [candidates, countryById]);
+  /** Profiles per pool, split into all / unassigned, for the pool chips (within the chosen countries). */
   const poolCounts = useMemo(() => {
     const all = new Map<string, number>();
     const unassigned = new Map<string, number>();
     for (const c of candidates) {
+      if (filterCountries.size > 0 && !filterCountries.has(countryById.get(c.id)!)) continue;
       for (const p of poolsById.get(c.id) || []) {
         all.set(p, (all.get(p) || 0) + 1);
         if (!c.requisition_id) unassigned.set(p, (unassigned.get(p) || 0) + 1);
       }
     }
     return { all, unassigned };
-  }, [candidates, poolsById]);
+  }, [candidates, poolsById, filterCountries, countryById]);
 
   const accountName = (rid: string) => {
     const req = reqById.get(rid);
@@ -261,6 +285,7 @@ export default function CandidatesPage() {
       if (filterOwner && (c.owning_ta_email || '') !== filterOwner) return false;
       if (filterPool && !(poolsById.get(c.id) || []).includes(filterPool)) return false;
       if (filterStage && c.stage !== filterStage) return false;
+      if (filterCountries.size > 0 && !filterCountries.has(countryById.get(c.id)!)) return false;
       // Location filter is a substring match (case-insensitive) so "Bangalore"
       // also matches "Bangalore, India" or "Bengaluru, KA".
       if (filterLocation) {
@@ -275,7 +300,7 @@ export default function CandidatesPage() {
       }
       return true;
     });
-  }, [candidates, dq, filterReq, filterOwner, filterStage, filterLocation, filterPool, poolsById, haystacks, aiMatchSet]);
+  }, [candidates, dq, filterReq, filterOwner, filterStage, filterLocation, filterCountries, countryById, filterPool, poolsById, haystacks, aiMatchSet]);
 
   // Headline numbers + what the dashboard shows before anyone types (across ALL profiles).
   const [nowMs] = useState(() => Date.now());
@@ -298,8 +323,8 @@ export default function CandidatesPage() {
     () => rawCandidates.filter((c) => c.resume_uploaded_at).sort((a, b) => Date.parse(b.resume_uploaded_at!) - Date.parse(a.resume_uploaded_at!)).slice(0, 8),
     [rawCandidates],
   );
-  const filtersOn = !!(q || filterReq || filterOwner || filterStage || filterLocation || filterPool || aiMatchSet);
-  const clearAll = () => { setQ(''); setFilterReq(''); setFilterOwner(''); setFilterStage(''); setFilterLocation(''); setFilterPool(''); clearAiSearch(); };
+  const filtersOn = !!(q || filterReq || filterOwner || filterStage || filterLocation || filterCountries.size > 0 || filterPool || aiMatchSet);
+  const clearAll = () => { setQ(''); setFilterReq(''); setFilterOwner(''); setFilterStage(''); setFilterLocation(''); setFilterCountries(new Set()); setFilterPool(''); clearAiSearch(); };
 
   const commitAdd = async () => {
     if (!draft.name.trim()) return;
@@ -458,6 +483,25 @@ export default function CandidatesPage() {
             <option value="recent">Newest first</option>
             <option value="name">Name A–Z</option>
           </select>
+        </div>
+
+        <div className="mt-2 flex items-center gap-2 flex-wrap" role="group" aria-label="Country">
+          <span className="text-xs font-semibold text-muted mr-1">Country</span>
+          <button type="button" onClick={() => setFilterCountries(new Set())} aria-pressed={filterCountries.size === 0}
+            className={`px-2.5 py-1 rounded-full text-xs font-semibold border ${filterCountries.size === 0 ? 'bg-ink text-white border-ink' : 'bg-surface text-ink/80 border-line hover:bg-surface-2'}`}>
+            All
+          </button>
+          {COUNTRY_OPTIONS.map((o) => {
+            const on = filterCountries.has(o.id);
+            const n = countryCounts.get(o.id) || 0;
+            return (
+              <button key={o.id} type="button" onClick={() => toggleCountry(o.id)} aria-pressed={on}
+                title={on ? `Remove ${o.label}` : `Add ${o.label} — pick several to combine`}
+                className={`px-2.5 py-1 rounded-full text-xs font-semibold border tabular-nums ${on ? 'bg-primary text-white border-primary' : 'bg-surface text-ink/80 border-line hover:bg-surface-2'}`}>
+                {o.label} <span className={on ? 'text-white/80' : 'text-muted'}>({n.toLocaleString()})</span>
+              </button>
+            );
+          })}
         </div>
 
         <div className="mt-3 border-t border-line/60 pt-3">

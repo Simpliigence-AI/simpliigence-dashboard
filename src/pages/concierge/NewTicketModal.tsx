@@ -1,8 +1,12 @@
 import { useState } from 'react';
+import { useIsPartner } from '../../lib/partner';
 import { Drawer } from '../../components/ui/Drawer';
 import { Button } from '../../components/ui/Button';
 import { Input, Select, Textarea } from '../../components/ui/Input';
-import { MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_MB, useConciergeStore } from '../../store/useConciergeStore';
+import { MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_MB, useConciergeStore, TICKET_TYPE_LABEL, TICKET_TYPE_LABEL_FR, type TicketType } from '../../store/useConciergeStore';
+
+const TYPE_OPTIONS = (Object.keys(TICKET_TYPE_LABEL) as TicketType[]).map((k) => ({ value: k, label: TICKET_TYPE_LABEL[k] }));
+const TYPE_OPTIONS_FR = (Object.keys(TICKET_TYPE_LABEL_FR) as TicketType[]).map((k) => ({ value: k, label: TICKET_TYPE_LABEL_FR[k] }));
 import { resolveTicketAccount, useTicketAccountOptions } from '../../lib/ticketAccountOptions';
 
 interface Props {
@@ -18,6 +22,7 @@ function currentMonthKey(): string {
 }
 
 export function NewTicketModal({ open, onClose, defaultAccountId }: Props) {
+  const hideCommercials = useIsPartner();
   const createTicket = useConciergeStore((s) => s.createTicket);
   const uploadAttachment = useConciergeStore((s) => s.uploadAttachment);
   /* Account Management accounts (the parent of tickets_account_id_fkey) merged
@@ -30,6 +35,7 @@ export function NewTicketModal({ open, onClose, defaultAccountId }: Props) {
   const [subject, setSubject] = useState('');
   const [description, setDescription] = useState('');
   const [priority, setPriority] = useState('medium');
+  const [ticketType, setTicketType] = useState<TicketType | ''>('incident');
   const [accountValue, setAccountValue] = useState<string>(defaultValue);
   const [assigneeEmail, setAssigneeEmail] = useState('');
   const [estimatedHours, setEstimatedHours] = useState('');
@@ -68,6 +74,7 @@ export function NewTicketModal({ open, onClose, defaultAccountId }: Props) {
       subject: subject.trim(),
       description: description.trim() || undefined,
       priority,
+      ticketType: ticketType || null,
       account,
       // Only Account Management ids are persisted — a concierge-only account
       // has no row behind tickets_account_id_fkey, so it is stored by name.
@@ -99,7 +106,7 @@ export function NewTicketModal({ open, onClose, defaultAccountId }: Props) {
       setError(`Ticket created, but ${failed.length} of ${files.length} file(s) did not attach: ${failed.join('; ')} — add them from the ticket's Attachments section.`);
       return;
     }
-    setSubject(''); setDescription(''); setPriority('medium'); setAccountValue(defaultValue);
+    setSubject(''); setDescription(''); setPriority('medium'); setTicketType('incident'); setAccountValue(defaultValue);
     setAssigneeEmail(''); setEstimatedHours(''); setBillingMonth(currentMonthKey());
     setSenderEmail(''); setSenderName('');
     dismiss();
@@ -111,6 +118,9 @@ export function NewTicketModal({ open, onClose, defaultAccountId }: Props) {
         <Input label="Subject" value={subject} onChange={(e) => setSubject(e.target.value)} placeholder="Brief summary of the request" />
         <Textarea label="Description" value={description} onChange={(e) => setDescription(e.target.value)} rows={4} placeholder="What's the ask?" />
         <div className="grid grid-cols-2 gap-3">
+          <Select label="Ticket type" value={ticketType} onChange={(e) => setTicketType(e.target.value as TicketType | '')}
+            options={hideCommercials ? TYPE_OPTIONS_FR : TYPE_OPTIONS}
+          />
           <Select label="Priority" value={priority} onChange={(e) => setPriority(e.target.value)}
             options={[
               { value: 'low', label: 'Low' },
@@ -128,10 +138,10 @@ export function NewTicketModal({ open, onClose, defaultAccountId }: Props) {
           <Input label="Assignee email" type="email" value={assigneeEmail} onChange={(e) => setAssigneeEmail(e.target.value)} placeholder="you@simpliigence.com" />
           <Input label="Estimated hours" type="number" step="0.25" min="0" value={estimatedHours} onChange={(e) => setEstimatedHours(e.target.value)} placeholder="e.g. 4" />
         </div>
-        <div>
+        {!hideCommercials && <div>
           <Input label="Bill in" type="month" value={billingMonth} onChange={(e) => setBillingMonth(e.target.value)} className="max-w-[12rem]" />
           <p className="mt-1 text-[11px] text-muted">Which month this ticket lands in on the Billing tab.</p>
-        </div>
+        </div>}
         <div className="grid grid-cols-2 gap-3">
           <Input label="Reporter email" type="email" value={senderEmail} onChange={(e) => setSenderEmail(e.target.value)} placeholder="client@example.com" />
           <Input label="Reporter name" value={senderName} onChange={(e) => setSenderName(e.target.value)} placeholder="Jane Doe" />

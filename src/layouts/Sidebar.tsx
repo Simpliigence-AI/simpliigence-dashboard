@@ -20,7 +20,7 @@ import { createPortal } from 'react-dom';
 import { NavLink, useLocation } from 'react-router-dom';
 import {
   Settings, Zap, PanelLeftClose, PanelLeftOpen, ChevronDown, LogOut, ExternalLink,
-  Sun, Moon, SunMoon, Eye, EyeOff, Search,
+  Sun, Moon, SunMoon, Eye, EyeOff, Search, ChevronsLeft,
 } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import { signOut } from '../lib/auth';
@@ -28,6 +28,8 @@ import { useThemeStore, type ThemePreference } from '../store/useThemeStore';
 import { useFinancialsRevealStore } from '../store/useFinancialsRevealStore';
 import { useCanRevealFinancials } from '../hooks/usePageAccess';
 import { useNavSections } from '../hooks/useNavSections';
+import { useIsPartner } from '../lib/partner';
+import { PartnerBrand } from '../components/PartnerBrand';
 import { NAV_ACCENT, navMatches, type NavGroup, type NavItem } from '../lib/navConfig';
 import { CommandPalette } from '../components/CommandPalette';
 import type { SidebarWidth } from '../hooks/useSidebarWidth';
@@ -41,12 +43,16 @@ interface SidebarProps {
   onMobileClose?: () => void;
   /** Desktop width + resize controls (from useSidebarWidth). Without it the handle is hidden. */
   resize?: SidebarWidth;
+  /** Desktop: slid fully out of view (brought back by the menu button or Ctrl/⌘+B). */
+  hidden?: boolean;
+  onHide?: () => void;
 }
 
-export function Sidebar({ collapsed, onToggle, mobileOpen = false, onMobileClose, resize }: SidebarProps) {
+export function Sidebar({ collapsed, onToggle, mobileOpen = false, onMobileClose, resize, hidden = false, onHide }: SidebarProps) {
   const [email, setEmail] = useState<string | null>(null);
   /** "Effectively collapsed" — icon rail on desktop only; the mobile drawer is always full. */
   const eff = collapsed && !mobileOpen;
+  const isPartner = useIsPartner();
 
   const groups = useNavSections();
 
@@ -100,7 +106,7 @@ export function Sidebar({ collapsed, onToggle, mobileOpen = false, onMobileClose
         ${resize?.resizing ? '' : 'transition-all duration-300 ease-in-out'}
         ${collapsed ? 'md:w-[76px]' : resize ? 'md:w-[var(--sidebar-w)]' : 'md:w-72'}
         ${mobileOpen ? 'translate-x-0' : '-translate-x-full'}
-        md:translate-x-0
+        ${hidden ? 'md:-translate-x-full' : 'md:translate-x-0'}
         w-72
       `}
     >
@@ -116,6 +122,9 @@ export function Sidebar({ collapsed, onToggle, mobileOpen = false, onMobileClose
       )}
 
       {/* Brand */}
+      {isPartner ? (
+        <PartnerBrand compact={eff} />
+      ) : (
       <div className={`flex items-center ${eff ? 'justify-center px-2' : 'px-5'} pt-5 pb-4 gap-2.5`}>
         <div className="w-9 h-9 bg-primary rounded-xl flex items-center justify-center flex-shrink-0 shadow-[0_6px_18px_rgba(59,130,246,0.35)]">
           <Zap size={18} className="text-white" />
@@ -127,6 +136,7 @@ export function Sidebar({ collapsed, onToggle, mobileOpen = false, onMobileClose
           </div>
         )}
       </div>
+      )}
 
       {/* Search */}
       <div className={`${eff ? 'px-2' : 'px-3'} pb-3`}>
@@ -165,8 +175,8 @@ export function Sidebar({ collapsed, onToggle, mobileOpen = false, onMobileClose
 
       {/* Footer */}
       <div className={`${eff ? 'px-2' : 'px-3'} pt-2 pb-3 border-t border-sidebar-line space-y-1`}>
-        {/* Financials reveal toggle — hides the Financials page and masks values when off. */}
-        <button
+        {/* Financials reveal toggle — hides the Financials page and masks values when off. Not shown to partners. */}
+        {!isPartner && <button
           type="button"
           onClick={() => { if (canReveal) toggleReveal(); }}
           title={
@@ -186,7 +196,7 @@ export function Sidebar({ collapsed, onToggle, mobileOpen = false, onMobileClose
         >
           {revealed && canReveal ? <Eye size={17} className="flex-shrink-0" /> : <EyeOff size={17} className="flex-shrink-0" />}
           {!eff && <span className="flex-1 text-left">{revealed && canReveal ? 'Financials shown' : 'Financials hidden'}</span>}
-        </button>
+        </button>}
 
         {/* User */}
         {email && (
@@ -224,9 +234,14 @@ export function Sidebar({ collapsed, onToggle, mobileOpen = false, onMobileClose
             <IconButton title={`Sign out (${email})`} onClick={() => signOut()}><LogOut size={16} /></IconButton>
           )}
           <span className={`hidden md:inline-flex ${eff ? '' : 'md:ml-auto'}`}>
-            <IconButton title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'} onClick={onToggle}>
+            <IconButton title={collapsed ? 'Expand sidebar' : 'Collapse to icons'} onClick={onToggle}>
               {collapsed ? <PanelLeftOpen size={17} /> : <PanelLeftClose size={17} />}
             </IconButton>
+            {onHide && (
+              <IconButton title={`Hide the menu (${isMac ? '⌘' : 'Ctrl+'}B)`} onClick={onHide}>
+                <ChevronsLeft size={17} />
+              </IconButton>
+            )}
           </span>
         </div>
       </div>

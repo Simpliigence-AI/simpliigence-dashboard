@@ -15,6 +15,7 @@ import { useShowFinancials } from './usePageAccess';
 import { useTabPermission } from './useTabPermission';
 import { normalizePageKey } from '../lib/pageCatalog';
 import { NAV_GROUPS, type NavGroup, type NavRole } from '../lib/navConfig';
+import { PARTNER_NAV } from '../lib/partner';
 
 export function useNavSections(): NavGroup[] {
   const role = useAuthStore((s) => s.currentUser?.role);
@@ -29,6 +30,7 @@ export function useNavSections(): NavGroup[] {
   const tabAllowed: Record<string, boolean> = { 'project-plans': plansPerm.canView };
 
   return useMemo(() => {
+    if (role === 'partner') return PARTNER_NAV;
     const email = (currentEmail ?? '').toLowerCase();
     const blockedByMatrix = (to: string | undefined) => {
       if (isOwner || !to) return false;
@@ -51,5 +53,5 @@ export function useNavSections(): NavGroup[] {
       .filter((g) => g.items.length > 0);
     // tabAllowed is derived from plansPerm.canView
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [navRole, plansPerm.canView, showFinancials, isOwner, currentEmail, accessEntries]);
+  }, [role, navRole, plansPerm.canView, showFinancials, isOwner, currentEmail, accessEntries]);
 }

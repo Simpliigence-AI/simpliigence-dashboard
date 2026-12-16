@@ -8,6 +8,7 @@ import { Card, Button, EmptyState, Drawer } from '../../components/ui';
 import { useDeliveryStore } from '../../store/useDeliveryStore';
 import { EditCell } from './planUi';
 import { alertError, toast } from '../../lib/planToast';
+import { useStoryCounts } from '../../lib/userStories';
 import type { DeliveryFeature, FeatureCompletion, FeatureDemo } from '../../types/delivery';
 
 const COMPLETION: Record<FeatureCompletion, { label: string; cls: string; next: FeatureCompletion }> = {
@@ -25,6 +26,7 @@ export function HeatmapTab({ projectId, canEdit }: { projectId: string; canEdit:
   const { addFeature, updateFeature, removeFeature } = useDeliveryStore.getState();
   const features = all.filter((f) => f.projectId === projectId);
   const [name, setName] = useState('');
+  const storyCounts = useStoryCounts(projectId);
 
   const built = features.filter((f) => f.completionState === 'complete').length;
   const partial = features.filter((f) => f.completionState === 'partial').length;
@@ -46,7 +48,7 @@ export function HeatmapTab({ projectId, canEdit }: { projectId: string; canEdit:
           <EmptyState icon={<LayoutGrid size={32} />} title="No features yet" description="List the features or modules in scope so the team and client can see what’s built and what’s been shown." />
         ) : (
           <ul>
-            {features.map((f) => <FeatureRow key={f.id} f={f} canEdit={canEdit} onUpdate={updateFeature} onRemove={removeFeature} />)}
+            {features.map((f) => <FeatureRow key={f.id} f={f} stories={storyCounts[f.id] ?? 0} canEdit={canEdit} onUpdate={updateFeature} onRemove={removeFeature} />)}
           </ul>
         )}
         {canEdit && (
@@ -78,8 +80,8 @@ function Summary({ label, n, of, bar }: { label: string; n: number; of: number; 
   );
 }
 
-function FeatureRow({ f, canEdit, onUpdate, onRemove }: {
-  f: DeliveryFeature; canEdit: boolean;
+function FeatureRow({ f, stories, canEdit, onUpdate, onRemove }: {
+  f: DeliveryFeature; stories: number; canEdit: boolean;
   onUpdate: (id: string, patch: Partial<Pick<DeliveryFeature, 'name' | 'description' | 'completionState' | 'demoState' | 'notes'>>) => Promise<void>;
   onRemove: (id: string) => Promise<void>;
 }) {
@@ -92,6 +94,7 @@ function FeatureRow({ f, canEdit, onUpdate, onRemove }: {
         <EditCell value={f.name} disabled={!canEdit} className="font-semibold" onSave={(v) => (v.trim() ? onUpdate(f.id, { name: v }) : Promise.reject(new Error('Feature name can’t be empty')))} />
         <EditCell value={f.description} disabled={!canEdit} placeholder="Description" className="text-xs text-muted" onSave={(v) => onUpdate(f.id, { description: v })} />
       </div>
+      <span title="User stories linked to this feature (current version)" className={`shrink-0 mt-1 text-xs tabular-nums ${stories ? 'text-ink font-semibold' : 'text-muted'}`}>{stories} {stories === 1 ? 'story' : 'stories'}</span>
       <div className="w-full md:w-56"><EditCell value={f.notes} disabled={!canEdit} placeholder="Notes" className="text-xs" onSave={(v) => onUpdate(f.id, { notes: v })} /></div>
       <button disabled={!canEdit} title={canEdit ? 'Click to change' : undefined} className={`${chip} ${c.cls}`}
         onClick={() => onUpdate(f.id, { completionState: c.next }).catch(alertError)}>{c.label}</button>

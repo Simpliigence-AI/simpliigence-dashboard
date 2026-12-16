@@ -36,7 +36,7 @@ const ANTHROPIC_API_KEY = env('ANTHROPIC_API_KEY');
 const SUPABASE_URL = env('SUPABASE_URL')!;
 const SUPABASE_ANON_KEY = env('SUPABASE_ANON_KEY')!;
 
-const CLAUDE_MODEL = 'claude-sonnet-4-5';
+const CLAUDE_MODEL = 'claude-sonnet-4-6';
 const MAX_SOW_DOCS = 2;
 const MAX_DOC_BYTES = 8 * 1024 * 1024;
 

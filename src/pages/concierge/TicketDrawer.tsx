@@ -1,19 +1,34 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useIsPartner } from '../../lib/partner';
 import { Drawer } from '../../components/ui/Drawer';
 import { Button } from '../../components/ui/Button';
 import { Input, Select, Textarea } from '../../components/ui/Input';
 import {
   MAX_ATTACHMENT_MB,
   useConciergeStore,
+  TICKET_TYPE_LABEL, TICKET_TYPE_LABEL_FR,
+  type TicketType,
   type ConciergeAttachment,
   type ConciergeTicket,
   type ConciergeTicketMessage,
   type ConciergeTimeEntry,
 } from '../../store/useConciergeStore';
+
+const TYPE_OPTIONS = (Object.keys(TICKET_TYPE_LABEL) as TicketType[]).map((k) => ({ value: k, label: TICKET_TYPE_LABEL[k] }));
+const TYPE_OPTIONS_FR = (Object.keys(TICKET_TYPE_LABEL_FR) as TicketType[]).map((k) => ({ value: k, label: TICKET_TYPE_LABEL_FR[k] }));
 import { useAuthStore } from '../../store/useAuthStore';
 import { resolveTicketAccount, useTicketAccountOptions, ticketAccountValue } from '../../lib/ticketAccountOptions';
 import { EmailBody } from './EmailBody';
-import { Clock, Mail, StickyNote, Check, RotateCcw, Trash2, Loader2, Paperclip, Download, UploadCloud } from 'lucide-react';
+import { IncidentAnalysisPanel } from './IncidentAnalysisPanel';
+import { FixReviewPanel } from './FixReviewPanel';
+import { ReviewChecklistPanel } from './ReviewChecklistPanel';
+import { OrgDeepDivePanel } from './OrgDeepDivePanel';
+import { CodeDeepDivePanel } from './CodeDeepDivePanel';
+import { TicketSection } from './TicketSection';
+import { AuditTrail } from './AuditTrail';
+import { setAllSections, openSection } from './sectionControls';
+import { IncidentProgress } from './IncidentProgress';
+import { Clock, Mail, StickyNote, Check, RotateCcw, Trash2, Loader2, Paperclip, Download, UploadCloud, SlidersHorizontal, FileText, CheckCircle2, MessagesSquare, History } from 'lucide-react';
 
 interface Props {
   ticket: ConciergeTicket;
@@ -40,6 +55,7 @@ const NO_ENTRIES: ConciergeTimeEntry[] = [];
 const NO_ATTACHMENTS: ConciergeAttachment[] = [];
 
 export function TicketDrawer({ ticket, onClose }: Props) {
+  const hideCommercials = useIsPartner();
   /* Per-action / per-slice selectors, NOT `useConciergeStore()`.
    * Subscribing to the whole store handed this component a new state object
    * after every `set()` anywhere in the store; with `store` in the effect's
@@ -83,6 +99,7 @@ export function TicketDrawer({ ticket, onClose }: Props) {
   const [showResolve, setShowResolve] = useState(false);
   const [busy, setBusy] = useState<'note' | 'hours' | 'resolve' | 'delete' | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [acceptedVersion, setAcceptedVersion] = useState(0);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const attachInput = useRef<HTMLInputElement>(null);
 
@@ -166,7 +183,7 @@ export function TicketDrawer({ ticket, onClose }: Props) {
   const isResolved = ticket.status === 'Resolved' || ticket.status === 'Closed';
 
   return (
-    <Drawer open={true} onClose={onClose} title={`#${ticket.ticketNumber} — ${ticket.subject}`} width="max-w-3xl">
+    <Drawer open={true} onClose={onClose} title={`#${ticket.ticketNumber} — ${ticket.subject}`} width="max-w-3xl" maximizeKey="concierge-ticket">
       <div className="space-y-6">
         {/* Header meta */}
         <div className="flex flex-wrap items-center gap-2 text-xs text-muted">
@@ -179,17 +196,30 @@ export function TicketDrawer({ ticket, onClose }: Props) {
             * should still show the field rather than hide it. Both dates sit in
             * one right-aligned group so the second does not wrap to its own row. */}
           <span className="ml-auto flex items-center gap-3">
+            <button type="button" className="text-primary hover:underline" onClick={() => setAllSections(true)}>Collapse all</button>
+            <button type="button" className="text-primary hover:underline" onClick={() => setAllSections(false)}>Expand all</button>
             <span>Created {fmt(ticket.createdTime)}</span>
             {isResolved && <span>Resolved {fmt(ticket.resolvedAt)}</span>}
           </span>
         </div>
 
+        {/* Two columns when the ticket is wide (maximized): the work on the left, the ticket's
+          * fields, progress, hours and resolution on the right. Narrow: the rail comes first. */}
+        <div className="@container">
+        <div className="space-y-6 @5xl:grid @5xl:grid-cols-[minmax(0,1fr)_340px] @5xl:grid-rows-[auto_1fr] @5xl:items-start @5xl:gap-6 @5xl:space-y-0">
+        <aside className="space-y-4 @5xl:col-start-2 @5xl:row-start-1">
         {/* Editable fields grid */}
-        <section className="grid grid-cols-2 gap-4">
+        <TicketSection id="details" title="Details" icon={<SlidersHorizontal size={14} />} windowTitle={`#${ticket.ticketNumber} · Details`}>
+        <section className="grid grid-cols-2 gap-4 @5xl:grid-cols-1">
           <Select label="Assignee" value={ticket.assigneeEmail ?? ''}
             placeholder="— unassigned —"
             options={users.map((u) => ({ value: u.email, label: u.fullName || u.email }))}
             onChange={(e) => updateTicket(ticket.id, { assigneeEmail: e.target.value || null })}
+          />
+          <Select label="Ticket type" value={ticket.ticketType ?? ''}
+            placeholder="— not set —"
+            options={hideCommercials ? TYPE_OPTIONS_FR : TYPE_OPTIONS}
+            onChange={(e) => updateTicket(ticket.id, { ticketType: (e.target.value || null) as TicketType | null })}
           />
           <Select label="Priority" value={ticket.priority ?? 'medium'}
             options={[
@@ -250,7 +280,7 @@ export function TicketDrawer({ ticket, onClose }: Props) {
             }}
             placeholder="e.g. 4"
           />
-          <div>
+          {!hideCommercials && <div>
             <Input label="Bill in" type="month"
               value={billingMonthDraft}
               onChange={(e) => {
@@ -264,31 +294,34 @@ export function TicketDrawer({ ticket, onClose }: Props) {
                 ? 'Counts toward this month on the Billing tab.'
                 : 'Empty — bills in the month it was raised.'}
             </p>
-          </div>
+          </div>}
         </section>
+        </TicketSection>
+
+        </aside>
+        <div className="min-w-0 space-y-6 @5xl:col-start-1 @5xl:row-span-2 @5xl:row-start-1">
+
 
         {(firstInbound || ticket.description) && (
-          <section>
-            <label className="text-xs font-medium text-muted uppercase tracking-wider">Description</label>
-            <div className="mt-1 rounded border border-line bg-surface-2/70 p-3 text-sm text-ink">
+          <TicketSection id="description" title="Description" icon={<FileText size={14} />} windowTitle={`#${ticket.ticketNumber} · Description`}>
+            <div className="rounded border border-line bg-surface-2/70 p-3 text-sm text-ink">
               <EmailBody
                 html={firstInbound?.bodyHtml ?? null}
                 text={firstInbound?.bodyText ?? ticket.description}
                 inlineAttachments={inlineFor(firstInbound?.id)}
               />
             </div>
-          </section>
+          </TicketSection>
         )}
 
         {/* Attachments — inline images render inside the body above, so only
           * the real files are listed here. The section always renders: the
           * upload control has to be reachable on a ticket with no files yet. */}
-        <section>
-          <label className="text-xs font-medium text-muted uppercase tracking-wider flex items-center gap-1">
-            <Paperclip size={12} /> Attachments{fileAttachments.length > 0 ? ` (${fileAttachments.length})` : ''}
-          </label>
+        <TicketSection id="attachments" title="Attachments" icon={<Paperclip size={14} />}
+          meta={fileAttachments.length > 0 ? `${fileAttachments.length} file${fileAttachments.length === 1 ? '' : 's'}` : undefined}
+          windowTitle={`#${ticket.ticketNumber} · Attachments`}>
           {fileAttachments.length > 0 && (
-            <ul className="mt-1 space-y-1">
+            <ul className="space-y-1">
               {fileAttachments.map((a) => (
                 <li key={a.id}>
                   <button
@@ -317,11 +350,40 @@ export function TicketDrawer({ ticket, onClose }: Props) {
             <span className="text-[11px] text-muted">Up to {MAX_ATTACHMENT_MB} MB per file.</span>
           </div>
           {uploadError && <div className="mt-1 text-xs text-red-600">{uploadError}</div>}
-        </section>
+        </TicketSection>
+
+        {/* ADLC Incident skill — diagnose the issue from the thread + attachments above */}
+        <TicketSection id="incident-analysis" title="ADLC Incident analysis" framed windowTitle={`#${ticket.ticketNumber} · ADLC Incident analysis`}>
+          <IncidentAnalysisPanel key={ticket.id} ticketId={ticket.id} ticketNumber={ticket.ticketNumber}
+          onAcceptedChange={() => setAcceptedVersion((v) => v + 1)} />
+        </TicketSection>
+
+        {/* Deep Dive Analysis — log in to the client's org and read it against the ticket */}
+        <TicketSection id="org-deep-dive" title="Deep Dive Analysis" framed windowTitle={`#${ticket.ticketNumber} · Deep Dive Analysis`}>
+          <OrgDeepDivePanel key={`org-${ticket.id}`} ticketId={ticket.id} ticketNumber={ticket.ticketNumber}
+          accountName={ticket.account ?? ''} />
+        </TicketSection>
+
+        {/* Deep Dive from code — the ADLC engine reads the client's code through BA and architect gates */}
+        <TicketSection id="code-deep-dive" title="Deep Dive from code" framed windowTitle={`#${ticket.ticketNumber} · Deep Dive from code`}>
+          <CodeDeepDivePanel key={`code-${ticket.id}`} ticketId={ticket.id} ticketNumber={ticket.ticketNumber}
+          accountName={ticket.account ?? ''} attachments={fileAttachments} />
+        </TicketSection>
+
+        {/* Review fix — staged checklist: AI proposes, the reviewer decides, ends in a design document + KB entry */}
+        <TicketSection id="review-checklist" title="Review fix" framed windowTitle={`#${ticket.ticketNumber} · Review fix`}>
+          <ReviewChecklistPanel key={`review-${ticket.id}`} ticketId={ticket.id} ticketNumber={ticket.ticketNumber} />
+        </TicketSection>
+
+        {/* ADLC Incident Review — independent review of a written fix, against the accepted diagnosis */}
+        <TicketSection id="fix-review" title="Independent code review" framed windowTitle={`#${ticket.ticketNumber} · Independent code review`}>
+          <FixReviewPanel key={`fix-${ticket.id}`} ticketId={ticket.id} ticketNumber={ticket.ticketNumber}
+          attachments={fileAttachments} acceptedVersion={acceptedVersion} />
+        </TicketSection>
 
         {/* Resolution — free-text write-up, editable on any ticket and committed on blur */}
-        <section>
-          <Textarea label="Resolution" rows={4} value={resolutionEdit}
+        <TicketSection id="resolution" title="Resolution" icon={<CheckCircle2 size={14} />} windowTitle={`#${ticket.ticketNumber} · Resolution`}>
+          <Textarea rows={4} value={resolutionEdit}
             onChange={(e) => setResolutionEdit(e.target.value)}
             onBlur={() => {
               const next = resolutionEdit.trim() === '' ? null : resolutionEdit;
@@ -329,47 +391,13 @@ export function TicketDrawer({ ticket, onClose }: Props) {
             }}
             placeholder="Summary of how this ticket was resolved."
           />
-        </section>
+        </TicketSection>
 
-        {/* Time tracker */}
-        <section className="rounded-lg border border-line bg-surface p-4">
-          <div className="flex items-center justify-between mb-3">
-            <div className="flex items-center gap-2 text-sm font-semibold text-ink/80">
-              <Clock size={16} /> Hours logged
-              <span className="ml-2 font-normal text-muted">total {ticket.hoursLogged.toFixed(1)}h</span>
-            </div>
-          </div>
-          <div className="grid grid-cols-[80px_1fr_auto] gap-2 items-end">
-            <Input label="Hours" type="number" step="0.25" min="0" value={hoursInput} onChange={(e) => setHoursInput(e.target.value)} placeholder="1.5" />
-            <Input label="Notes" value={hoursNotes} onChange={(e) => setHoursNotes(e.target.value)} placeholder="What did you work on?" />
-            <Button
-              disabled={busy === 'hours' || !hoursInput}
-              onClick={async () => {
-                const h = Number(hoursInput);
-                if (!Number.isFinite(h) || h <= 0) return;
-                setBusy('hours');
-                await logHours(ticket.id, h, hoursNotes, currentUser?.email ?? 'unknown');
-                setHoursInput(''); setHoursNotes('');
-                setBusy(null);
-              }}
-            >Log</Button>
-          </div>
-          {entries.length > 0 && (
-            <ul className="mt-3 space-y-1 text-xs text-muted max-h-40 overflow-auto">
-              {entries.map((e) => (
-                <li key={e.id} className="flex gap-2">
-                  <span className="font-mono w-14">{e.hours.toFixed(2)}h</span>
-                  <span className="flex-1 truncate">{e.notes || <em className="text-muted/70">no notes</em>}</span>
-                  <span className="text-muted/70">{e.userEmail} · {fmt(e.loggedAt)}</span>
-                </li>
-              ))}
-            </ul>
-          )}
-        </section>
 
         {/* Timeline */}
-        <section>
-          <div className="text-sm font-semibold text-ink/80 mb-2">Timeline</div>
+        <TicketSection id="timeline" title="Timeline" icon={<MessagesSquare size={14} />}
+          meta={messages.length ? `${messages.length} message${messages.length === 1 ? '' : 's'}` : undefined}
+          windowTitle={`#${ticket.ticketNumber} · Timeline`}>
           {messages.length === 0 ? (
             <div className="text-xs text-muted italic">No messages yet.</div>
           ) : (
@@ -409,13 +437,18 @@ export function TicketDrawer({ ticket, onClose }: Props) {
               })}
             </ul>
           )}
-        </section>
+        </TicketSection>
+
+        {/* Audit trail — everything done on the ticket, by a person, an AI agent, the client or the system */}
+        <TicketSection id="audit-trail" title="Audit trail" icon={<History size={14} />}
+          windowTitle={`#${ticket.ticketNumber} · Audit trail`}>
+          <AuditTrail key={`audit-${ticket.id}`} ticketId={ticket.id} ticketNumber={ticket.ticketNumber} />
+        </TicketSection>
 
         {/* Internal note composer */}
-        <section className="rounded-lg border border-amber-200 bg-amber-50/40 p-4">
-          <div className="text-sm font-semibold text-amber-800 mb-2 flex items-center gap-2">
-            <StickyNote size={14} /> Add internal note
-          </div>
+        <TicketSection id="internal-note" title="Add internal note" icon={<StickyNote size={14} className="text-amber-700" />}
+          windowTitle={`#${ticket.ticketNumber} · Internal note`}>
+        <div className="rounded-lg border border-amber-200 bg-amber-50/40 p-4">
           <Textarea rows={3} value={notesDraft} onChange={(e) => setNotesDraft(e.target.value)} placeholder="Not visible to the client." />
           <div className="flex justify-end mt-2">
             <Button
@@ -429,10 +462,47 @@ export function TicketDrawer({ ticket, onClose }: Props) {
               }}
             >Post note</Button>
           </div>
-        </section>
+        </div>
+        </TicketSection>
+
+        </div>
+        <aside className="space-y-4 @5xl:col-start-2 @5xl:row-start-2">
+        <IncidentProgress ticketId={ticket.id} status={ticket.status} />
+        {/* Time tracker */}
+        <TicketSection id="hours" title="Hours logged" icon={<Clock size={14} />} meta={`total ${ticket.hoursLogged.toFixed(1)}h`}
+          windowTitle={`#${ticket.ticketNumber} · Hours logged`}>
+        <div className="rounded-lg border border-line bg-surface p-4">
+          <div className="grid grid-cols-[80px_1fr_auto] gap-2 items-end">
+            <Input label="Hours" type="number" step="0.25" min="0" value={hoursInput} onChange={(e) => setHoursInput(e.target.value)} placeholder="1.5" />
+            <Input label="Notes" value={hoursNotes} onChange={(e) => setHoursNotes(e.target.value)} placeholder="What did you work on?" />
+            <Button
+              disabled={busy === 'hours' || !hoursInput}
+              onClick={async () => {
+                const h = Number(hoursInput);
+                if (!Number.isFinite(h) || h <= 0) return;
+                setBusy('hours');
+                await logHours(ticket.id, h, hoursNotes, currentUser?.email ?? 'unknown');
+                setHoursInput(''); setHoursNotes('');
+                setBusy(null);
+              }}
+            >Log</Button>
+          </div>
+          {entries.length > 0 && (
+            <ul className="mt-3 space-y-1 text-xs text-muted max-h-40 overflow-auto">
+              {entries.map((e) => (
+                <li key={e.id} className="flex gap-2">
+                  <span className="font-mono w-14">{e.hours.toFixed(2)}h</span>
+                  <span className="flex-1 truncate">{e.notes || <em className="text-muted/70">no notes</em>}</span>
+                  <span className="text-muted/70">{e.userEmail} · {fmt(e.loggedAt)}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+        </TicketSection>
 
         {/* Resolve / reopen */}
-        <section className="pt-2 border-t border-line">
+        <section id="ts-resolve" className="rounded-lg border border-line bg-surface p-4">
           {isResolved ? (
             <div className="flex items-center justify-between">
               <div className="text-sm text-emerald-700">
@@ -493,6 +563,17 @@ export function TicketDrawer({ ticket, onClose }: Props) {
             </button>
           </div>
         </section>
+
+        </aside>
+        </div>
+        </div>
+        {/* Quick actions stay at the bottom of the ticket while you scroll */}
+        <div className="sticky bottom-0 z-10 -mx-1 flex flex-wrap items-center gap-2 border-t border-line bg-surface/95 px-1 py-3 backdrop-blur">
+          <Button size="sm" variant="secondary" onClick={() => openSection('internal-note')}><StickyNote size={13} /> Internal note</Button>
+          <Button size="sm" variant="secondary" onClick={() => openSection('hours')}><Clock size={13} /> Log hours</Button>
+          <Button size="sm" variant="secondary" onClick={() => openSection('audit-trail')}><History size={13} /> Audit trail</Button>
+          {!isResolved && <Button size="sm" className="ml-auto" onClick={() => { setShowResolve(true); document.getElementById('ts-resolve')?.scrollIntoView({ behavior: 'smooth', block: 'center' }); }}><Check size={13} /> Resolve</Button>}
+        </div>
       </div>
     </Drawer>
   );

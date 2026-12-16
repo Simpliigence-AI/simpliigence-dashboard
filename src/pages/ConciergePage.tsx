@@ -11,10 +11,11 @@
  *      feature, ranked by upsell revenue potential.
  *   4. Billing  — monthly billing history per account with sparkline trend.
  */
+import { useIsPartner } from '../lib/partner';
 import { ConciergeWeeklyTab } from './concierge/ConciergeWeeklyTab';
 import { useCallback, useEffect, useRef, useState, useMemo } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import type { InputHTMLAttributes, SelectHTMLAttributes, TextareaHTMLAttributes, JSX } from 'react';
+import type { InputHTMLAttributes, SelectHTMLAttributes, TextareaHTMLAttributes } from 'react';
 import { useConciergeStore } from '../store/useConciergeStore';
 import type { ConciergeTicket } from '../store/useConciergeStore';
 import { useConciergeAccountsStore } from '../store/useConciergeAccountsStore';
@@ -32,6 +33,10 @@ import { ConciergeHomeTab } from './concierge/ConciergeHomeTab';
 import { CaseStudyScorecard } from './concierge/CaseStudyScorecard';
 import { NewTicketModal } from './concierge/NewTicketModal';
 import { TicketDrawer } from './concierge/TicketDrawer';
+import { TicketsBoard } from './concierge/TicketsBoard';
+import { ConciergeNav } from './concierge/ConciergeNav';
+import { AccountsTable } from './concierge/AccountsTable';
+import { useAuthStore } from '../store/useAuthStore';
 import type {
   ConciergeAccount,
   ConciergeFeature,
@@ -49,9 +54,9 @@ import {
   STANDARD_FEATURE_CATALOG,
 } from '../types/concierge';
 import { isTicketOpen, isTicketStatus } from '../lib/ticketStatus';
-import { PageHeader } from '../components/shared/PageHeader';
 import { exportRowsToCsv, csvDateStamp } from '../lib/exportCsv';
 import type { CsvColumn } from '../lib/exportCsv';
+import { ticketBillMonthKey } from './concierge/billMonth';
 import { Card, StatCard, Badge, Button, EmptyState, Drawer } from '../components/ui';
 
 /* Native form controls — the shared Input/Select/Textarea wrappers add labels
@@ -67,20 +72,15 @@ const Select = ({ className = '', children, ...p }: BaseSelectProps) => (
 const Textarea = ({ className = '', ...p }: BaseTextareaProps) => <textarea className={`${INPUT_CLS} ${className}`} {...p} />;
 import {
   Search,
-  ChevronDown,
-  ChevronRight,
   Headset,
   AlertTriangle,
-  Clock,
   ExternalLink,
   DollarSign,
   TrendingUp,
   Sparkles,
   Plus,
   X,
-  LayoutGrid, Home,
   Ticket,
-  Package,
   Receipt,
   Building2,
   Cpu,
@@ -89,9 +89,8 @@ import {
   RefreshCw,
   Mail,
   ShieldOff,
-  BookOpen,
-  ClipboardCheck,
   Download,
+    MoreHorizontal,
 } from 'lucide-react';
 
 /** Human-readable "last synced" chip. Handles null (never synced) + shows
@@ -112,19 +111,10 @@ function formatFreshness(iso: string | null): string {
 
 /* ── Helpers ───────────────────────────────────── */
 
-function fmtDate(iso: string | null): string {
-  if (!iso) return '—';
-  return new Date(iso).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
-}
 function ticketStatusVariant(status: string): 'danger' | 'warning' {
   // Per-status colour, not the open/closed bucket — the badge shows the literal
   // status text, so On Hold must stay amber. Normalised so Zoho's 'OPEN' matches.
   return isTicketStatus(status, 'Open') ? 'danger' : 'warning';
-}
-function priorityVariant(priority: string | null): 'danger' | 'warning' | 'neutral' {
-  if (priority === 'High') return 'danger';
-  if (priority === 'Medium') return 'warning';
-  return 'neutral';
 }
 function fmtUSD(n: number | null | undefined, opts?: { compact?: boolean }): string {
   if (n == null) return '—';
@@ -244,20 +234,6 @@ function readViewMirror(): { tab?: string; ticket?: string } {
 /* ── Ticket group card (preserved from old page) ── */
 
 /** Est. hours cell: the admin-set estimate, e.g. "5h"; em-dash when unset. */
-function fmtTicketEstimate(t: ConciergeTicket): string {
-  return t.estimatedHours != null && Number.isFinite(t.estimatedHours)
-    ? `${t.estimatedHours}h` : '—';
-}
-
-/** "Bill in" month as YYYY-MM: the ticket's billing month, or — when unset —
- *  the month it was raised (same rule the EOM billing report uses). */
-function ticketBillMonthKey(t: ConciergeTicket): string | null {
-  if (t.billingMonth) return t.billingMonth;
-  if (!t.createdTime) return null;
-  const d = new Date(t.createdTime);
-  if (Number.isNaN(d.getTime())) return null;
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-}
 
 /** Columns for "Export CSV" on the selected-tickets bar (shared with Finance).
  *  Hours and dates only — no rates or amounts. */
@@ -285,126 +261,6 @@ interface ClientGroup {
 /** Header checkbox for one group: checked when all of its tickets are
  *  selected, indeterminate when only some are. `indeterminate` is a DOM
  *  property, not an attribute, so it has to be set through a ref. */
-function GroupCheckbox({ checked, indeterminate, onChange, label }: {
-  checked: boolean; indeterminate: boolean; onChange: (next: boolean) => void; label: string;
-}) {
-  const ref = useRef<HTMLInputElement>(null);
-  useEffect(() => {
-    if (ref.current) ref.current.indeterminate = indeterminate && !checked;
-  }, [indeterminate, checked]);
-  return (
-    <input
-      ref={ref}
-      type="checkbox"
-      checked={checked}
-      onChange={(e) => onChange(e.target.checked)}
-      className="h-3.5 w-3.5 rounded border-line accent-primary cursor-pointer align-middle"
-      aria-label={label}
-    />
-  );
-}
-
-interface ClientGroupCardProps {
-  group: ClientGroup;
-  onTicketClick: (id: string) => void;
-  selected: ReadonlySet<string>;
-  onToggleTicket: (id: string, next: boolean) => void;
-  onToggleGroup: (ids: string[], next: boolean) => void;
-}
-
-function ClientGroupCard({ group, onTicketClick, selected, onToggleTicket, onToggleGroup }: ClientGroupCardProps) {
-  const [expanded, setExpanded] = useState(group.openCount > 0);
-  const ids = group.tickets.map((t) => t.id);
-  const selectedHere = ids.filter((id) => selected.has(id)).length;
-  return (
-    <div className="bg-surface rounded-xl border border-line shadow-sm">
-      <button
-        type="button"
-        onClick={() => setExpanded(!expanded)}
-        className="w-full flex items-center justify-between px-6 py-4 text-left hover:bg-surface-2/70 transition-colors rounded-xl"
-      >
-        <div className="flex items-center gap-3">
-          {expanded ? <ChevronDown size={18} className="text-muted/70" /> : <ChevronRight size={18} className="text-muted/70" />}
-          <h3 className="text-sm font-semibold text-ink">{group.account}</h3>
-          <Badge variant="neutral">{group.tickets.length} ticket{group.tickets.length !== 1 ? 's' : ''}</Badge>
-          {selectedHere > 0 && <Badge variant="info">{selectedHere} selected</Badge>}
-        </div>
-        <div className="flex items-center gap-2">
-          {group.openCount > 0 && <Badge variant="danger">{group.openCount} Open</Badge>}
-          {group.onHoldCount > 0 && <Badge variant="warning">{group.onHoldCount} On Hold</Badge>}
-        </div>
-      </button>
-      {expanded && (
-        <div className="px-6 pb-4 overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="border-b border-line/60">
-                <th className="py-2 pr-3 w-8">
-                  <GroupCheckbox
-                    checked={selectedHere > 0 && selectedHere === ids.length}
-                    indeterminate={selectedHere > 0}
-                    onChange={(next) => onToggleGroup(ids, next)}
-                    label={`Select all ${group.account} tickets`}
-                  />
-                </th>
-                <th className="text-left py-2 pr-4 text-xs font-medium text-muted uppercase">#</th>
-                <th className="text-left py-2 pr-4 text-xs font-medium text-muted uppercase">Subject</th>
-                <th className="text-left py-2 pr-4 text-xs font-medium text-muted uppercase">Status</th>
-                <th className="text-left py-2 pr-4 text-xs font-medium text-muted uppercase">Priority</th>
-                <th className="text-left py-2 pr-4 text-xs font-medium text-muted uppercase">Assignee</th>
-                <th className="text-left py-2 pr-4 text-xs font-medium text-muted uppercase">Est. hours</th>
-                <th className="text-left py-2 pr-4 text-xs font-medium text-muted uppercase">Bill in</th>
-                <th className="text-left py-2 pr-4 text-xs font-medium text-muted uppercase">Created</th>
-                <th className="text-left py-2 text-xs font-medium text-muted uppercase">Resolved</th>
-              </tr>
-            </thead>
-            <tbody>
-              {group.tickets.map((t) => (
-                <tr
-                  key={t.id}
-                  onClick={() => onTicketClick(t.id)}
-                  className={`border-b border-line/40 last:border-0 cursor-pointer hover:bg-surface-2/70 ${
-                    selected.has(t.id) ? 'bg-primary/5' : ''}`}
-                >
-                  {/* Stop propagation, or ticking the box also opens the drawer. */}
-                  <td className="py-2.5 pr-3 w-8" onClick={(e) => e.stopPropagation()}>
-                    <input
-                      type="checkbox"
-                      checked={selected.has(t.id)}
-                      onChange={(e) => onToggleTicket(t.id, e.target.checked)}
-                      className="h-3.5 w-3.5 rounded border-line accent-primary cursor-pointer align-middle"
-                      aria-label={`Select ticket ${t.ticketNumber}`}
-                    />
-                  </td>
-                  <td className="py-2.5 pr-4 text-muted font-mono text-xs">{t.ticketNumber}</td>
-                  <td className="py-2.5 pr-4 max-w-xs">
-                    <div className="text-primary inline-flex items-center gap-1">
-                      <span className="truncate">{t.subject}</span>
-                      {t.webUrl && <ExternalLink size={12} className="flex-shrink-0 opacity-60" />}
-                    </div>
-                  </td>
-                  <td className="py-2.5 pr-4"><Badge variant={ticketStatusVariant(t.status)}>{t.status}</Badge></td>
-                  <td className="py-2.5 pr-4"><Badge variant={priorityVariant(t.priority)}>{t.priority ?? 'None'}</Badge></td>
-                  <td className="py-2.5 pr-4 text-xs text-muted truncate max-w-[10rem]">{t.assigneeEmail ?? <span className="text-muted/70">Unassigned</span>}</td>
-                  <td className="py-2.5 pr-4 text-muted whitespace-nowrap tabular-nums">{fmtTicketEstimate(t)}</td>
-                  <td
-                    className={`py-2.5 pr-4 whitespace-nowrap ${t.billingMonth ? 'text-ink/80' : 'text-muted/70'}`}
-                    title={t.billingMonth ? 'Billing month set on the ticket' : 'No billing month set — billed in the month it was raised'}
-                  >
-                    {(() => { const m = ticketBillMonthKey(t); return m ? monthLabel(m) : '—'; })()}
-                  </td>
-                  <td className="py-2.5 pr-4 whitespace-nowrap text-muted">{fmtDate(t.createdTime)}</td>
-                  <td className="py-2.5 whitespace-nowrap text-muted">{fmtDate(t.resolvedAt)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-    </div>
-  );
-}
-
 /* ── Account card (Overview tab) ────────────────── */
 
 interface AccountCardProps {
@@ -416,6 +272,7 @@ interface AccountCardProps {
 }
 
 function AccountCard({ account, features, openTickets, monthAmount, onOpen }: AccountCardProps) {
+  const hideCommercials = useIsPartner();
   const total = features.length;
   const implemented = features.filter((f) => f.status === 'implemented').length;
   const inProgress = features.filter((f) => f.status === 'in_progress').length;
@@ -448,7 +305,7 @@ function AccountCard({ account, features, openTickets, monthAmount, onOpen }: Ac
               <div className="text-xs text-muted truncate">{account.industry}</div>
             )}
             <div className="flex flex-wrap gap-1.5 mt-1">
-              <Badge variant="neutral" className={billing.cls}>{billing.label}</Badge>
+              {!hideCommercials && <Badge variant="neutral" className={billing.cls}>{billing.label}</Badge>}
               {dormant ? (
                 <Badge variant="danger" className="bg-rose-200 text-rose-900">Dormant — Re-engage</Badge>
               ) : (
@@ -457,10 +314,12 @@ function AccountCard({ account, features, openTickets, monthAmount, onOpen }: Ac
             </div>
           </div>
         </div>
-        <div className="text-right flex-shrink-0">
-          <div className="text-xs text-muted">Monthly</div>
-          <div className="text-sm font-semibold text-ink">{fmtUSD(account.monthlyRate, { compact: true })}</div>
-        </div>
+        {!hideCommercials && (
+          <div className="text-right flex-shrink-0">
+            <div className="text-xs text-muted">Monthly</div>
+            <div className="text-sm font-semibold text-ink">{fmtUSD(account.monthlyRate, { compact: true })}</div>
+          </div>
+        )}
       </div>
 
       {/* Feature heat bar */}
@@ -533,6 +392,7 @@ function AccountDrawer({
   onClose: () => void;
 }) {
   const store = useConciergeAccountsStore();
+  const hideCommercials = useIsPartner();
   const featureCatalog = useFeatureCatalogStore((s) => s.entries);
   const [drawerTab, setDrawerTab] = useState<'overview' | 'documents' | 'meetings' | 'profile' | 'opportunities'>('overview');
   const [newFeatureName, setNewFeatureName] = useState('');
@@ -692,7 +552,7 @@ function AccountDrawer({
 
         {/* Contract + status */}
         <section className="grid grid-cols-2 gap-4">
-          <div>
+          {!hideCommercials && <div>
             <label className="text-xs font-medium text-muted uppercase tracking-wider">Billing Model</label>
             <Select
               value={account.billingModel}
@@ -703,7 +563,7 @@ function AccountDrawer({
                 <option key={k} value={k}>{v.label}</option>
               ))}
             </Select>
-          </div>
+          </div>}
           <div>
             <label className="text-xs font-medium text-muted uppercase tracking-wider">Health</label>
             <Select
@@ -716,7 +576,7 @@ function AccountDrawer({
               ))}
             </Select>
           </div>
-          <div>
+          {!hideCommercials && <div>
             <label className="text-xs font-medium text-muted uppercase tracking-wider">Monthly Rate (USD)</label>
             <Input
               type="number"
@@ -725,7 +585,7 @@ function AccountDrawer({
               placeholder="e.g. 5000"
               className="mt-1"
             />
-          </div>
+          </div>}
           <div>
             <label className="text-xs font-medium text-muted uppercase tracking-wider">Owner Email</label>
             <Input
@@ -902,8 +762,8 @@ function AccountDrawer({
           </section>
         )}
 
-        {/* Billing history */}
-        <section>
+        {/* Billing history (never shown to partners) */}
+        {!hideCommercials && <section>
           <div className="flex items-center justify-between mb-2">
             <h3 className="text-sm font-semibold text-ink flex items-center gap-2">
               <Receipt size={16} /> Billing History ({billing.length})
@@ -950,7 +810,7 @@ function AccountDrawer({
           ) : (
             <p className="text-sm text-muted italic">No billing entries yet.</p>
           )}
-        </section>
+        </section>}
 
         {/* Danger zone */}
         <section className="pt-4 border-t border-line/60">
@@ -1113,7 +973,9 @@ export default function ConciergePage() {
 
   const [searchParams, setSearchParams] = useSearchParams();
   const tabParam = searchParams.get('tab');
-  const tab: Tab = isTab(tabParam) ? tabParam : DEFAULT_TAB;
+  const isPartner = useIsPartner();
+  // Partners (FDF) get a single "Tickets" view: the ticket list only.
+  const tab: Tab = isPartner ? 'tickets' : isTab(tabParam) ? tabParam : DEFAULT_TAB;
   const openTicketId = searchParams.get('ticket');
 
   /** Opening/closing a ticket pushes, so Back closes the drawer. */
@@ -1161,6 +1023,7 @@ export default function ConciergePage() {
   }, [tab, openTicketId]);
 
   const [showNewTicket, setShowNewTicket] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
   const [showIgnoredSenders, setShowIgnoredSenders] = useState(false);
   const [graphSetupBusy, setGraphSetupBusy] = useState(false);
   const [graphMsg, setGraphMsg] = useState<string | null>(null);
@@ -1205,11 +1068,19 @@ export default function ConciergePage() {
   // stripped this down for role='employee'; product decision was to give
   // everyone the full surface so they can work tickets end-to-end.)
   const employeeMode = false;
+  const myEmail = (useAuthStore((st) => st.currentUser)?.email ?? '').toLowerCase();
   const [includeDormantInCoverage, setIncludeDormantInCoverage] = useState(false);
   const [openAccountId, setOpenAccountId] = useState<string | null>(null);
   const [showNewAccount, setShowNewAccount] = useState(false);
   const [seedName, setSeedName] = useState<string | undefined>(undefined);
   const [search, setSearch] = useState('');
+  const [accountsView, setAccountsViewState] = useState<'table' | 'cards'>(() => {
+    try { return window.localStorage.getItem('concierge-accounts-view') === 'cards' ? 'cards' : 'table'; } catch { return 'table'; }
+  });
+  const setAccountsView = (v: 'table' | 'cards') => {
+    setAccountsViewState(v);
+    try { window.localStorage.setItem('concierge-accounts-view', v); } catch { /* ignore */ }
+  };
   const conciergeStore = useConciergeAccountsStore();
 
   /* Bulk ticket selection (Tickets tab). Held here rather than per group card
@@ -1459,87 +1330,102 @@ export default function ConciergePage() {
 
   return (
     <div>
-      <PageHeader
-        eyebrow="Managed services"
-        tone="violet"
-        title="Concierge"
-        subtitle="360° view of managed-services accounts — contracts, functionality, tickets, billing"
-        action={
-          <div className="flex items-center gap-3 flex-wrap justify-end">
-            <div className="flex items-center gap-1.5 text-xs">
-              <Clock size={14} className={lastSyncOk ? 'text-muted/70' : 'text-red-500'} />
-              <span className={lastSyncOk ? 'text-muted' : 'text-red-600'}>
-                {formatFreshness(lastSynced)}
-              </span>
-              {!lastSyncOk && lastSyncError && (
-                <span
-                  className="text-red-500 cursor-help underline decoration-dotted"
-                  title={`${lastSyncError} — the list below is the last data that loaded successfully.`}
-                >(stale)</span>
-              )}
-            </div>
-            <button
-              type="button"
-              onClick={handleRefresh}
-              disabled={refreshing}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md border border-line bg-surface hover:bg-surface-2/70 disabled:opacity-50"
-              title="Pull the latest open/on-hold/escalated tickets from Zoho Desk"
-            >
-              {refreshing
-                ? <Loader2 size={12} className="animate-spin" />
-                : <RefreshCw size={12} />}
-              {refreshing ? 'Refreshing…' : 'Refresh tickets'}
-            </button>
-            {refreshMsg && (
-              <span className="text-[11px] text-muted italic">{refreshMsg}</span>
+      {/* Compact header: title, the two everyday actions, the rest in a menu. */}
+      <header className="mb-5 flex flex-wrap items-center gap-3">
+        <div className="min-w-0 mr-auto">
+          <h1 className="text-2xl font-bold tracking-tight text-ink">{isPartner ? 'Tickets' : 'Concierge'}</h1>
+          <p className="text-sm text-muted">{isPartner ? 'Tickets FDF (incidents, changements, bugs) : analyse, correction et suivi' : 'Managed-services accounts, tickets and billing'}</p>
+        </div>
+        {activeGraphSub && (
+          <span
+            className="hidden sm:inline-flex items-center gap-1.5 text-xs text-muted"
+            title={`Watching ${activeGraphSub.resource} — renews before ${new Date(activeGraphSub.expiresAt).toLocaleString()}`}
+          >
+            <span className="h-2 w-2 rounded-full bg-emerald-500" /> Email to tickets on
+          </span>
+        )}
+        <Button variant="secondary" onClick={() => setShowNewTicket(true)}>
+          <Plus size={14} /> {isPartner ? 'Nouveau ticket' : 'New ticket'}
+        </Button>
+        {!employeeMode && !isPartner && (
+          <Button onClick={() => { setSeedName(undefined); setShowNewAccount(true); }}>
+            <Plus size={14} /> New account
+          </Button>
+        )}
+        {!isPartner && <div className="relative">
+          <button
+            type="button"
+            onClick={() => setMoreOpen((v) => !v)}
+            aria-haspopup="menu"
+            aria-expanded={moreOpen}
+            aria-label="More actions"
+            className="relative inline-flex h-10 w-10 items-center justify-center rounded-lg border border-line bg-surface text-muted hover:bg-surface-2 hover:text-ink"
+          >
+            <MoreHorizontal size={18} />
+            {(!activeGraphSub || (!lastSyncOk && lastSynced)) && (
+              <span className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-amber-500" aria-hidden="true" />
             )}
-            {activeGraphSub ? (
-              <span
-                className="inline-flex items-center gap-1.5 px-2 py-1 text-[11px] font-medium rounded border border-emerald-200 bg-emerald-50 text-emerald-700"
-                title={`Watching ${activeGraphSub.resource} — renews before ${new Date(activeGraphSub.expiresAt).toLocaleString()}`}
-              >
-                <Mail size={11} /> Email → tickets active
-              </span>
-            ) : (
-              <button
-                type="button"
-                onClick={handleGraphSetup}
-                disabled={graphSetupBusy}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md border border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100 disabled:opacity-50"
-                title="Set up Microsoft Graph subscription to auto-create tickets from sfconsulting@simpliigence.com"
-              >
-                {graphSetupBusy ? <Loader2 size={12} className="animate-spin" /> : <Mail size={12} />}
-                {graphSetupBusy ? 'Setting up…' : 'Enable email → tickets'}
-              </button>
-            )}
-            {graphMsg && <span className="text-[11px] text-muted italic">{graphMsg}</span>}
-            {!employeeMode && (
-              <button
-                type="button"
-                onClick={() => setShowIgnoredSenders(true)}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-md border border-line text-muted hover:border-rose-300 hover:text-rose-700 bg-surface"
-                title="Manage ignored email senders — noise blocklist for auto-ticket creation"
-              >
-                <ShieldOff size={12} /> Ignored senders
-              </button>
-            )}
-            <Button variant="secondary" onClick={() => setShowNewTicket(true)}>
-              <Plus size={14} /> New ticket
-            </Button>
-            {!employeeMode && (
-              <Button onClick={() => { setSeedName(undefined); setShowNewAccount(true); }}>
-                <Plus size={14} /> New account
-              </Button>
-            )}
-          </div>
-        }
-      />
+          </button>
+          {moreOpen && (
+            <>
+              <div className="fixed inset-0 z-20" onClick={() => setMoreOpen(false)} aria-hidden="true" />
+              <div role="menu" className="absolute right-0 z-30 mt-2 w-72 rounded-xl border border-line bg-surface p-1.5 shadow-xl">
+                <button
+                  type="button" role="menuitem"
+                  onClick={() => { void handleRefresh(); }}
+                  disabled={refreshing}
+                  className="flex w-full items-start gap-2.5 rounded-lg px-3 py-2 text-left text-sm hover:bg-surface-2 disabled:opacity-50"
+                >
+                  {refreshing ? <Loader2 size={15} className="mt-0.5 animate-spin" /> : <RefreshCw size={15} className="mt-0.5 text-muted" />}
+                  <span>
+                    <span className="block font-medium text-ink">{refreshing ? 'Refreshing…' : 'Refresh tickets'}</span>
+                    <span className={`block text-xs ${!lastSyncOk && lastSynced ? 'text-red-600' : 'text-muted'}`}>
+                      {lastSynced ? formatFreshness(lastSynced) : 'Pulls the latest open, on-hold and escalated tickets'}
+                      {!lastSyncOk && lastSyncError && lastSynced ? ' (the list shows the last data that loaded)' : ''}
+                    </span>
+                    {refreshMsg && <span className="block text-xs italic text-muted">{refreshMsg}</span>}
+                  </span>
+                </button>
+                {!activeGraphSub && (
+                  <button
+                    type="button" role="menuitem"
+                    onClick={() => { void handleGraphSetup(); }}
+                    disabled={graphSetupBusy}
+                    className="flex w-full items-start gap-2.5 rounded-lg px-3 py-2 text-left text-sm hover:bg-surface-2 disabled:opacity-50"
+                  >
+                    {graphSetupBusy ? <Loader2 size={15} className="mt-0.5 animate-spin" /> : <Mail size={15} className="mt-0.5 text-amber-600" />}
+                    <span>
+                      <span className="block font-medium text-ink">{graphSetupBusy ? 'Setting up…' : 'Turn on email to tickets'}</span>
+                      <span className="block text-xs text-muted">Creates tickets from sfconsulting@simpliigence.com</span>
+                      {graphMsg && <span className="block text-xs italic text-muted">{graphMsg}</span>}
+                    </span>
+                  </button>
+                )}
+                {!employeeMode && (
+                  <button
+                    type="button" role="menuitem"
+                    onClick={() => { setMoreOpen(false); setShowIgnoredSenders(true); }}
+                    className="flex w-full items-start gap-2.5 rounded-lg px-3 py-2 text-left text-sm hover:bg-surface-2"
+                  >
+                    <ShieldOff size={15} className="mt-0.5 text-muted" />
+                    <span>
+                      <span className="block font-medium text-ink">Ignored senders</span>
+                      <span className="block text-xs text-muted">Emails that never become tickets</span>
+                    </span>
+                  </button>
+                )}
+              </div>
+            </>
+          )}
+        </div>}
+      </header>
 
       {/* AI query bar — hidden for employees (tickets-only view). */}
-      {!employeeMode && <ConciergeAskAI />}
+      {/* Ask AI reads across every account, so partners don't get it. */}
+      {!employeeMode && !isPartner && (tab === 'home' || tab === 'overview') && <ConciergeAskAI />}
 
-      {/* Stat cards — hidden for employees. */}
-      {!employeeMode && (
+      {/* Stat cards — Accounts only; Home has its own row of numbers. */}
+      {!employeeMode && tab === 'overview' && (
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4 mb-6">
         <StatCard label="Accounts" value={stats.accountCount} icon={<Building2 size={20} />} />
         <StatCard label="MRR" value={fmtUSD(stats.mrr, { compact: true })} subtitle="Active retainers" icon={<DollarSign size={20} />} />
@@ -1550,33 +1436,15 @@ export default function ConciergePage() {
       </div>
       )}
 
-      {/* Tab bar — employees only see the Tickets tab. */}
-      <div className="flex flex-wrap gap-1 bg-surface border border-line rounded-lg p-1 mb-6 w-fit">
-        {(([
-          { key: 'home',     label: 'Home',     icon: <Home size={14} /> },
-          { key: 'weekly',   label: 'Weekly',   icon: <ClipboardCheck size={14} /> },
-          { key: 'overview', label: 'Overview', icon: <LayoutGrid size={14} /> },
-          { key: 'tickets',  label: 'Tickets',  icon: <Ticket size={14} /> },
-          { key: 'backlog',  label: 'Feature Coverage', icon: <Package size={14} /> },
-          { key: 'billing',  label: 'Billing',  icon: <Receipt size={14} /> },
-          { key: 'catalog',  label: 'Feature Catalog', icon: <Sparkles size={14} /> },
-          { key: 'cases',    label: 'Case Studies', icon: <BookOpen size={14} /> },
-        ] as Array<{ key: Tab; label: string; icon: JSX.Element }>)
-          .filter((t) => !employeeMode || t.key === 'tickets')
-        ).map((t) => (
-          <button
-            key={t.key}
-            type="button"
-            onClick={() => setTab(t.key)}
-            className={`px-3 py-1.5 rounded-md text-sm font-medium transition-colors inline-flex items-center gap-1.5 ${
-              tab === t.key ? 'bg-primary text-white' : 'text-muted hover:bg-surface-2'
-            }`}
-          >
-            {t.icon} {t.label}
-          </button>
-        ))}
-      </div>
-
+      {/* Concierge navigation: a side menu on wide screens, a scrolling row on narrow ones. */}
+      <div className="lg:flex lg:items-start lg:gap-6">
+      {!isPartner && <ConciergeNav
+        tab={tab}
+        onTab={setTab}
+        employeeMode={employeeMode}
+        counts={{ tickets: stats.openTickets, overview: stats.accountCount }}
+      />}
+      <div className="min-w-0 flex-1">
       {/* ── HOME ─────────────────────────────── */}
       {tab === 'home' && <ConciergeHomeTab onOpenTicket={setOpenTicketId} />}
 
@@ -1586,9 +1454,19 @@ export default function ConciergePage() {
       {/* ── OVERVIEW ─────────────────────────── */}
       {tab === 'overview' && (
         <>
-          <div className="mb-4 max-w-sm relative">
-            <Search size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-muted/70" />
-            <Input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search accounts, tech, work…" className="pl-9" />
+          <div className="mb-4 flex flex-wrap items-center gap-3">
+            <div className="relative w-full max-w-sm">
+              <Search size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-muted/70" />
+              <Input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search accounts, tech, work…" className="pl-9" />
+            </div>
+            <div className="ml-auto inline-flex overflow-hidden rounded-lg border border-line" role="group" aria-label="Accounts view">
+              {(['table', 'cards'] as const).map((v) => (
+                <button key={v} type="button" aria-pressed={accountsView === v} onClick={() => setAccountsView(v)}
+                  className={`px-3 py-1.5 text-xs font-semibold ${accountsView === v ? 'bg-primary text-white' : 'bg-surface text-muted hover:bg-surface-2'}`}>
+                  {v === 'table' ? 'Table' : 'Cards'}
+                </button>
+              ))}
+            </div>
           </div>
 
           {accounts.length === 0 ? (
@@ -1598,6 +1476,14 @@ export default function ConciergePage() {
               description="Create your first managed-services account, or import from your existing ticket clients below."
             />
           ) : (
+            accountsView === 'table' ? (
+              <AccountsTable
+                accounts={filteredAccounts}
+                openTickets={(a) => (ticketsByAccount.get(a.name) ?? []).filter((t) => isTicketOpen(t.status)).length}
+                monthAmount={(a) => (billingByAccount.get(a.id) ?? []).find((b) => b.month === nowMonth)?.amount ?? 0}
+                onOpen={setOpenAccountId}
+              />
+            ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
               {filteredAccounts.map((a) => {
                 const acctTickets = (ticketsByAccount.get(a.name) ?? []).filter((t) => isTicketOpen(t.status));
@@ -1614,11 +1500,12 @@ export default function ConciergePage() {
                 );
               })}
             </div>
+            )
           )}
 
           {/* Unmanaged (ticket-only) accounts */}
           {unmanagedAccountNames.length > 0 && (
-            <Card title="Ticket clients not yet in Concierge" className="mt-6">
+            <Card title="Ticket clients not yet in Concierge" className="mt-6" collapseKey="concierge-unmanaged">
               <p className="text-sm text-muted mb-3">
                 These clients have open Zoho Desk tickets but no Concierge account record. Add them to track billing, features, and upsell.
               </p>
@@ -1659,15 +1546,17 @@ export default function ConciergePage() {
                       disabled={bulkBusy}
                       className="px-2.5 py-1.5 text-xs font-semibold rounded-md border border-line bg-surface text-muted hover:bg-surface-2/70 disabled:opacity-50"
                     >Clear</button>
-                    <button
-                      type="button"
-                      onClick={exportSelectedTickets}
-                      disabled={bulkBusy}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-md border border-line bg-surface text-ink/80 hover:bg-surface-2/70 disabled:opacity-50"
-                    >
-                      <Download size={12} />
-                      Export CSV
-                    </button>
+                    {!isPartner && (
+                      <button
+                        type="button"
+                        onClick={exportSelectedTickets}
+                        disabled={bulkBusy}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-md border border-line bg-surface text-ink/80 hover:bg-surface-2/70 disabled:opacity-50"
+                      >
+                        <Download size={12} />
+                        Export CSV
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => { void deleteSelectedTickets(); }}
@@ -1680,16 +1569,14 @@ export default function ConciergePage() {
                   </div>
                 </div>
               )}
-              {clientGroups.map((g) => (
-                <ClientGroupCard
-                  key={g.account}
-                  group={g}
-                  onTicketClick={setOpenTicketId}
-                  selected={selectedTickets}
-                  onToggleTicket={toggleTicket}
-                  onToggleGroup={toggleTicketGroup}
-                />
-              ))}
+              <TicketsBoard
+                tickets={tickets}
+                me={myEmail}
+                selected={selectedTickets}
+                onToggleTicket={toggleTicket}
+                onToggleGroup={toggleTicketGroup}
+                onOpen={setOpenTicketId}
+              />
             </div>
           )}
         </>
@@ -1733,6 +1620,7 @@ export default function ConciergePage() {
       {tab === 'billing' && <EomHoursReport tickets={tickets} />}
       {tab === 'billing' && (
         <Card
+          collapseKey="concierge-billing-matrix"
           title={`Monthly Billing — ${billingMatrix.year} (YTD + Forecast)`}
           action={
             <div className="flex items-center gap-3 text-[11px] text-muted">
@@ -1879,6 +1767,8 @@ export default function ConciergePage() {
 
       {/* ── CASE STUDIES (AI · Concierge · Implementations) ── */}
       {tab === 'cases' && <CaseStudyScorecard />}
+      </div>
+      </div>
 
       {/* Drawers */}
       {openAccount && (

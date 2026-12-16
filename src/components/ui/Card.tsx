@@ -1,4 +1,6 @@
 import type { ReactNode } from 'react';
+import { ChevronDown } from 'lucide-react';
+import { useCollapsed } from './useCollapsed';
 
 /**
  * Card — the surface everything sits on.
@@ -16,9 +18,28 @@ interface CardProps {
   action?: ReactNode;
   /** Drop the inner padding when the child manages its own (tables, grids). */
   flush?: boolean;
+  /** With a title: the header collapses and expands the card, remembered under this key. */
+  collapseKey?: string;
 }
 
-export function Card({ children, className = '', title, action, flush = false }: CardProps) {
+export function Card({ children, className = '', title, action, flush = false, collapseKey }: CardProps) {
+  const [collapsed, toggle] = useCollapsed(collapseKey);
+  if (collapseKey && title) {
+    return (
+      <div className={`bg-surface rounded-2xl border border-line/70 shadow-[0_16px_48px_#0f1b2d14] ${className}`}>
+        <div className={`flex items-center justify-between gap-3 px-6 py-4 ${collapsed ? '' : 'border-b border-line/60'}`}>
+          <button type="button" onClick={toggle} aria-expanded={!collapsed} className="flex min-w-0 items-center gap-2 text-left">
+            <ChevronDown size={16} className={`shrink-0 text-muted transition-transform duration-200 ${collapsed ? '-rotate-90' : ''}`} />
+            <h3 className="truncate text-[0.9375rem] font-bold text-ink tracking-[-0.015em]">{title}</h3>
+          </button>
+          {!collapsed && action}
+        </div>
+        <div className={`grid transition-[grid-template-rows] duration-200 ease-out ${collapsed ? 'grid-rows-[0fr]' : 'grid-rows-[1fr]'}`}>
+          <div className="min-h-0 overflow-hidden"><div className={flush ? '' : 'p-6'}>{children}</div></div>
+        </div>
+      </div>
+    );
+  }
   return (
     <div
       className={`bg-surface rounded-2xl border border-line/70 shadow-[0_16px_48px_#0f1b2d14] transition-shadow duration-200 hover:shadow-[0_20px_56px_#0f1b2d1f] ${className}`}

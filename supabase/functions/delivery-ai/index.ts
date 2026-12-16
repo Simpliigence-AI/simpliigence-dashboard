@@ -15,6 +15,14 @@
  *   generate-doc   { projectId, kind, instructions?, sourceIds? } → user stories / test cases /
  *                                                process flows / status report as Markdown, saved to
  *                                                Documents; reads the project's documents (all, or sourceIds)
+ *   job-start      { job, ...args }            → runs a long AI step in the background (delivery_ai_jobs row,
+ *                                                polled by the browser). Jobs: stories-review (document review),
+ *                                                stories-outline (epics + story titles), stories-write (full
+ *                                                detail for up to 6 titles), story-design.
+ *   stories-save   { projectId, context?, refine?, review, epics, sources, stories } → new version saved,
+ *                                                previous one archived (User Stories tab)
+ *   story-design   { storyId, notes? }        → solution design for one story, saved on the story
+ *   stories-export { setId }                  → the story set as a Markdown User Stories document
  *
  * Required secret: ANTHROPIC_API_KEY
  */
@@ -31,7 +39,7 @@ import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 const ANTHROPIC_API_KEY = env('ANTHROPIC_API_KEY');
 const SUPABASE_URL = env('SUPABASE_URL')!;
 const SUPABASE_ANON_KEY = env('SUPABASE_ANON_KEY')!;
-const MODEL = 'claude-sonnet-4-5';
+const MODEL = 'claude-sonnet-4-6';
 const BUCKET = 'delivery-documents';
 const MAX_DOC_BYTES = 20 * 1024 * 1024;
 
@@ -422,6 +430,337 @@ async function generateDoc(db: Db, b: Row, email: string | null) {
   return { document: doc, addressed: feedbackIds.length, sources: sources.used };
 }
 
+// ── User stories (User Stories tab) ─────────────────────────────────────
+
+/** Like claude(), but with a cached shared context block and a fixed tool set, so
+ *  the outline call and the per-epic calls share one prompt cache entry. */
+async function claudeCached(opts: { system: string; shared: string; ask: string; tools: Row[]; tool: string; maxTokens: number }): Promise<Row | null> {
+  if (!ANTHROPIC_API_KEY) throw new UserError('ANTHROPIC_API_KEY secret is not set on this Supabase project', 500);
+  const r = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: { 'x-api-key': ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: MODEL,
+      max_tokens: opts.maxTokens,
+      tools: opts.tools,
+      tool_choice: { type: 'tool', name: opts.tool },
+      system: [{ type: 'text', text: `${HOUSE}\n\n${opts.system}` }],
+      messages: [{ role: 'user', content: [
+        { type: 'text', text: opts.shared, cache_control: { type: 'ephemeral' } },
+        { type: 'text', text: opts.ask },
+      ] }],
+    }),
+  });
+  if (!r.ok) throw new UserError(`Claude API failed: ${(await r.text()).slice(0, 300)}`, 502);
+  const j = (await r.json()) as { content?: Array<{ type: string; input?: Row }>; stop_reason?: string };
+  return (j.content ?? []).find((b) => b.type === 'tool_use')?.input ?? null;
+}
+
+const STORY_SYSTEM = `You are the lead business analyst and Salesforce solution architect on this project. You read every project document (SOW, requirements, meeting transcripts, designs, process flows, emails) and turn them into user stories a Salesforce team can build and test without coming back with questions.
+Rules:
+- Frozen documents and the in-scope list are the agreed scope. Never invent requirements no source supports; anything excluded stays out.
+- Where sources disagree, follow the newest frozen source and record the conflict.
+- Context notes from the PM override older document content.
+- Stories are small enough to build in one sprint (1–8 points), independent where possible, and testable.
+- Acceptance criteria are concrete Given/When/Then lines covering the happy path, validation and negative paths, permissions, and edge cases. Name fields, values, record types, profiles/permission sets and limits from the sources.
+- Salesforce notes name the objects, fields, automation (Flow/Apex/triggers), UI (Lightning pages, LWC, layouts), security and integration touchpoints.`;
+
+const STORY_PROPS = {
+  key: { type: 'string', description: 'Previous story key (e.g. US-004) if this story continues one from the previous version; otherwise "NEW".' },
+  title: { type: 'string' },
+  role: { type: 'string', description: 'The user role, e.g. "Sales Rep".' },
+  want: { type: 'string', description: 'I want … (without "I want").' },
+  so_that: { type: 'string', description: 'so that … (without "so that").' },
+  description: { type: 'string', description: '2–5 sentences: business context, current vs to-be, rules and data involved.' },
+  acceptance_criteria: { type: 'array', items: { type: 'string' }, description: '4–10 lines, each "Given … When … Then …".' },
+  priority: { type: 'string', enum: ['must', 'should', 'could', 'wont'] },
+  story_points: { type: 'integer', enum: [1, 2, 3, 5, 8, 13] },
+  sf_notes: { type: 'string', description: 'Objects/fields, automation, UI, security, integration.' },
+  dependencies: { type: 'string', description: 'Other story keys or prerequisites; empty if none.' },
+  sources: { type: 'array', items: { type: 'string' }, description: 'Document names this story comes from.' },
+  sow_ref: { type: 'string', description: 'The in-scope item number and text it covers, e.g. "3. Lead capture from web forms". Empty if none.' },
+  unchanged: { type: 'boolean', description: 'True only if this continues a previous story with no material change.' },
+};
+const STORY_TOOLS = [
+  {
+    name: 'record_findings',
+    description: 'Record the document review.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        summary: { type: 'string', description: '3–6 sentences: what the documents say the project delivers, and what changed since the previous version if any.' },
+        gaps: { type: 'array', items: { type: 'string' }, description: 'Requirements that are unclear or missing detail needed to build.' },
+        conflicts: { type: 'array', items: { type: 'string' }, description: 'Places where documents disagree, naming both.' },
+        open_questions: { type: 'array', items: { type: 'string' }, description: 'Questions to put to the client.' },
+        uncovered_scope: { type: 'array', items: { type: 'string' }, description: 'In-scope items with no supporting detail in any document.' },
+      },
+      required: ['summary', 'gaps', 'conflicts', 'open_questions', 'uncovered_scope'],
+    },
+  },
+  {
+    name: 'record_outline',
+    description: 'Record the epics and the story titles in each.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        epics: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              name: { type: 'string' },
+              description: { type: 'string', description: 'One sentence.' },
+              feature_id: { type: 'string', description: 'id of the matching heatmap feature, or "" if none fits.' },
+              stories: {
+                type: 'array',
+                description: 'Every story this epic needs, one line each.',
+                items: {
+                  type: 'object',
+                  properties: {
+                    key: { type: 'string', description: 'Previous story key (e.g. US-004) if it continues a story from the previous version, else "NEW".' },
+                    title: { type: 'string', description: 'Short story title, specific enough that no two stories overlap.' },
+                  },
+                  required: ['key', 'title'],
+                },
+              },
+            },
+            required: ['name', 'description', 'feature_id', 'stories'],
+          },
+        },
+      },
+      required: ['epics'],
+    },
+  },
+  {
+    name: 'record_stories',
+    description: 'Record the user stories for one epic.',
+    input_schema: {
+      type: 'object',
+      properties: { stories: { type: 'array', items: { type: 'object', properties: STORY_PROPS, required: ['key', 'title', 'role', 'want', 'so_that', 'description', 'acceptance_criteria', 'priority', 'story_points', 'sf_notes', 'sources'] } } },
+      required: ['stories'],
+    },
+  },
+];
+
+async function currentSet(db: Db, projectId: string) {
+  const { data: set } = await db.from('delivery_story_sets').select('*').eq('project_id', projectId).eq('state', 'current').maybeSingle();
+  if (!set) return { set: null, stories: [] as Row[] };
+  const { data: stories } = await db.from('delivery_user_stories').select('*').eq('set_id', set.id).order('order_index');
+  return { set, stories: (stories ?? []) as Row[] };
+}
+
+const storyMd = (s: Row) => [
+  `### ${s.story_key} ${s.title}`,
+  `Epic: ${s.epic ?? '—'} · Priority: ${s.priority ?? '—'} · Points: ${s.story_points ?? '—'}${s.sow_ref ? ` · Scope: ${s.sow_ref}` : ''}`,
+  `As a ${s.role ?? 'user'}, I want ${s.want ?? ''} so that ${s.so_that ?? ''}.`,
+  s.description ? `\n${s.description}` : '',
+  `\nAcceptance criteria:\n${list(s.acceptance_criteria).map((a) => `- ${a}`).join('\n')}`,
+  s.sf_notes ? `\nSalesforce notes: ${s.sf_notes}` : '',
+  s.dependencies ? `Dependencies: ${s.dependencies}` : '',
+  list(s.sources).length ? `Source: ${list(s.sources).join('; ')}` : '',
+].filter(Boolean).join('\n');
+
+/**
+ * The shared prompt block for every step of a generation. Built the same way on each
+ * request so the steps share one prompt cache entry (5 minutes).
+ *
+ * Generation runs as several short requests the browser drives, because Supabase cuts a
+ * request off at 150 s: stories-review and stories-outline (in parallel), stories-write
+ * (full detail for up to 5 titles, run in parallel), stories-save (keys + save). The AI
+ * steps run as background jobs (job-start).
+ */
+async function storyShared(db: Db, b: Row) {
+  const { project, text } = await projectContext(db, b.projectId);
+  const [{ data: feats }, prev, sources] = await Promise.all([
+    db.from('delivery_features').select('id, name, description').eq('project_id', b.projectId).order('order_index'),
+    currentSet(db, b.projectId),
+    sourceDocs(db, b.projectId, { ids: Array.isArray(b.sourceIds) && b.sourceIds.length ? b.sourceIds : null, excludeGenerator: 'story_set' }),
+  ]);
+  if (!sources.used.length && !list(project.frozen_requirements).length) {
+    throw new UserError('No readable documents or scope on this project yet. Add the SOW and requirements under Documents first.');
+  }
+  const refine = !!b.refine && prev.stories.length > 0;
+  const context = String(b.context ?? '').trim();
+  const featureList = ((feats ?? []) as Row[]).map((f) => `- id=${f.id}: ${f.name}${f.description ? ` — ${f.description}` : ''}`).join('\n') || '(none yet)';
+  const prevText = refine
+    ? `\n\nPrevious version v${prev.set.version} of the user stories (revise it: keep keys for stories that continue, change what the new context or documents require, add and drop stories as needed):\n${prev.stories.map(storyMd).join('\n\n').slice(0, 120_000)}`
+    : '';
+  const contextText = [prev.set?.context && refine ? `Earlier context notes (v${prev.set.version}):\n${prev.set.context}` : '', context ? `New context from the PM — apply all of it:\n${context}` : ''].filter(Boolean).join('\n\n');
+  const shared = `${text}\n\nHeatmap features (map each epic to one of these ids where it fits):\n${featureList}${sources.text}${prevText}${contextText ? `\n\n${contextText}` : ''}`;
+  return { shared, feats: (feats ?? []) as Row[], prev, sources, refine, context };
+}
+
+async function storiesReview(db: Db, b: Row) {
+  const { shared, sources, refine } = await storyShared(db, b);
+  const r = await claudeCached({
+    system: STORY_SYSTEM, shared, tools: STORY_TOOLS, tool: 'record_findings', maxTokens: 4000,
+    ask: `Review all the documents against the scope${refine ? ', the previous version and the new context' : ''}: summary, gaps, conflicts between documents, open questions for the client, and in-scope items no document details. Be specific and brief. Call record_findings once.`,
+  });
+  if (!r) throw new UserError('Claude did not return a review. Try again.', 502);
+  return {
+    review: { summary: r.summary, gaps: list(r.gaps), conflicts: list(r.conflicts), open_questions: list(r.open_questions), uncovered_scope: list(r.uncovered_scope), mode: refine ? 'refine' : 'generate' },
+    sources: sources.used,
+  };
+}
+
+async function storiesOutline(db: Db, b: Row) {
+  const { shared, feats, refine } = await storyShared(db, b);
+  const r = await claudeCached({
+    system: STORY_SYSTEM, shared, tools: STORY_TOOLS, tool: 'record_outline', maxTokens: 6000,
+    ask: `Break the in-scope work into epics (usually 4–14; one per heatmap feature where possible, plus epics for scope no feature covers). For each epic list every story it needs as a key and a short title — cover the scope fully, with no overlaps between stories or epics.${refine ? ' Reuse the previous key for a story that continues; "NEW" otherwise.' : ' Use "NEW" as every key.'} Call record_outline once.`,
+  });
+  if (!r?.epics?.length) throw new UserError('Claude did not return an epic breakdown. Try again.', 502);
+  const featIds = new Set(feats.map((f) => f.id));
+  const epics = (r.epics as Row[]).slice(0, 20).map((e) => ({
+    name: String(e.name), description: String(e.description ?? ''), feature_id: featIds.has(e.feature_id) ? e.feature_id : null,
+    stories: (Array.isArray(e.stories) ? e.stories : []).filter((x: Row) => x?.title).map((x: Row) => ({ key: String(x.key ?? 'NEW'), title: String(x.title) })),
+  })).filter((e) => e.stories.length);
+  if (!epics.length) throw new UserError('Claude did not list any stories. Try again.', 502);
+  return { epics };
+}
+
+/**
+ * Background jobs: AI steps that can run past the 150 s request limit. job-start saves a
+ * row in delivery_ai_jobs, answers at once with its id, and keeps working; the browser
+ * polls the row for the result.
+ */
+const JOBS: Record<string, (db: Db, b: Row, email: string | null) => Promise<unknown>> = {
+  'stories-review': (db, b) => storiesReview(db, b),
+  'stories-outline': (db, b) => storiesOutline(db, b),
+  'stories-write': (db, b) => storiesWrite(db, b),
+  'story-design': (db, b, email) => storyDesign(db, b, email),
+};
+async function jobStart(db: Db, b: Row, email: string | null) {
+  const run = JOBS[b.job];
+  if (!run) throw new UserError(`Unknown job "${b.job}".`);
+  const { data: job, error } = await db.from('delivery_ai_jobs')
+    .insert({ project_id: b.projectId ?? null, action: b.job, created_by: email }).select('id').single();
+  if (error || !job) throw new UserError(`Could not start the job — you may only have view access. ${error?.message ?? ''}`, 403);
+  const work = run(db, b, email)
+    .then((result) => db.from('delivery_ai_jobs').update({ status: 'done', result, finished_at: new Date().toISOString() }).eq('id', job.id))
+    .catch((e: Error) => {
+      console.error('[delivery-ai job]', b.job, e?.message);
+      return db.from('delivery_ai_jobs').update({ status: 'error', error: e?.message ?? String(e), finished_at: new Date().toISOString() }).eq('id', job.id);
+    });
+  // @ts-expect-error Supabase edge runtime global
+  if (typeof EdgeRuntime !== 'undefined') EdgeRuntime.waitUntil(work); else await work;
+  return { jobId: job.id };
+}
+
+async function storiesWrite(db: Db, b: Row) {
+  const titles = (Array.isArray(b.titles) ? b.titles : []).slice(0, 6) as Row[];
+  if (!titles.length || !b.epic) throw new UserError('Nothing to write.');
+  const { shared } = await storyShared(db, b);
+  const others = list(b.otherTitles).slice(0, 300);
+  const out = await claudeCached({
+    system: STORY_SYSTEM, shared, tools: STORY_TOOLS, tool: 'record_stories', maxTokens: 8000,
+    ask: `Step 2. Write the full user stories for these titles in the epic "${b.epic}" (${b.epicDescription ?? ''}), one story per title, in this order, keeping each key exactly as given:
+${titles.map((t) => `- ${t.key}: ${t.title}`).join('\n')}
+${others.length ? `Other stories in this version (write only the ones above; don't repeat these):\n${others.map((t) => `- ${t}`).join('\n')}\n` : ''}Call record_stories once.`,
+  });
+  const stories = (out?.stories ?? []) as Row[];
+  if (!stories.length) throw new UserError(`Claude returned no stories for "${b.epic}". Try again.`, 502);
+  return { stories };
+}
+
+async function storiesSave(db: Db, b: Row, email: string | null) {
+  const projectId = String(b.projectId ?? '');
+  const [{ data: feats }, prev] = await Promise.all([
+    db.from('delivery_features').select('id').eq('project_id', projectId),
+    currentSet(db, projectId),
+  ]);
+  const featIds = new Set(((feats ?? []) as Row[]).map((f) => f.id));
+  const refine = !!b.refine && prev.stories.length > 0;
+  const prevKeys = new Set(prev.stories.map((s) => s.story_key));
+  let next = refine ? Math.max(0, ...prev.stories.map((s) => parseInt(String(s.story_key).replace(/\D/g, ''), 10) || 0)) + 1 : 1;
+  const seen = new Set<string>();
+  const stories = ((Array.isArray(b.stories) ? b.stories : []) as Row[]).filter((s) => s?.title).map((s) => {
+    let key = refine && prevKeys.has(s.key) && !seen.has(s.key) ? String(s.key) : '';
+    const unchanged = !!key && !!s.unchanged;
+    if (!key) key = `US-${String(next++).padStart(3, '0')}`;
+    seen.add(key);
+    return { ...s, story_key: key, unchanged, feature_id: featIds.has(s.feature_id) ? s.feature_id : null };
+  });
+  if (!stories.length) throw new UserError('No stories to save.');
+  const review = { ...(b.review ?? {}), epics: Array.isArray(b.epics) ? b.epics : [] };
+  const { data: setId, error } = await db.rpc('delivery_save_story_set', {
+    p_project_id: projectId, p_context: String(b.context ?? '').trim() || null, p_review: review,
+    p_sources: Array.isArray(b.sources) ? b.sources : [], p_stories: stories, p_actor: email,
+  });
+  if (error) throw new UserError(`Could not save the stories: ${error.message}`, 403);
+  return { setId, count: stories.length };
+}
+
+async function storyDesign(db: Db, b: Row, email: string | null) {
+  const { data: s } = await db.from('delivery_user_stories').select('*').eq('id', b.storyId).maybeSingle();
+  if (!s) throw new UserError('Story not found or no access', 404);
+  const [{ text }, { data: set }, { data: siblings }, { data: docs }] = await Promise.all([
+    projectContext(db, s.project_id),
+    db.from('delivery_story_sets').select('context, review').eq('id', s.set_id).maybeSingle(),
+    db.from('delivery_user_stories').select('story_key, title, epic, solution_design').eq('set_id', s.set_id).order('order_index'),
+    db.from('delivery_documents').select('id, name').eq('project_id', s.project_id),
+  ]);
+  const wanted = new Set(list(s.sources).map((x) => x.toLowerCase()));
+  const ids = ((docs ?? []) as Row[]).filter((d) => wanted.has(String(d.name).toLowerCase())).map((d) => d.id);
+  const src = await sourceDocs(db, s.project_id, { ids: ids.length ? ids : null, excludeGenerator: 'story_set' });
+  const others = ((siblings ?? []) as Row[]).filter((x) => x.story_key !== s.story_key);
+  const { text: md } = await claude({
+    maxTokens: 6000,
+    system: `${STORY_SYSTEM}
+
+Write a concise solution design for ONE user story, for the Salesforce developer who will build it. Markdown, starting with "# ${s.story_key} ${s.title} — Solution design". Sections:
+## Approach (3–5 sentences: the design in plain words and why)
+## Data model (table: Object | Field / record type | Type | Notes; new vs existing)
+## Automation and logic (Flows / Apex / validation rules, with trigger conditions and order)
+## User interface (Lightning pages, layouts, LWC, quick actions, list views)
+## Security and access (profiles, permission sets, sharing, field-level security)
+## Integration and data (only if relevant)
+## Test approach (map each acceptance criterion to how it is tested; Apex test coverage if code)
+## Effort (build + test hours by component, total) and Risks / assumptions
+Reuse components other stories already design where they overlap and say so. Stay under about 1,200 words. Output only the Markdown.`,
+    content: [{ type: 'text', text: `${text}${src.text}${set?.context ? `\n\nPM context notes:\n${set.context}` : ''}\n\nOther stories in this set:\n${others.map((x) => `- ${x.story_key} [${x.epic ?? ''}] ${x.title}${x.solution_design ? ' (designed)' : ''}`).join('\n')}\n\nThe story to design:\n${storyMd(s)}${b.notes ? `\n\nExtra instructions from the user:\n${b.notes}` : ''}${s.solution_design && b.notes ? `\n\nPrevious design (revise it):\n${String(s.solution_design).slice(0, 30000)}` : ''}` }],
+  });
+  if (!md) throw new UserError('Claude returned an empty design. Try again.', 502);
+  const { data, error } = await db.from('delivery_user_stories')
+    .update({ solution_design: md, design_at: new Date().toISOString(), design_by: email }).eq('id', s.id).select().single();
+  if (error || !data) throw new UserError('Could not save the design — you may only have view access.', 403);
+  return { story: data };
+}
+
+async function storiesExport(db: Db, b: Row, email: string | null) {
+  const { data: set } = await db.from('delivery_story_sets').select('*').eq('id', b.setId).maybeSingle();
+  if (!set) throw new UserError('Version not found or no access', 404);
+  const [{ data: stories }, { data: project }, { data: prev }] = await Promise.all([
+    db.from('delivery_user_stories').select('*').eq('set_id', set.id).order('order_index'),
+    db.from('delivery_projects').select('name').eq('id', set.project_id).single(),
+    db.from('delivery_documents').select('id').eq('project_id', set.project_id).eq('generator', 'story_set').order('created_at', { ascending: false }).limit(1),
+  ]);
+  const rows = (stories ?? []) as Row[];
+  const epics = [...new Set(rows.map((s) => s.epic ?? 'Other'))];
+  const r = (set.review ?? {}) as Row;
+  const sec = (h: string, xs: unknown) => (list(xs).length ? `\n## ${h}\n${list(xs).map((x) => `- ${x}`).join('\n')}` : '');
+  const md = [
+    `# User Stories v${set.version} — ${project?.name ?? ''}`,
+    `Generated ${String(set.created_at).slice(0, 10)}${set.created_by ? ` by ${set.created_by}` : ''}. ${rows.length} stories in ${epics.length} epics.`,
+    r.summary ? `\n## Document review\n${r.summary}` : '',
+    sec('Gaps', r.gaps), sec('Conflicts', r.conflicts), sec('Open questions for the client', r.open_questions), sec('Scope with no supporting detail', r.uncovered_scope),
+    ...epics.map((e) => `\n## ${e}\n\n${rows.filter((s) => (s.epic ?? 'Other') === e).map(storyMd).join('\n\n')}`),
+  ].filter(Boolean).join('\n');
+  const version = `v${set.version}`;
+  const id = crypto.randomUUID().replace(/-/g, '').slice(0, 16);
+  const path = `${set.project_id}/${id}/User_Stories_${version}.md`;
+  const bytes = new TextEncoder().encode(md);
+  const up = await db.storage.from(BUCKET).upload(path, new Blob([bytes], { type: 'text/markdown' }), { contentType: 'text/markdown', upsert: false });
+  if (up.error) throw new UserError(`Could not save the document: ${up.error.message}`, 403);
+  const { data: doc, error } = await db.from('delivery_documents').insert({
+    id, project_id: set.project_id, name: `User Stories ${version} — ${project?.name ?? ''}.md`, doc_type: 'User Stories', source: 'generated',
+    generator: 'story_set', version, state: 'draft', storage_path: path, mime_type: 'text/markdown', size_bytes: bytes.length,
+    modified_at: new Date().toISOString(), supersedes_id: prev?.[0]?.id ?? null, added_by: email,
+  }).select().single();
+  if (error || !doc) { await db.storage.from(BUCKET).remove([path]); throw new UserError('Could not save the document — you may only have view access.', 403); }
+  return { document: doc };
+}
+
 // @ts-expect-error Deno
 Deno.serve(async (req: Request) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors });
@@ -443,6 +782,11 @@ Deno.serve(async (req: Request) => {
       case 'checkin-draft': out = await checkinDraft(db, b); break;
       case 'summary': out = await summary(db, b); break;
       case 'generate-doc': out = await generateDoc(db, b, email); break;
+      case 'job-start': out = await jobStart(db, b, email); break;
+      case 'stories-write': out = await storiesWrite(db, b); break;
+      case 'stories-save': out = await storiesSave(db, b, email); break;
+      case 'story-design': out = await storyDesign(db, b, email); break;
+      case 'stories-export': out = await storiesExport(db, b, email); break;
       default: throw new UserError(`Unknown action "${b.action}".`);
     }
     return reply({ ok: true, ...(out as Row) });

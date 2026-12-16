@@ -16,6 +16,7 @@ const USRosterPage = lazyWithReload(() => import('../pages/USRosterPage'));
 const TnmAccountsPage = lazyWithReload(() => import('../pages/TnmAccountsPage'));
 const TADailyLogPage = lazyWithReload(() => import('../pages/TADailyLogPage'));
 const CandidatesPage = lazyWithReload(() => import('../pages/CandidatesPage'));
+const FdfTeamPage = lazyWithReload(() => import('../pages/FdfTeamPage'));
 const TAMetricsPage = lazyWithReload(() => import('../pages/TAMetricsPage'));
 const IndiaDemandAnalyticsPage = lazyWithReload(() => import('../pages/IndiaDemandAnalyticsPage'));
 const MarginCalculatorPage = lazyWithReload(() => import('../pages/MarginCalculatorPage'));
@@ -74,7 +75,7 @@ export const router = createBrowserRouter(
         // these in neither the sidebar nor when typing the URL directly.
         { path: 'team', element: <RoleOnly allow={['admin']}><TeamRosterPage /></RoleOnly> },
         { path: 'actual-hours', element: <RoleOnly allow={['admin']}><ActualHoursPage /></RoleOnly> },
-        { path: 'projects', element: <RoleOnly allow={['admin', 'manager']}><ProjectPipelinePage /></RoleOnly> },
+        { path: 'projects', element: <RoleOnly allow={['admin', 'manager', 'partner']}><ProjectPipelinePage /></RoleOnly> },
         { path: 'pipeline', element: <Navigate to="/projects" replace /> }, // retired Nov 2026
         // Gated by the 'project-plans' tab (role + per-user grants), not by role alone —
         // BAs and project leads with role='employee' own plans too. Pages redirect if denied.
@@ -95,6 +96,7 @@ export const router = createBrowserRouter(
         { path: 'ta-metrics', element: <TAMetricsPage /> },                 // NEW — TA performance dashboard
         { path: 'margin-calculator', element: <MarginCalculatorPage /> },   // client budget -> approved candidate cost
         { path: 'candidates', element: <CandidatesPage /> },                // NEW — bulk candidate CRUD
+        { path: 'equipe', element: <FdfTeamPage /> },                       // FDF partner: bid team, CVs, availability
         { path: 'profile-format', element: <ProfileFormatPage /> },         // NEW — Claude-powered resume reformatter
 
         // US T&M section

@@ -5,6 +5,7 @@
  * suggested issues, and this week's check-in against its owner.
  */
 import { useEffect, useMemo, useState } from 'react';
+import { useIsPartner } from '../lib/partner';
 import { Link, Navigate, useNavigate } from 'react-router-dom';
 import { ClipboardList, Search, AlertTriangle, Loader2, ChevronRight, ChevronDown, Plus, Mail, Building2, Sparkles, Pencil, Trash2, X } from 'lucide-react';
 import { PageHeader } from '../components/shared/PageHeader';
@@ -24,6 +25,7 @@ const UNASSIGNED = '__none__';
 
 export default function ProjectPlansPage() {
   const perm = useTabPermission('project-plans');
+  const isPartner = useIsPartner();
   const { projects, summaries, loading, error, loadProjects } = useDeliveryStore();
   const { accounts, load: loadAccounts } = useDeliveryAccounts();
   const [filter, setFilter] = useState<Filter>('active');
@@ -56,9 +58,11 @@ export default function ProjectPlansPage() {
   return (
     <div className="space-y-6">
       <PageHeader eyebrow="Delivery" tone="brand" title="Project Plans"
-        subtitle="Strategic accounts, SMB and strategic placements — plans, issues and weekly check-ins in one place." />
+        subtitle={isPartner
+          ? 'Fondation de France : plans, problèmes et points hebdomadaires de chaque projet.'
+          : 'Strategic accounts, SMB and strategic placements — plans, issues and weekly check-ins in one place.'} />
 
-      <Portfolio projects={projects} summaries={summaries} accounts={accounts} />
+      <Portfolio projects={projects} summaries={summaries} accounts={accounts} partner={isPartner} />
 
       <div className="flex flex-wrap items-center gap-3">
         <div className="inline-flex rounded-lg border border-line bg-surface p-0.5">
@@ -67,12 +71,12 @@ export default function ProjectPlansPage() {
               className={`px-3 py-1.5 text-xs font-semibold rounded-md capitalize ${filter === f ? 'bg-primary text-white' : 'text-muted hover:text-ink'}`}>{f}</button>
           ))}
         </div>
-        <div className="inline-flex rounded-lg border border-line bg-surface p-0.5">
+        {!isPartner && <div className="inline-flex rounded-lg border border-line bg-surface p-0.5">
           {([['all', 'All segments'], ...SEGMENTS.map((s) => [s.key, s.label])] as [DeliverySegment | 'all', string][]).map(([k, label]) => (
             <button key={k} onClick={() => setSegment(k)}
               className={`px-3 py-1.5 text-xs font-semibold rounded-md ${segment === k ? 'bg-primary text-white' : 'text-muted hover:text-ink'}`}>{label}</button>
           ))}
-        </div>
+        </div>}
         <label className="relative flex-1 min-w-[12rem] max-w-sm">
           <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-muted/70" />
           <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search project, account or PM"
@@ -106,11 +110,11 @@ export default function ProjectPlansPage() {
             return (
               <section key={s.key} className="space-y-3">
                 <div className="flex items-baseline gap-3">
-                  <h2 className="text-lg font-bold text-ink">{s.label}</h2>
-                  <span className="text-xs text-muted">{n} project{n === 1 ? '' : 's'} · {groups.length} account{groups.length === 1 ? '' : 's'}</span>
+                  <h2 className="text-lg font-bold text-ink">{isPartner ? 'Fondation de France (FDF)' : s.label}</h2>
+                  <span className="text-xs text-muted">{n} project{n === 1 ? '' : 's'}{isPartner ? '' : ` · ${groups.length} account${groups.length === 1 ? '' : 's'}`}</span>
                 </div>
                 <Card flush>
-                  <PlansTable groups={groups} summaries={summaries} showAccountHeaders={s.key === 'strategic' || groups.some((g) => g.rows.length > 1)} />
+                  <PlansTable groups={groups} summaries={summaries} showAccountHeaders={!isPartner && (s.key === 'strategic' || groups.some((g) => g.rows.length > 1))} />
                 </Card>
               </section>
             );
@@ -217,7 +221,7 @@ function PlanRow({ p, s, indent, onOpen }: { p: DeliveryProject; s: PlanSummary 
 }
 
 /** KPI strip across active projects, split by segment. */
-function Portfolio({ projects, summaries, accounts }: { projects: DeliveryProject[]; summaries: Record<string, PlanSummary>; accounts: DeliveryAccount[] }) {
+function Portfolio({ projects, summaries, accounts, partner = false }: { projects: DeliveryProject[]; summaries: Record<string, PlanSummary>; accounts: DeliveryAccount[]; partner?: boolean }) {
   const active = projects.filter((p) => p.status === 'active');
   if (!active.length) return null;
   const seg = new Map(accounts.map((a) => [a.id, a.segment]));
@@ -227,7 +231,7 @@ function Portfolio({ projects, summaries, accounts }: { projects: DeliveryProjec
   const done = states.filter((x) => x === 'done').length;
   const overdue = states.filter((x) => x === 'overdue').length;
   const tiles: [string, string, string?, boolean?][] = [
-    ['Active projects', String(active.length), `${count('strategic')} strategic · ${count('smb')} SMB · ${count('placement')} placement`],
+    ['Active projects', String(active.length), partner ? undefined : `${count('strategic')} strategic · ${count('smb')} SMB · ${count('placement')} placement`],
     ['Late tasks', String(sum('late')), undefined, sum('late') > 0],
     ['High / critical issues', String(sum('criticalIssues')), `${sum('openIssues')} open in total`, sum('criticalIssues') > 0],
     ['Suggested issues', String(sum('suggested')), 'From email, Teams, Slack, status reports'],

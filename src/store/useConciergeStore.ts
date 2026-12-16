@@ -30,6 +30,12 @@ const nanoid = (len = 21): string => {
   return out;
 };
 
+export type TicketType = 'incident' | 'change' | 'bug';
+export const TICKET_TYPE_LABEL: Record<TicketType, string> = { incident: 'Incident', change: 'Change', bug: 'Bug' };
+/** French labels for the partner (FDF) login. Written directly so the DOM translator, which maps the
+ *  "Change" button to "Modifier", never touches them. */
+export const TICKET_TYPE_LABEL_FR: Record<TicketType, string> = { incident: 'Incident', change: 'Changement', bug: 'Bug' };
+
 export interface ConciergeTicket {
   id: string;
   ticketNumber: string;
@@ -59,6 +65,8 @@ export interface ConciergeTicket {
   /** YYYY-MM this ticket is billed in. Null = bill in the month it was raised.
    *  Lets work raised in August be invoiced in September. */
   billingMonth: string | null;
+  /** incident / change / bug (migration 067). Null = not classified yet. */
+  ticketType: TicketType | null;
   source: 'email' | 'manual' | 'api' | 'zoho_desk_legacy';
   senderEmail: string | null;
   senderName: string | null;
@@ -157,10 +165,11 @@ interface ConciergeState {
     senderEmail?: string | null;
     senderName?: string | null;
     estimatedHours?: number | null;
+    ticketType?: TicketType | null;
     billingMonth?: string | null;
   }) => Promise<{ ok: boolean; id?: string; message?: string }>;
   updateTicket: (id: string, patch: Partial<Pick<ConciergeTicket,
-    'assigneeEmail' | 'priority' | 'status' | 'account' | 'accountId' | 'dueDate' | 'subject' | 'description' | 'resolution' | 'estimatedHours' | 'billingMonth'
+    'assigneeEmail' | 'priority' | 'status' | 'account' | 'accountId' | 'dueDate' | 'subject' | 'description' | 'resolution' | 'estimatedHours' | 'billingMonth' | 'ticketType'
   >>) => Promise<void>;
   addInternalNote: (ticketId: string, body: string, author: string) => Promise<void>;
   logHours: (ticketId: string, hours: number, notes: string, userEmail: string) => Promise<void>;
@@ -184,7 +193,7 @@ function isMissingColumn(message: string, column: string): boolean {
 }
 
 /** Columns a not-yet-migrated database may reject. */
-const OPTIONAL_TICKET_COLUMNS = ['billing_month', 'estimated_hours'] as const;
+const OPTIONAL_TICKET_COLUMNS = ['billing_month', 'estimated_hours', 'ticket_type'] as const;
 
 /**
  * Run a ticket write, dropping any optional column the database says it does
@@ -234,6 +243,7 @@ function rowToTicket(row: any): ConciergeTicket {
     hoursLogged: Number(row.hours_logged ?? 0),
     estimatedHours: row.estimated_hours == null ? null : Number(row.estimated_hours),
     billingMonth: row.billing_month ?? null,
+    ticketType: (['incident', 'change', 'bug'].includes(row.ticket_type) ? row.ticket_type : null) as TicketType | null,
     source: (row.source ?? 'zoho_desk_legacy') as ConciergeTicket['source'],
     senderEmail: row.sender_email ?? null,
     senderName: row.sender_name ?? null,
@@ -495,6 +505,7 @@ export const useConciergeStore = create<ConciergeState>((set, get) => ({
     // keep working on a live DB where migration 026/032 hasn't been applied.
     if (input.estimatedHours != null) row.estimated_hours = input.estimatedHours;
     if (input.billingMonth) row.billing_month = input.billingMonth;
+    if (input.ticketType) row.ticket_type = input.ticketType;
     const { error } = await writeTicketRow(row, (r) => supabase.from('tickets').insert(r));
     if (error) return { ok: false, message: error.message };
     await get().loadFromSupabase();
@@ -515,6 +526,7 @@ export const useConciergeStore = create<ConciergeState>((set, get) => ({
     if ('resolution' in patch) row.resolution = patch.resolution;
     if ('estimatedHours' in patch) row.estimated_hours = patch.estimatedHours;
     if ('billingMonth' in patch) row.billing_month = patch.billingMonth;
+    if ('ticketType' in patch) row.ticket_type = patch.ticketType;
 
     /* Resolved Date follows the transition, not the save: entering the closed
      * bucket (Resolved/Closed) stamps when, leaving it clears the stamp so the
@@ -542,6 +554,7 @@ export const useConciergeStore = create<ConciergeState>((set, get) => ({
     if (stampedResolvedAt !== undefined) applied.resolvedAt = stampedResolvedAt;
     if (dropped.includes('estimated_hours')) delete applied.estimatedHours;
     if (dropped.includes('billing_month')) delete applied.billingMonth;
+    if (dropped.includes('ticket_type')) delete applied.ticketType;
     set((s) => ({
       tickets: s.tickets.map((t) => t.id === id ? { ...t, ...applied } as ConciergeTicket : t),
     }));

@@ -22,7 +22,7 @@ import {
 } from '../../types/staffing';
 import { useStaffingStore } from '../../store/useStaffingStore';
 import { chipStyle } from '../../lib/chipStyle';
-import { SuggestedProfiles } from './SuggestedProfiles';
+import { IndiaMatchingResumesButton } from './MatchingResumes';
 
 interface Props {
   requisitionId: string;
@@ -323,7 +323,7 @@ export function CandidatePipeline({ requisitionId, candidates, onUpdate }: Props
       })()}
 
       <div className="mt-3">
-        <SuggestedProfiles requisitionId={requisitionId} defaultOpen={false} />
+        <IndiaMatchingResumesButton requisitionId={requisitionId} />
       </div>
     </div>
   );

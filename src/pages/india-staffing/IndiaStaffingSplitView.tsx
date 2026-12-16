@@ -23,7 +23,7 @@ import { ShareToReferralsToggle, isInternalAccountName } from '../../components/
 import { JobCodeChip } from '../../components/staffing/JobCodeChip';
 import { ReqHealthBadge } from '../../components/staffing/ReqHealthBadge';
 import { healthRowClass } from '../../lib/reqHealthStyle';
-import { SuggestedProfiles } from '../../components/staffing/SuggestedProfiles';
+import { IndiaMatchingResumesButton } from '../../components/staffing/MatchingResumes';
 import { approvedCostInrPerMonth, approvedCost, formatRate, STANDARD_MARGIN_PCT } from '../../lib/margin';
 
 const STATUS_OPTIONS: StaffingStatus[] = ['Open', 'In Progress', 'On Hold', 'Closed Won', 'Closed Lost', 'Cancelled'];
@@ -227,6 +227,7 @@ export function IndiaStaffingSplitView({ rows, onSave, onDelete }: Props) {
                   </div>
                 )}
               </div>
+              <IndiaMatchingResumesButton key={`match-${selected.id}`} requisitionId={selected.id} className="flex-shrink-0" />
               <button
                 type="button"
                 onClick={() => {
@@ -348,9 +349,6 @@ export function IndiaStaffingSplitView({ rows, onSave, onDelete }: Props) {
                 <span>AI Prob: <strong className="text-ink/80">{selected.aiProbability}%</strong></span>
                 <span className="text-line">·</span>
                 <span>Risk: <strong className="text-ink/80 capitalize">{selected.risk}</strong></span>
-              </div>
-              <div className="md:col-span-2">
-                <SuggestedProfiles key={selected.id} requisitionId={selected.id} />
               </div>
             </div>
           </>

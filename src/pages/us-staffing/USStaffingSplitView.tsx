@@ -21,7 +21,9 @@ import { useMemo, useState } from 'react';
 import type { InputHTMLAttributes, SelectHTMLAttributes, TextareaHTMLAttributes } from 'react';
 import { Building2, Trash2, ArrowRight, Filter } from 'lucide-react';
 import type { USStaffingAccount, USStaffingRequisition, USStaffingStage } from '../../types/usStaffing';
-import { US_STAGE_COLORS } from '../../types/usStaffing';
+import { US_STAGE_COLORS, US_WORK_MODES } from '../../types/usStaffing';
+import { FindMatchingResumesButton } from '../../components/staffing/MatchingResumes';
+import { approvedCost, formatRate, STANDARD_MARGIN_PCT } from '../../lib/margin';
 import { Card } from '../../components/ui';
 import { chipStyle } from '../../lib/chipStyle';
 import { ShareToReferralsToggle, isInternalAccountName } from '../../components/staffing/ShareToReferralsToggle';
@@ -223,6 +225,12 @@ export function USStaffingSplitView({ reqs, accounts, onSave, onDelete }: Props)
                   </span>
                 </div>
               </div>
+              <FindMatchingResumesButton key={`match-${selected.id}`} className="flex-shrink-0" req={{
+                id: selected.id, scope: 'us', title: selected.role,
+                job_description: selected.job_description || selected.notes || null,
+                location: selected.location || null, work_mode: selected.work_mode || null,
+                budget_per_hour_usd: selected.budget_per_hour_usd ?? null,
+              }} />
               <button
                 type="button"
                 onClick={() => {
@@ -274,6 +282,34 @@ export function USStaffingSplitView({ reqs, accounts, onSave, onDelete }: Props)
                   onChange={(e) => onSave(selected.id, 'closure_date', e.target.value)}
                   className="mt-1"
                 />
+              </div>
+              <div>
+                <label className="text-xs font-semibold text-muted uppercase tracking-wider">Work Mode</label>
+                <Select value={selected.work_mode || ''} onChange={(e) => onSave(selected.id, 'work_mode', e.target.value)} className="mt-1">
+                  <option value="">—</option>
+                  {US_WORK_MODES.map((m) => <option key={m} value={m}>{m}</option>)}
+                </Select>
+              </div>
+              <div>
+                <label className="text-xs font-semibold text-muted uppercase tracking-wider">Location</label>
+                <Input key={`loc-${selected.id}`} defaultValue={selected.location || ''} placeholder="e.g. Dallas, TX"
+                  onBlur={(e) => { if (e.target.value !== (selected.location || '')) onSave(selected.id, 'location', e.target.value.trim()); }}
+                  className="mt-1" />
+              </div>
+              <div>
+                <label className="text-xs font-semibold text-muted uppercase tracking-wider">Budget / hr (USD)</label>
+                <div className="relative mt-1">
+                  <span className="absolute left-3 top-1/2 -translate-y-1/2 text-sm text-muted pointer-events-none">$</span>
+                  <Input key={`bud-${selected.id}`} type="number" min={0.01} step="0.01" defaultValue={selected.budget_per_hour_usd ?? ''}
+                    onBlur={(e) => onSave(selected.id, 'budget_per_hour_usd', e.target.value)} className="pl-7" />
+                </div>
+              </div>
+              <div>
+                <label className="text-xs font-semibold text-muted uppercase tracking-wider">Approved cost / hr</label>
+                <div className="mt-1 px-3 py-2 rounded-lg border border-line bg-surface-2/50 text-sm font-semibold text-ink tabular-nums">
+                  {selected.budget_per_hour_usd ? formatRate(approvedCost(selected.budget_per_hour_usd, STANDARD_MARGIN_PCT), 'usd_hour') : '—'}
+                </div>
+                <p className="text-[11px] text-muted mt-1">Budget less {STANDARD_MARGIN_PCT}%. Used to flag candidates over budget.</p>
               </div>
               <div className="md:col-span-2">
                 <ShareToReferralsToggle checked={!!selected.share_to_referrals} internal={isInternalAccountName(selectedAcct?.name)}

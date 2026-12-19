@@ -19,12 +19,18 @@
  * (PDF, Word .docx, text), the ADLC Incident diagnosis (accepted first), the latest org deep dive,
  * the latest Deep Dive from code, the latest independent code review, and the knowledge base.
  *
- *   build     stage 5  the code change for the APPROVED changes, from the metadata on the ticket
- *                      (human code review follows; see build_deploy.ts)
+ *   build     stage 5  the code change for the APPROVED changes. Source: the org itself when an org
+ *                      login is given (saved login for the ticket's account, or entered; read-only
+ *                      retrieve, production included — see org_source.ts), else the metadata
+ *                      attached to the ticket (human code review follows; see build_deploy.ts)
  *
- * Input:  { sessionId }                                → runs the pending AI step
+ * Input:  { sessionId, org? }                          → runs the pending AI step; for a build, org =
+ *                                                        { useSaved } | { loginUrl, username, password, token }
+ *         { action: 'check_org', ticketId, useSaved | loginUrl, … } → logs in, returns the org's name and type
  *         { action: 'deploy', sessionId, buildId, useSaved | loginUrl, username, password, token }
- *                                                      → deploys an approved build to a sandbox (checkOnly: validate)
+ *                                                      → deploys an approved build (checkOnly: validate). Sandbox /
+ *                                                        Developer Edition: reviewer. Production: validate at stage 5,
+ *                                                        deploy only after the approver's sign-off
  *         { action: 'load', ticketId, useSaved | loginUrl, username, password, token, checkOnly }
  *                                                      → loads ALL the metadata attached to the ticket into a sandbox /
  *                                                        Developer Edition org (e.g. the client's package), no tests
@@ -42,6 +48,7 @@ const env = (name: string) => Deno.env.get(name);
 // @ts-expect-error esm.sh
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { buildStep, ticketDocuments, loadTicketCode, packageBuild, convertPackage, startDeploy, checkDeploy, assertDeployable, DeployError } from './build_deploy.ts';
+import { isProductionOrg, orgLabel, type OrgConn } from './org_source.ts';
 
 const ANTHROPIC_API_KEY = env('ANTHROPIC_API_KEY');
 const SUPABASE_URL = env('SUPABASE_URL')!;
@@ -370,7 +377,7 @@ TASK. pattern: the reusable failure pattern in one sentence, no client names. si
 
 /* ------------------------------------------------------------ run */
 
-async function runStep(admin: Db, sessionId: string, by: string) {
+async function runStep(admin: Db, sessionId: string, by: string, conn: OrgConn | null = null) {
   const { data: s } = await admin.from('ticket_review_sessions').select('*').eq('id', sessionId).maybeSingle();
   if (!s?.generating) return;
   const kind = s.generating as string;
@@ -381,7 +388,7 @@ async function runStep(admin: Db, sessionId: string, by: string) {
     if (kind === 'build') {
       const ctx = ((await admin.from('ticket_review_events').select('detail').eq('session_id', sessionId)
         .eq('action', 'Build requested').order('at', { ascending: false }).limit(1)).data ?? [])[0]?.detail ?? null;
-      const b = await buildStep(admin, ANTHROPIC_API_KEY!, MODEL, s, items, ctx);
+      const b = await buildStep(admin, ANTHROPIC_API_KEY!, MODEL, s, items, ctx, conn);
       const { error } = await admin.rpc('review_ai_put_build', {
         p_session: sessionId, p_summary: b.summary, p_files: b.files, p_tests: b.tests, p_source_note: b.note,
         p_context: ctx, p_by: by, p_model: MODEL, p_usage: b.usage,
@@ -446,36 +453,45 @@ async function orgInfo(instanceUrl: string, sessionId: string): Promise<Row> {
 
 async function deploy(db: Db, admin: Db, email: string, b: Row) {
   const sessionId = String(b.sessionId ?? ''); const buildId = String(b.buildId ?? '');
-  const { data: s } = await db.from('ticket_review_sessions').select('id, ticket_id, reviewer_email, stage').eq('id', sessionId).maybeSingle();
+  const { data: s } = await db.from('ticket_review_sessions').select('id, ticket_id, reviewer_email, approver_email, stage, prod_status').eq('id', sessionId).maybeSingle();
   if (!s) throw new UserError('Review not found, or you do not have access to it.', 404);
-  if (String(s.reviewer_email).toLowerCase() !== email.toLowerCase()) throw new UserError(`Only the reviewer (${s.reviewer_email}) can deploy.`, 403);
+  const me = email.toLowerCase();
+  const isReviewer = String(s.reviewer_email).toLowerCase() === me;
+  const isApprover = String(s.approver_email ?? '').toLowerCase() === me;
+  if (!isReviewer && !isApprover) throw new UserError(`Only the reviewer (${s.reviewer_email}) can deploy.`, 403);
   const { data: build } = await admin.from('ticket_review_builds').select('*').eq('id', buildId).eq('session_id', sessionId).maybeSingle();
   if (!build || build.status !== 'approved') throw new UserError('The build needs a human code review approval before it can be deployed.');
 
-  const { sf, org } = await targetOrg(admin, s.ticket_id, b);
+  const { sf, org } = await targetOrg(admin, s.ticket_id, b, true);
   const checkOnly = !!b.checkOnly;
+  const prod = isProductionOrg(org);
+  if (!prod && !isReviewer) throw new UserError(`Only the reviewer (${s.reviewer_email}) can deploy to a sandbox.`, 403);
+  if (prod && !checkOnly && s.prod_status !== 'approved') {
+    throw new UserError(`${orgLabel(org)} is a production org. Tick "Validate only" to check the build there (nothing is changed); the production deploy unlocks once the approver (${s.approver_email ?? 'not named yet'}) signs off the change.`, 403);
+  }
 
   const { files: ticketFiles } = await loadTicketCode(admin, s.ticket_id);
   const pkg = await packageBuild(build, ticketFiles);
   if (pkg.members.length === 0) throw new UserError(`Nothing deployable in this build (supported: Apex classes and triggers, LWC, Aura, Flows). Not packaged: ${pkg.skipped.join(', ')}`);
   const tests = (build.test_classes ?? []) as string[];
+  if (prod && pkg.hasApex && tests.length === 0) throw new UserError('Production needs Apex tests for this build (none listed). Build again with its test classes.');
   const testLevel = tests.length ? 'RunSpecifiedTests' : 'NoTestRun';
   const { data: deployId, error } = await admin.rpc('review_deploy_begin', {
     p_session: sessionId, p_build: buildId, p_by: email, p_org_id: org.Id ?? null, p_org_name: org.Name ?? null,
     p_org_type: org.IsSandbox ? 'Sandbox' : org.OrganizationType ?? null, p_is_sandbox: !!org.IsSandbox, p_username: sf.username, p_test_level: testLevel,
-    p_check_only: checkOnly,
+    p_check_only: checkOnly, p_target: prod ? 'production' : 'sandbox',
   });
   if (error) throw new UserError(error.message);
   const log = (line: string) => admin.rpc('review_deploy_log', { p_deploy: deployId, p_line: line });
-  await log(`Logged in to ${org.Name} (${org.IsSandbox ? 'sandbox' : org.OrganizationType}) as ${sf.username}`);
+  await log(`Logged in to ${org.Name} (${org.IsSandbox ? 'sandbox' : org.OrganizationType}) as ${sf.username}${prod ? ' · PRODUCTION' : ''}`);
   await log(`Package: ${pkg.members.join(', ')}${pkg.skipped.length ? ` · not packaged: ${pkg.skipped.join(', ')}` : ''}`);
   await log(`${checkOnly ? 'VALIDATE ONLY (nothing is changed in the org) · ' : ''}${testLevel}${tests.length ? `: ${tests.join(', ')}` : ''}`);
   watchDeploy(admin, deployId as string, sf, () => startDeploy(sf.instanceUrl, sf.sessionId, pkg.zipB64, tests, { checkOnly }), checkOnly);
   return deployId as string;
 }
 
-/** Logs in to the target org (saved login for the ticket's account, or entered) and refuses non-sandbox orgs. */
-async function targetOrg(admin: Db, ticketId: string, b: Row) {
+/** Logs in to the org (saved login for the ticket's account, or entered). Refuses production unless allowed. */
+async function targetOrg(admin: Db, ticketId: string, b: Row, allowProduction = false): Promise<OrgConn> {
   let loginUrl: string; let username: string; let password: string; let token: string;
   if (b.useSaved) {
     const { data: t } = await admin.from('tickets').select('account').eq('id', ticketId).maybeSingle();
@@ -491,7 +507,7 @@ async function targetOrg(admin: Db, ticketId: string, b: Row) {
   }
   const sf = await sfLogin(loginUrl, username, password, token);
   const org = await orgInfo(sf.instanceUrl, sf.sessionId);
-  try { assertDeployable(org); } catch (e) { throw new UserError((e as DeployError).message, 403); }
+  if (!allowProduction) { try { assertDeployable(org); } catch (e) { throw new UserError((e as DeployError).message, 403); } }
   return { sf, org };
 }
 
@@ -537,7 +553,7 @@ async function loadPackage(db: Db, admin: Db, email: string, b: Row) {
   const ticketId = String(b.ticketId ?? '');
   const { data: t } = await db.from('tickets').select('id').eq('id', ticketId).maybeSingle();
   if (!t) throw new UserError('Ticket not found, or you do not have access to it.', 404);
-  const { files, note } = await loadTicketCode(admin, ticketId);
+  const { files, note } = await loadTicketCode(admin, ticketId, { skipOrgSnapshots: true });
   if (files.length === 0) throw new UserError('No package on this ticket. Attach the metadata (.zip) to the ticket first.');
   let pkg;
   try { pkg = await convertPackage(files); } catch (e) { throw new UserError((e as Error).message); }
@@ -579,6 +595,14 @@ Deno.serve(async (req: Request) => {
       const deployId = await deploy(db, admin, email, b);
       return reply({ ok: true, deployId });
     }
+    if (b.action === 'check_org') {
+      const admin = createClient(SUPABASE_URL, SERVICE_KEY, { auth: { persistSession: false } });
+      const { data: t } = await db.from('tickets').select('id').eq('id', String(b.ticketId ?? '')).maybeSingle();
+      if (!t) throw new UserError('Ticket not found, or you do not have access to it.', 404);
+      const { sf, org } = await targetOrg(admin, t.id, b, true);
+      return reply({ ok: true, org: { name: org.Name ?? null, type: org.IsSandbox ? 'Sandbox' : org.OrganizationType ?? null,
+        isSandbox: !!org.IsSandbox, production: isProductionOrg(org), username: sf.username } });
+    }
     if (b.action === 'load') {
       const admin = createClient(SUPABASE_URL, SERVICE_KEY, { auth: { persistSession: false } });
       const deployId = await loadPackage(db, admin, email, b);
@@ -588,13 +612,30 @@ Deno.serve(async (req: Request) => {
     if (!sessionId) throw new UserError('sessionId required');
 
     // Access check as the caller (RLS: authorised users only).
-    const { data: s, error } = await db.from('ticket_review_sessions').select('id, generating').eq('id', sessionId).maybeSingle();
+    const { data: s, error } = await db.from('ticket_review_sessions').select('id, ticket_id, generating').eq('id', sessionId).maybeSingle();
     if (error) throw new UserError(error.message, 500);
     if (!s) throw new UserError('Review not found, or you do not have access to it.', 404);
     if (!s.generating) return reply({ ok: true, generating: null });
 
     const admin = createClient(SUPABASE_URL, SERVICE_KEY, { auth: { persistSession: false } });
-    const work = runStep(admin, sessionId, email);
+    // A build reads the code from the org when a login is given; with nothing attached to the
+    // ticket it falls back to the saved login for the ticket's account. Logged in here, so a bad
+    // login is reported at once (the password is used for this run only).
+    let conn: OrgConn | null = null;
+    if (s.generating === 'build') {
+      let want: Row | null = b.org && typeof b.org === 'object' ? b.org as Row : null;
+      if (!want && (await loadTicketCode(admin, s.ticket_id)).files.length === 0) want = { useSaved: true, auto: true };
+      if (want) {
+        try { conn = await targetOrg(admin, s.ticket_id, want, true); } catch (e) {
+          const msg = want.auto
+            ? `No code on the ticket and no saved org login to read it from (${(e as Error).message}). Choose an org login under Build, or attach the metadata, then build again.`
+            : (e as Error).message;
+          await admin.rpc('review_ai_error', { p_session: sessionId, p_error: msg });
+          throw new UserError(msg, e instanceof UserError ? e.status : 400);
+        }
+      }
+    }
+    const work = runStep(admin, sessionId, email, conn);
     // @ts-expect-error Supabase edge runtime global
     if (typeof EdgeRuntime !== 'undefined') EdgeRuntime.waitUntil(work); else await work;
     return reply({ ok: true, generating: s.generating });

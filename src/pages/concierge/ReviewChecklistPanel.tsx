@@ -16,7 +16,9 @@ import {
  * Six stages; the AI proposes at each one (edge function concierge-review-checklist) and the
  * named reviewer decides every item before the next stage unlocks. Gates are enforced on the
  * server by the review_* database functions — this panel only shows state and calls them.
- * Changing an earlier stage clears the later ones (server side). Deployment is record-only:
+ * Changing an earlier stage clears the later ones (server side). Build reads the code from the org
+ * login (or the attached metadata); deploy goes to a sandbox, or validates in production and, after
+ * the approver's sign-off, promotes to production. Older note:
  * the Cockpit never writes to a client org; production stays locked until the named approver
  * (not the reviewer) records the change approval.
  *
@@ -32,6 +34,9 @@ interface Session {
   deploy_target: string | null; deploy_status: 'not_deployed' | 'succeeded' | 'failed'; deploy_ref: string | null;
   deploy_log: string | null; deployed_by: string | null; deployed_at: string | null;
   prod_status: 'locked' | 'approved'; prod_approved_by: string | null; prod_approved_at: string | null; prod_ref: string | null;
+  deploy_kind?: 'sandbox' | 'production_validation' | null;
+  prod_deploy_status?: 'not_deployed' | 'succeeded' | 'failed'; prod_deploy_target?: string | null; prod_deploy_ref?: string | null;
+  prod_deployed_by?: string | null; prod_deployed_at?: string | null;
   generating: string | null; generating_since: string | null; error: string | null; created_at: string;
 }
 interface Item {
@@ -47,8 +52,9 @@ interface Build {
   test_classes: string[]; source_note: string | null; ai_assisted: boolean; reviewed_by: string | null; reviewed_at: string | null;
   review_note: string | null; created_at: string;
 }
+interface OrgCheck { name: string | null; type: string | null; isSandbox: boolean; production: boolean; username: string }
 interface Deploy {
-  id: string; build_id: string | null; kind?: 'build' | 'baseline'; check_only?: boolean; status: 'running' | 'succeeded' | 'failed'; org_name: string | null; org_type: string | null;
+  id: string; build_id: string | null; kind?: 'build' | 'baseline'; check_only?: boolean; target?: 'sandbox' | 'production'; status: 'running' | 'succeeded' | 'failed'; org_name: string | null; org_type: string | null;
   sf_username: string | null; sf_deploy_id: string | null; test_level: string | null; tests_run: number | null; tests_failed: number | null;
   log: string; started_by: string | null; started_at: string; finished_at: string | null;
 }
@@ -126,6 +132,11 @@ export function ReviewChecklistPanel({ ticketId, ticketNumber }: { ticketId: str
   const [reviewNote, setReviewNote] = useState('');
   const [login, setLogin] = useState({ mode: 'saved', url: 'sandbox', username: '', password: '', token: '' });
   const [deploying, setDeploying] = useState(false);
+  const [orgCheck, setOrgCheck] = useState<OrgCheck | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [buildSrc, setBuildSrc] = useState<'org' | 'files'>('org');
+  const [savedOrg, setSavedOrg] = useState<{ username: string | null; last_org_name: string | null } | null>(null);
+  const [attachedCount, setAttachedCount] = useState(0);
   const [checkOnly, setCheckOnly] = useState(false);
   const [baselines, setBaselines] = useState<Deploy[]>([]);
   const [loadOnly, setLoadOnly] = useState(false);
@@ -150,6 +161,15 @@ export function ReviewChecklistPanel({ ticketId, ticketNumber }: { ticketId: str
   const [noteState, setNoteState] = useState<'idle' | 'posting' | 'posted'>('idle');
 
   const load = useCallback(async () => {
+    const { data: tk } = await supabase.from('tickets').select('account').eq('id', ticketId).maybeSingle();
+    const acct = String((tk as { account?: string } | null)?.account ?? '').trim().toLowerCase();
+    if (acct) {
+      const { data: oc } = await supabase.from('concierge_org_connections').select('sf_username, last_org_name').eq('account_key', acct).maybeSingle();
+      setSavedOrg(oc ? { username: (oc as { sf_username: string | null }).sf_username, last_org_name: (oc as { last_org_name: string | null }).last_org_name } : null);
+    } else setSavedOrg(null);
+    const { count } = await supabase.from('ticket_attachments').select('id', { count: 'exact', head: true })
+      .eq('ticket_id', ticketId).eq('is_inline', false);
+    setAttachedCount(count ?? 0);
     const { data: bl } = await supabase.from('ticket_review_deploys').select('*')
       .eq('ticket_id', ticketId).eq('kind', 'baseline').order('started_at', { ascending: false }).limit(5);
     setBaselines((bl ?? []) as Deploy[]);
@@ -364,11 +384,27 @@ export function ReviewChecklistPanel({ ticketId, ticketNumber }: { ticketId: str
   const prodBlock = () => session && (
     <div className="rounded-md border border-line bg-surface p-3 text-xs">
       {session.prod_status === 'approved' ? (
-        <div className="flex items-center gap-2 text-emerald-800"><Unlock size={14} /> Production promotion approved by {session.prod_approved_by} · {session.prod_ref} · {session.prod_approved_at ? fmt(session.prod_approved_at) : ''}</div>
+        <div className="space-y-2">
+          <div className="flex items-center gap-2 text-emerald-800"><Unlock size={14} /> Production promotion approved by {session.prod_approved_by} · {session.prod_ref} · {session.prod_approved_at ? fmt(session.prod_approved_at) : ''}</div>
+          {session.prod_deploy_status && session.prod_deploy_status !== 'not_deployed' && (
+            <div className={session.prod_deploy_status === 'succeeded' ? 'font-semibold text-emerald-800' : 'font-semibold text-red-800'}>
+              Production deployment {session.prod_deploy_status} · {session.prod_deploy_target}{session.prod_deploy_ref ? ` · ${session.prod_deploy_ref}` : ''} · {session.prod_deployed_by} {session.prod_deployed_at ? fmt(session.prod_deployed_at) : ''}</div>
+          )}
+          {(isReviewer || isApprover) && approvedBuild && session.prod_deploy_status !== 'succeeded' && !deployRunning && !generating && (
+            <div className="space-y-2 rounded-md border border-red-200 bg-red-50/40 p-2">
+              <div className="font-semibold text-ink">Promote build v{approvedBuild.version} to production</div>
+              {loginFields('any', true)}
+              <Button size="sm" disabled={deploying || busy || !loginReady || !orgCheck?.production}
+                onClick={() => { if (window.confirm(`Deploy build v${approvedBuild.version} to PRODUCTION (${orgCheck?.name ?? ''})? This changes the live org.`)) { void deployNow(false); } }}>
+                {deploying ? <Loader2 size={14} className="animate-spin" /> : null} Deploy to production</Button>
+              <p className="text-[11px] text-muted">{orgCheck && !orgCheck.production ? 'That login is not a production org.' : 'Check the org first; the button unlocks for a production login.'}</p>
+            </div>
+          )}
+        </div>
       ) : (
         <div className="space-y-2">
           <div className="flex items-center gap-2 font-semibold text-ink"><Lock size={14} /> Promote to production — locked until change approval</div>
-          <div className="text-muted">Approver: {session.approver_email ?? 'not named yet (set it under People)'}. The reviewer cannot approve their own change.</div>
+          <div className="text-muted">Approver: {session.approver_email ?? 'not named yet (set it under People)'}. The reviewer cannot approve their own change. Needs a successful sandbox deployment or a passing production validation at stage 5.</div>
           {isApprover && stage >= 6 && session.deploy_status === 'succeeded' && (
             <div className="flex gap-2">
               <input type="text" className="flex-1 rounded-md border border-line bg-surface px-2 py-1" value={prodRef}
@@ -381,18 +417,43 @@ export function ReviewChecklistPanel({ ticketId, ticketNumber }: { ticketId: str
     </div>
   );
 
+  const invoke = async (body: Record<string, unknown>, fallback: string) => {
+    const { data, error: err } = await supabase.functions.invoke<{ ok: boolean; error?: string; org?: OrgCheck }>('concierge-review-checklist', { body });
+    let msg = data?.ok ? null : (data?.error ?? err?.message ?? fallback);
+    const c = (err as { context?: Response } | null)?.context;
+    if (c && typeof c.json === 'function') { try { const j = await c.json(); if (j?.error) msg = j.error; } catch { /* keep */ } }
+    return { data, msg };
+  };
+  const loginBody = () => login.mode === 'saved'
+    ? { useSaved: true }
+    : { loginUrl: login.url, username: login.username, password: login.password, token: login.token };
+  const loginReady = login.mode === 'saved' ? !!savedOrg : !!(login.username && login.password);
+  const checkOrg = async () => {
+    setChecking(true); setError(null); setOrgCheck(null);
+    const { data, msg } = await invoke({ action: 'check_org', ticketId, ...loginBody() }, 'Could not log in');
+    setChecking(false);
+    if (msg) setError(msg); else if (data?.org) setOrgCheck(data.org);
+  };
+  const buildNow = async () => {
+    if (!session) return;
+    setBusy(true); setError(null);
+    const { error: err } = await supabase.rpc('review_request_build', { p_session: session.id, p_context: buildCtx || null });
+    if (err) { setBusy(false); setError(err.message); return; }
+    const body: Record<string, unknown> = { sessionId: session.id };
+    if (buildSrc === 'org') body.org = loginBody();
+    const { msg } = await invoke(body, 'Could not start the build');
+    if (msg) setError(msg);
+    setBuildCtx(''); setLogin((l) => ({ ...l, password: '', token: '' }));
+    await load(); setBusy(false);
+  };
+
   const latestBuild = builds[0];
   const approvedBuild = builds.find((b) => b.status === 'approved');
-  const deployNow = async () => {
+  const deployNow = async (validate = checkOnly) => {
     if (!session || !approvedBuild) return;
     setDeploying(true); setError(null);
-    const body = login.mode === 'saved'
-      ? { action: 'deploy', sessionId: session.id, buildId: approvedBuild.id, useSaved: true, checkOnly }
-      : { action: 'deploy', sessionId: session.id, buildId: approvedBuild.id, loginUrl: login.url, username: login.username, password: login.password, token: login.token, checkOnly };
-    const { data, error: err } = await supabase.functions.invoke<{ ok: boolean; error?: string }>('concierge-review-checklist', { body });
-    let msg = data?.ok ? null : (data?.error ?? err?.message ?? 'Deploy failed to start');
-    const ctx = (err as { context?: Response } | null)?.context;
-    if (ctx && typeof ctx.json === 'function') { try { const j = await ctx.json(); if (j?.error) msg = j.error; } catch { /* keep */ } }
+    const prodNoApproval = orgCheck?.production && session.prod_status !== 'approved';
+    const { msg } = await invoke({ action: 'deploy', sessionId: session.id, buildId: approvedBuild.id, ...loginBody(), checkOnly: validate || !!prodNoApproval }, 'Deploy failed to start');
     setDeploying(false);
     if (msg) setError(msg);
     setLogin((l) => ({ ...l, password: '', token: '' }));
@@ -415,19 +476,20 @@ export function ReviewChecklistPanel({ ticketId, ticketNumber }: { ticketId: str
     await load();
   };
 
-  const loginFields = () => (
+  const loginFields = (mode: 'sandbox' | 'any' = 'sandbox', withCheck = false) => (
     <div className="space-y-2">
       <div className="flex flex-wrap gap-3 text-xs">
-        <label className="inline-flex items-center gap-1"><input type="radio" checked={login.mode === 'saved'} onChange={() => setLogin({ ...login, mode: 'saved' })} /> Saved login for this ticket's account</label>
-        <label className="inline-flex items-center gap-1"><input type="radio" checked={login.mode === 'enter'} onChange={() => setLogin({ ...login, mode: 'enter' })} /> Enter a sandbox / Developer Edition login</label>
+        <label className="inline-flex items-center gap-1"><input type="radio" checked={login.mode === 'saved'} onChange={() => { setLogin({ ...login, mode: 'saved' }); setOrgCheck(null); }} />
+          Saved login for this ticket's account{savedOrg ? ` (${savedOrg.username ?? ''}${savedOrg.last_org_name ? ` · ${savedOrg.last_org_name}` : ''})` : ' — none saved'}</label>
+        <label className="inline-flex items-center gap-1"><input type="radio" checked={login.mode === 'enter'} onChange={() => { setLogin({ ...login, mode: 'enter' }); setOrgCheck(null); }} /> Enter a login</label>
       </div>
       {login.mode === 'enter' && (
         <div className="grid gap-2 sm:grid-cols-2">
           <label className="text-xs font-semibold text-muted">Org
             <select className="mt-1 block w-full rounded-md border border-line bg-surface px-2 py-1.5 text-sm text-ink" value={login.url}
-              onChange={(e) => setLogin({ ...login, url: e.target.value })}>
+              onChange={(e) => { setLogin({ ...login, url: e.target.value }); setOrgCheck(null); }}>
               <option value="sandbox">Sandbox (test.salesforce.com)</option>
-              <option value="production">Developer Edition (login.salesforce.com)</option>
+              <option value="production">{mode === 'any' ? 'Production or Developer Edition (login.salesforce.com)' : 'Developer Edition (login.salesforce.com)'}</option>
             </select>
           </label>
           <Input label="Username" value={login.username} onChange={(e) => setLogin({ ...login, username: e.target.value })} autoComplete="off" />
@@ -435,7 +497,19 @@ export function ReviewChecklistPanel({ ticketId, ticketNumber }: { ticketId: str
           <Input label="Security token" type="password" value={login.token} onChange={(e) => setLogin({ ...login, token: e.target.value })} autoComplete="off" />
         </div>
       )}
-      <p className="text-[11px] text-muted">Sandboxes and Developer Edition orgs only; production orgs are refused. The password is used for this run only and is not saved.</p>
+      {withCheck && (
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <Button size="sm" variant="secondary" disabled={checking || !loginReady} onClick={() => { void checkOrg(); }}>
+            {checking ? <Loader2 size={14} className="animate-spin" /> : null} Check org</Button>
+          {orgCheck && (
+            <span className={`rounded px-1.5 py-0.5 font-semibold ${orgCheck.production ? 'bg-red-100 text-red-900' : 'bg-emerald-100 text-emerald-900'}`}>
+              {orgCheck.production ? 'PRODUCTION' : orgCheck.isSandbox ? 'Sandbox' : orgCheck.type}: {orgCheck.name} · {orgCheck.username}</span>
+          )}
+        </div>
+      )}
+      <p className="text-[11px] text-muted">{mode === 'any'
+        ? 'The org type is checked at login. Production: validate first (nothing is changed); the deploy unlocks after the approver signs off. The password is used for this run only and is not saved.'
+        : 'Sandboxes and Developer Edition orgs only; production orgs are refused. The password is used for this run only and is not saved.'}</p>
     </div>
   );
 
@@ -475,14 +549,25 @@ export function ReviewChecklistPanel({ ticketId, ticketNumber }: { ticketId: str
       <div className="space-y-2 rounded-md border border-line bg-surface p-3">
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-sm font-semibold text-ink">Build</span>
-          <span className="text-[11px] text-muted">AI drafts the change and its tests from the approved changes ({changes.filter((c) => c.decision === 'approved').map((c) => c.code).join(', ') || '—'}) and the metadata attached to the ticket. A person reviews the code before anything is deployed.</span>
+          <span className="text-[11px] text-muted">AI drafts the change and its tests from the approved changes ({changes.filter((c) => c.decision === 'approved').map((c) => c.code).join(', ') || '—'}), reading the current code from the org (or from the metadata attached to the ticket). A person reviews the code before anything is deployed.</span>
         </div>
+        {isReviewer && atStage5 && (
+          <div className="space-y-2 rounded-md border border-line/60 p-2 text-xs">
+            <div className="font-semibold text-ink">Read the current code from</div>
+            <div className="flex flex-wrap gap-3">
+              <label className="inline-flex items-center gap-1"><input type="radio" checked={buildSrc === 'org'} onChange={() => setBuildSrc('org')} /> The org (read-only; production is fine)</label>
+              <label className="inline-flex items-center gap-1"><input type="radio" checked={buildSrc === 'files'} onChange={() => setBuildSrc('files')} disabled={attachedCount === 0} /> Files attached to the ticket ({attachedCount})</label>
+            </div>
+            {buildSrc === 'org' && loginFields('any', true)}
+            {buildSrc === 'org' && <p className="text-[11px] text-muted">Only the classes, triggers, LWC, Aura and flows the approved changes touch are retrieved. The snapshot is filed on the ticket (org-retrieve-….zip) and used by the code review and the deploy.</p>}
+          </div>
+        )}
         {isReviewer && atStage5 && (
           <div className="flex flex-wrap items-end gap-2">
             <div className="min-w-[16rem] flex-1"><Input label="Build instructions (optional)" value={buildCtx} onChange={(e) => setBuildCtx(e.target.value)}
               placeholder="e.g. classes to change, naming, keep the existing fault path" /></div>
-            <Button size="sm" variant={latestBuild ? 'secondary' : 'primary'} disabled={!canEdit || deployRunning}
-              onClick={() => { void call('review_request_build', { p_session: session!.id, p_context: buildCtx || null }, true).then(() => setBuildCtx('')); }}>
+            <Button size="sm" variant={latestBuild ? 'secondary' : 'primary'} disabled={!canEdit || deployRunning || (buildSrc === 'org' && !loginReady)}
+              onClick={() => { void buildNow(); }}>
               {latestBuild ? 'Build again' : 'Generate build (AI)'}</Button>
           </div>
         )}
@@ -524,15 +609,17 @@ export function ReviewChecklistPanel({ ticketId, ticketNumber }: { ticketId: str
       {/* DEPLOY */}
       <div className="space-y-2 rounded-md border border-line bg-surface p-3">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="text-sm font-semibold text-ink">Deploy to sandbox</span>
-          <span className="text-[11px] text-muted">Metadata API deploy of the approved build with its tests (RunSpecifiedTests). Sandboxes and Developer Edition orgs only; production orgs are refused.</span>
+          <span className="text-sm font-semibold text-ink">Deploy</span>
+          <span className="text-[11px] text-muted">Metadata API deploy of the approved build with its tests (RunSpecifiedTests). Sandbox or Developer Edition: deploy, then promote to production after sign-off. Production login: validate here (changes nothing); the production deploy unlocks after the approver signs off.</span>
         </div>
         {isReviewer && atStage5 && approvedBuild && !deployRunning && (
           <div className="space-y-2">
-            {loginFields()}
-            <label className="inline-flex items-center gap-1 text-xs"><input type="checkbox" checked={checkOnly} onChange={(e) => setCheckOnly(e.target.checked)} /> Validate only (compile and run the tests, change nothing)</label>
-            <Button size="sm" disabled={deploying || busy || (login.mode === 'enter' && (!login.username || !login.password))} onClick={() => { void deployNow(); }}>
-              {deploying ? <Loader2 size={14} className="animate-spin" /> : null} {checkOnly ? `Validate build v${approvedBuild.version}` : `Deploy build v${approvedBuild.version} to sandbox`}</Button>
+            {loginFields('any', true)}
+            {orgCheck?.production
+              ? <p className="text-xs font-semibold text-red-800">Production org: this runs as a validation only (compile and run the tests, nothing is changed). A passing validation counts as the stage-5 deployment, so the change can go straight to production after the approver signs off.</p>
+              : <label className="inline-flex items-center gap-1 text-xs"><input type="checkbox" checked={checkOnly} onChange={(e) => setCheckOnly(e.target.checked)} /> Validate only (compile and run the tests, change nothing)</label>}
+            <Button size="sm" disabled={deploying || busy || !loginReady} onClick={() => { void deployNow(); }}>
+              {deploying ? <Loader2 size={14} className="animate-spin" /> : null} {orgCheck?.production ? `Validate build v${approvedBuild.version} in production` : checkOnly ? `Validate build v${approvedBuild.version}` : `Deploy build v${approvedBuild.version}${orgCheck ? ` to ${orgCheck.name}` : ''}`}</Button>
           </div>
         )}
         {!approvedBuild && <p className="text-xs text-muted">Waiting for an approved build.</p>}
@@ -540,6 +627,7 @@ export function ReviewChecklistPanel({ ticketId, ticketNumber }: { ticketId: str
           <div key={d.id} className={`rounded-md border p-2 text-xs ${d.status === 'succeeded' ? 'border-emerald-300 bg-emerald-50 text-emerald-900' : d.status === 'failed' ? 'border-red-300 bg-red-50 text-red-900' : 'border-sky-300 bg-sky-50 text-sky-900'}`}>
             <div className="flex flex-wrap items-center gap-2">
               {d.status === 'running' && <Loader2 size={12} className="animate-spin" />}
+              {d.target === 'production' && <span className="rounded bg-red-100 px-1.5 py-0.5 font-semibold text-red-900">PRODUCTION</span>}
               <span className="font-semibold">{d.check_only ? (d.status === 'running' ? 'Validating' : d.status === 'succeeded' ? 'Validation passed' : 'Validation failed') : (d.status === 'running' ? 'Deploying' : d.status === 'succeeded' ? 'Deploy succeeded' : 'Deploy failed')}</span>
               <span>build v{builds.find((b) => b.id === d.build_id)?.version ?? '—'} → {d.org_name} ({d.org_type}) as {d.sf_username}</span>
               {d.sf_deploy_id && <span>· {d.sf_deploy_id}</span>}
@@ -550,7 +638,7 @@ export function ReviewChecklistPanel({ ticketId, ticketNumber }: { ticketId: str
           </div>
         ))}
         {session?.deploy_status !== 'not_deployed' && (
-          <div className="text-[11px] text-muted">Deployment record: {session?.deploy_status} · {session?.deploy_target}{session?.deploy_ref ? ` · ${session.deploy_ref}` : ''} · {session?.deployed_by} {session?.deployed_at ? fmt(session.deployed_at) : ''}</div>
+          <div className="text-[11px] text-muted">Deployment record{session?.deploy_kind === 'production_validation' ? ' (production validation)' : ''}: {session?.deploy_status} · {session?.deploy_target}{session?.deploy_ref ? ` · ${session.deploy_ref}` : ''} · {session?.deployed_by} {session?.deployed_at ? fmt(session.deployed_at) : ''}</div>
         )}
         {isReviewer && (
           <details className="text-xs">

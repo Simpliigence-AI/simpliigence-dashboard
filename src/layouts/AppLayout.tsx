@@ -9,6 +9,7 @@ import { RouteTracker } from '../components/RouteTracker';
 import { useAuthStore } from '../store/useAuthStore';
 import { useStaffingStore } from '../store/useStaffingStore';
 import { useTimeMode } from '../hooks/useTimeMode';
+import { FeedbackButton } from '../components/FeedbackButton';
 import { useSidebarWidth } from '../hooks/useSidebarWidth';
 import { AiJobsTray } from '../components/ai/AiJobsTray';
 
@@ -174,6 +175,7 @@ export default function AppLayout() {
             </Suspense>
           )}
         </div>
+        <FeedbackButton />
         {needsCandidates && !candidatesLoaded && (
           <div role="status" className="fixed bottom-4 right-4 z-20 inline-flex items-center gap-2 rounded-full border border-line bg-surface px-3.5 py-2 text-xs font-semibold text-ink/80 shadow-lg">
             <span className="h-3 w-3 animate-spin rounded-full border-2 border-primary border-t-transparent" /> Loading candidate profiles…

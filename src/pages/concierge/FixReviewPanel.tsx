@@ -6,6 +6,9 @@ import { Button } from '../../components/ui/Button';
 import { Input, Textarea } from '../../components/ui/Input';
 import { useConciergeStore, type ConciergeAttachment } from '../../store/useConciergeStore';
 import { useAuthStore } from '../../store/useAuthStore';
+import { trackAiJob } from '../../store/useAiJobsStore';
+import { AiRunMeta } from '../../components/ai/AiRunMeta';
+import type { AnthropicUsage } from '../../lib/aiCost';
 import { ShieldCheck, Loader2, RotateCcw, StickyNote, Copy, ChevronDown, ChevronUp, AlertTriangle, CheckCircle2 } from 'lucide-react';
 
 /**
@@ -23,6 +26,8 @@ interface Review {
   created_at: string;
   created_by: string | null;
   revision: string | null;
+  model?: string | null;
+  usage?: AnthropicUsage | null;
   inputs: { fix_files?: string[]; pasted?: boolean; skipped?: string[]; accepted_diagnosis?: boolean } | null;
 }
 
@@ -57,7 +62,7 @@ export function FixReviewPanel({ ticketId, ticketNumber, attachments, acceptedVe
   useEffect(() => {
     let live = true;
     void supabase.from('ticket_fix_reviews')
-      .select('id, review_md, blocking, created_at, created_by, revision, inputs')
+      .select('id, review_md, blocking, created_at, created_by, revision, inputs, model, usage')
       .eq('ticket_id', ticketId).order('created_at', { ascending: false }).limit(20)
       .then(({ data }) => { if (live) setRuns((data ?? []) as Review[]); });
     return () => { live = false; };
@@ -77,9 +82,11 @@ export function FixReviewPanel({ ticketId, ticketNumber, attachments, acceptedVe
 
   const run = async () => {
     setRunning(true); setError(null); setNoteState('idle');
-    const { data, error: err } = await supabase.functions.invoke<{ ok: boolean; review?: Review; error?: string }>(
-      'concierge-fix-review',
-      { body: { ticketId, fileIds: picked, pastedFix: pasted.trim() || undefined, revision: revision.trim() || undefined } });
+    const { data, error: err } = await trackAiJob(`Independent review · #${ticketNumber}`,
+      supabase.functions.invoke<{ ok: boolean; review?: Review; error?: string }>(
+        'concierge-fix-review',
+        { body: { ticketId, fileIds: picked, pastedFix: pasted.trim() || undefined, revision: revision.trim() || undefined } }),
+      { href: `/concierge?ticket=${ticketId}`, ok: (r) => !r.error && !!r.data?.ok, errorOf: (r) => r.data?.error ?? r.error?.message });
     setRunning(false);
     if (err || !data?.ok || !data.review) {
       let msg = data?.error ?? err?.message ?? 'Review failed';
@@ -187,7 +194,7 @@ export function FixReviewPanel({ ticketId, ticketNumber, attachments, acceptedVe
                 <CheckCircle2 size={11} /> Not blocking
               </span>
             )}
-            <span>Run {fmt(current.created_at)} by {current.created_by ?? '—'}</span>
+            <AiRunMeta at={current.created_at} by={current.created_by} model={current.model} usage={current.usage} />
             {current.revision && <span>· {current.revision}</span>}
             {current.inputs?.fix_files && current.inputs.fix_files.length > 0 && (
               <span>· {current.inputs.fix_files.length} file{current.inputs.fix_files.length === 1 ? '' : 's'}{current.inputs.pasted ? ' + paste' : ''}</span>

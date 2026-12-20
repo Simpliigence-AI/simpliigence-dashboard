@@ -20,6 +20,7 @@ import { Drawer } from '../ui';
 import { useStaffingStore } from '../../store/useStaffingStore';
 import { useAuthStore } from '../../store/useAuthStore';
 import { db } from '../../lib/supabaseSync';
+import { trackAiJob } from '../../store/useAiJobsStore';
 import {
   matchResumes, matchContext, skillVocabulary, regionOf, contextTerms, LOCATION_FIT_LABEL, describePools,
   type MatchRequisition, type ResumeMatch, type Region,
@@ -163,7 +164,8 @@ export function MatchingResumesPanel({ req }: { req: MatchRequisition }) {
     const top = list.slice(0, 30).map((m) => m.candidate.id);
     if (!top.length) return;
     setAiBusy(true); setError(null);
-    const res = await db.aiRankResumes(req.scope, req.id, top, ctxText.trim() || undefined);
+    const res = await trackAiJob(`AI re-rank · ${req.title}`, db.aiRankResumes(req.scope, req.id, top, ctxText.trim() || undefined),
+      { ok: (r) => r.ok, errorOf: (r) => (r.ok ? undefined : r.error) });
     setAiBusy(false);
     if (!res.ok) { setError(`AI re-rank failed: ${res.error}`); return; }
     setAi((prev) => { const n = new Map(prev); for (const r of res.ranked) n.set(r.id, { fit: r.fit, reason: r.reason }); return n; });

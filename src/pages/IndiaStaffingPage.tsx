@@ -24,6 +24,7 @@ import { analyzeStaffingStatus } from '../lib/staffingAnalysis';
 import { computeStageTiming } from '../lib/staffingAlerts';
 import { computeFunnel } from '../lib/staffingFunnel';
 import { db } from '../lib/supabaseSync';
+import { trackAiJob } from '../store/useAiJobsStore';
 import { StaffingKanban } from '../components/staffing/StaffingKanban';
 import { StageFunnel } from '../components/staffing/StageFunnel';
 import { CandidatePipeline } from '../components/staffing/CandidatePipeline';
@@ -218,7 +219,12 @@ export default function IndiaStaffingPage() {
     setJdError(null);
     setJdDirty(false);
     try {
-      const res = await db.generateJobDescription(reqId, !!opts.regenerate);
+      const title = requisitions.find((r) => r.id === reqId)?.title ?? 'requisition';
+      const cached = !opts.regenerate && !!requisitions.find((r) => r.id === reqId)?.job_description?.trim();
+      const call = db.generateJobDescription(reqId, !!opts.regenerate);
+      // Only a real generation is an AI job; opening a saved JD is instant.
+      const res = cached ? await call : await trackAiJob(`Job description · ${title}`, call,
+        { ok: (r) => r.ok, errorOf: (r) => (r.ok ? undefined : r.error) });
       if (res.ok) {
         setJdText(res.jobDescription);
         setJdGeneratedAt(res.generatedAt);
@@ -232,7 +238,7 @@ export default function IndiaStaffingPage() {
       setJdError((e as Error).message);
       setJdState('error');
     }
-  }, []);
+  }, [requisitions]);
 
   const closeJdDrawer = () => {
     setJdReqId(null); setJdText(''); setJdState('idle'); setJdError(null); setJdDirty(false);

@@ -10,6 +10,7 @@ import { useAuthStore } from '../store/useAuthStore';
 import { useStaffingStore } from '../store/useStaffingStore';
 import { useTimeMode } from '../hooks/useTimeMode';
 import { useSidebarWidth } from '../hooks/useSidebarWidth';
+import { AiJobsTray } from '../components/ai/AiJobsTray';
 
 /** Paths that role='employee' is allowed to visit. Anything else redirects
  *  them to /my-time. Keeps the URL-typing escape hatch closed without having
@@ -178,6 +179,7 @@ export default function AppLayout() {
             <span className="h-3 w-3 animate-spin rounded-full border-2 border-primary border-t-transparent" /> Loading candidate profiles…
           </div>
         )}
+        <AiJobsTray />
       </main>
     </div>
   );

@@ -11,6 +11,7 @@
  * same styles and footer), plus Markdown copy/download.
  */
 import { useMemo, useState } from 'react';
+import { usePersistentState, useUnsavedChanges } from '../hooks/useUnsavedChanges';
 import { Upload, Sparkles, FileText, Copy, Download, RotateCcw, Loader2, AlertCircle, Check, FileEdit, Printer, Target } from 'lucide-react';
 import { PageHeader } from '../components/shared/PageHeader';
 import { Card } from '../components/ui';
@@ -54,21 +55,24 @@ const QUICK_INSTRUCTIONS = [
 ];
 
 export default function ProfileFormatPage() {
-  const [sourceMode, setSourceMode] = useState<SourceMode>('none');
   const [fileB64, setFileB64] = useState<string | null>(null);
   const [fileName, setFileName] = useState<string>('');
-  const [resumeText, setResumeText] = useState<string>('');
-  const [instructions, setInstructions] = useState<string>('');
+  const [resumeText, setResumeText] = usePersistentState<string>('profile-format:resume-text', '');
+  // Pasted text survives a remount (file uploads don't), so come back in paste mode when there is some.
+  const [sourceMode, setSourceMode] = useState<SourceMode>(() => (resumeText ? 'text' : 'none'));
+  const [instructions, setInstructions] = usePersistentState<string>('profile-format:instructions', '');
 
   // Target-format sample (optional)
   const [targetB64, setTargetB64] = useState<string | null>(null);
   const [targetFilename, setTargetFilename] = useState<string>('');
 
-  const [draft, setDraft] = useState<string>('');
+  const [draft, setDraft] = usePersistentState<string>('profile-format:draft', '');
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [history, setHistory] = useState<Array<{ markdown: string; instructions: string; at: string }>>([]);
+  const [history, setHistory] = usePersistentState<Array<{ markdown: string; instructions: string; at: string }>>('profile-format:history', []);
   const [copied, setCopied] = useState<'md' | 'txt' | null>(null);
+  // A formatting run in flight is lost if the page is left; ask first.
+  useUnsavedChanges(running, 'A profile is still being formatted. Leave and lose it?');
 
   const handleFile = async (file: File | null) => {
     if (!file) return;

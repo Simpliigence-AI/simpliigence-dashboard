@@ -60,6 +60,35 @@ export async function listOrgComponents(sf: SfSession): Promise<OrgComponent[]> 
   ].filter((c) => c.name);
 }
 
+/**
+ * Declarative metadata the approved changes name: custom fields written Object.Field__c (CustomField),
+ * plus the record types and validation rules of those objects, so picklist and layout-free changes
+ * (values, record type availability, rules) can be built and deployed like code.
+ */
+export async function declarativeTargets(sf: SfSession, text: string): Promise<OrgComponent[]> {
+  const fields = new Map<string, string>();
+  for (const m of text.matchAll(/\b([A-Za-z][A-Za-z0-9_]*)\.([A-Za-z][A-Za-z0-9_]*__c)\b/g)) fields.set(`${m[1]}.${m[2]}`.toLowerCase(), `${m[1]}.${m[2]}`);
+  const objects = [...new Set([...fields.values()].map((f) => f.split('.')[0]))];
+  const out: OrgComponent[] = [...fields.values()].map((f) => ({ type: 'CustomField', name: f, path: `objects/${f.split('.')[0]}.object` }));
+  if (objects.length === 0) return out;
+  const inList = objects.map((o) => `'${o.replace(/'/g, '')}'`).join(',');
+  const q = async (soql: string, toolingApi: boolean) => {
+    const url = `${sf.instanceUrl}/services/data/v${API_VERSION}/${toolingApi ? 'tooling/' : ''}query/?q=${encodeURIComponent(soql)}`;
+    const r = await fetch(url, { headers: { Authorization: `Bearer ${sf.sessionId}`, Accept: 'application/json' } });
+    return r.ok ? ((await r.json()).records ?? []) as Row[] : [];
+  };
+  const [rts, vrs] = await Promise.all([
+    q(`SELECT DeveloperName, SobjectType FROM RecordType WHERE SobjectType IN (${inList})`, false),
+    q(`SELECT ValidationName, EntityDefinition.QualifiedApiName FROM ValidationRule WHERE EntityDefinition.QualifiedApiName IN (${inList})`, true),
+  ]);
+  for (const r of rts) out.push({ type: 'RecordType', name: `${r.SobjectType}.${r.DeveloperName}`, path: `objects/${r.SobjectType}.object` });
+  for (const v of vrs) {
+    const obj = v.EntityDefinition?.QualifiedApiName;
+    if (obj && v.ValidationName) out.push({ type: 'ValidationRule', name: `${obj}.${v.ValidationName}`, path: `objects/${obj}.object` });
+  }
+  return out;
+}
+
 const unesc = (s?: string) => (s ?? '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
 const tag = (xml: string, t: string) => xml.match(new RegExp(`<(?:\\w+:)?${t}>([\\s\\S]*?)</(?:\\w+:)?${t}>`))?.[1];
 const xEsc = (v: string) => v.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');

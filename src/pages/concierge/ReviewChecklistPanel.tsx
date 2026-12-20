@@ -559,7 +559,7 @@ export function ReviewChecklistPanel({ ticketId, ticketNumber }: { ticketId: str
               <label className="inline-flex items-center gap-1"><input type="radio" checked={buildSrc === 'files'} onChange={() => setBuildSrc('files')} disabled={attachedCount === 0} /> Files attached to the ticket ({attachedCount})</label>
             </div>
             {buildSrc === 'org' && loginFields('any', true)}
-            {buildSrc === 'org' && <p className="text-[11px] text-muted">Only the classes, triggers, LWC, Aura and flows the approved changes touch are retrieved. The snapshot is filed on the ticket (org-retrieve-….zip) and used by the code review and the deploy.</p>}
+            {buildSrc === 'org' && <p className="text-[11px] text-muted">Only what the approved changes touch is retrieved: classes, triggers, LWC, Aura and flows they name, and for fields written Object.Field__c the field with its object's record types and validation rules. The snapshot is filed on the ticket (org-retrieve-….zip) and used by the code review and the deploy.</p>}
           </div>
         )}
         {isReviewer && atStage5 && (

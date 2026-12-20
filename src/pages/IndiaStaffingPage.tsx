@@ -36,6 +36,8 @@ import { ScreeningModal } from '../components/staffing/ScreeningModal';
 import { Card, StatCard, StatusBadge } from '../components/ui';
 import type { StaffingRow, RiskLevel, PipelineStage, StaffingStatus } from '../types/staffing';
 import { forecastRealisticClosures } from '../lib/aiForecastCloseRate';
+import { timeToFirstProfile } from '../lib/taskTiming';
+import { FirstProfileCard } from '../components/staffing/FirstProfileCard';
 import type { ForecastEntry, MonthBucket } from '../lib/aiForecastCloseRate';
 import { STAGE_COLORS, ARCHIVED_STATUSES, CLOSED_WON_STATUSES, LOST_OR_CANCELLED_STATUSES, WORK_MODES, workModeNeedsLocation, validateReqBillingFields, missingReqBillingFields, REQ_BILLING_FIELD_LABELS } from '../types/staffing';
 import type { WorkMode } from '../types/staffing';
@@ -1056,6 +1058,7 @@ export default function IndiaStaffingPage() {
             >
               <Sparkles size={14} /> Screening
             </button>
+            <FirstProfileCard t={timeToFirstProfile(requisitions, candidates)} />
             <DemandScorecards card={closureCard} />
           </div>
         }

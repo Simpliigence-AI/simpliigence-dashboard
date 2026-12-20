@@ -18,6 +18,7 @@ import { useNavSections } from '../hooks/useNavSections';
 import { NAV_ACCENT, type NavAccent, type NavGroup, type NavItem } from '../lib/navConfig';
 import { useForecastStore, usePipelineStore } from '../store';
 import { MONTHS } from '../types/forecast';
+import { START_PAGE_PRESETS, getStartPage, setStartPage } from '../lib/startPage';
 
 /**
  * Hubs are the same groups the sidebar shows (lib/navConfig.ts), filtered by
@@ -103,6 +104,8 @@ export default function HomePage() {
           <span className="font-bold text-ink">{linkCount}</span> are still one click away in the sidebar.
         </p>
       </header>
+
+      <StartPagePicker userId={currentUser?.id} hubs={visibleHubs} />
 
       {/* At-a-glance — the reference's "read this first" band, in brand navy. */}
       {snapshot.projects > 0 && (
@@ -198,5 +201,34 @@ function HubCard({ link, accent }: { link: Hub['links'][number]; accent: NavAcce
         </div>
       </div>
     </NavLink>
+  );
+}
+
+/** "Open the cockpit on…" — each person picks the first screen they land on. */
+function StartPagePicker({ userId, hubs }: { userId: string | undefined; hubs: Hub[] }) {
+  const [value, setValue] = useState<string>(() => getStartPage(userId) ?? '');
+  const reachable = useMemo(() => new Set(['/', '/my-time', ...hubs.flatMap((h) => h.links.map((l) => l.to))]), [hubs]);
+  const presets = START_PAGE_PRESETS.filter((p) => reachable.has(p.to.split('?')[0]));
+  const others = hubs.flatMap((h) => h.links)
+    .filter((l, i, all) => all.findIndex((x) => x.to === l.to) === i && !presets.some((p) => p.to.split('?')[0] === l.to));
+  if (!userId) return null;
+  return (
+    <div className="mb-8 flex flex-wrap items-center gap-2 text-sm">
+      <label htmlFor="start-page" className="text-muted">Open the cockpit on</label>
+      <select id="start-page" value={value}
+        onChange={(e) => { setValue(e.target.value); setStartPage(userId, e.target.value || null); }}
+        className="rounded-lg border border-line bg-surface px-3 py-1.5 text-sm font-semibold text-ink">
+        <option value="">Default for my role</option>
+        <optgroup label="By job">
+          {presets.map((p) => <option key={p.to} value={p.to}>{p.label} — {p.who}</option>)}
+        </optgroup>
+        {others.length > 0 && (
+          <optgroup label="Any page">
+            {others.map((l) => <option key={l.to} value={l.to}>{l.label}</option>)}
+          </optgroup>
+        )}
+      </select>
+      <span className="text-xs text-muted">Used the first time you open the app each session, on this browser.</span>
+    </div>
   );
 }

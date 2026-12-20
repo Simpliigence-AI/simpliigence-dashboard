@@ -8,6 +8,7 @@ import {
 } from 'lucide-react';
 import { useStaffingStore } from '../store/useStaffingStore';
 import { useCollapsedGroups } from '../lib/useCollapsedGroups';
+import { useUnsavedChanges } from '../hooks/useUnsavedChanges';
 import { IndiaMatchingResumesButton } from '../components/staffing/MatchingResumes';
 import { IndiaStaffingSplitView } from './india-staffing/IndiaStaffingSplitView';
 import { JobCodeChip } from '../components/staffing/JobCodeChip';
@@ -211,6 +212,7 @@ export default function IndiaStaffingPage() {
   const [jdGeneratedAt, setJdGeneratedAt] = useState<string | null>(null);
   const [jdCachedFromDb, setJdCachedFromDb] = useState(false);
   const [jdDirty, setJdDirty] = useState(false);
+  useUnsavedChanges(jdDirty, 'The job description has unsaved edits. Leave without saving?');
 
   const openJdDrawer = useCallback(async (reqId: string, opts: { regenerate?: boolean } = {}) => {
     setJdReqId(reqId);

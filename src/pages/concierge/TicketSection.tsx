@@ -90,7 +90,11 @@ export function TicketSection({ id, title, icon, meta, windowTitle, framed = fal
   }, [id]);
 
   useEffect(() => {
-    const on = (e: Event) => setStored(!!(e as CustomEvent<{ collapsed: boolean }>).detail?.collapsed);
+    const on = (e: Event) => {
+      const d = (e as CustomEvent<{ collapsed: boolean; ids?: string[] }>).detail;
+      if (d?.ids && !d.ids.includes(id)) return;
+      setStored(!!d?.collapsed);
+    };
     const one = (e: Event) => { if ((e as CustomEvent<{ id: string }>).detail?.id === id) setStored(false); };
     window.addEventListener(SECTIONS_EVENT, on);
     window.addEventListener(OPEN_SECTION_EVENT, one);

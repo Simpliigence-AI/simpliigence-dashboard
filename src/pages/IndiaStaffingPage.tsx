@@ -16,6 +16,7 @@ import { computeReqHealth, buildClosureScorecard } from '../lib/reqHealth';
 import { ReqHealthBadge } from '../components/staffing/ReqHealthBadge';
 import { healthRowClass, HEALTH_META } from '../lib/reqHealthStyle';
 import { DemandScorecards, ClosureTicker } from '../components/staffing/DemandScorecard';
+import { TodayQueue } from '../components/staffing/TodayQueue';
 import { ShareToReferralsToggle, isInternalAccountName } from '../components/staffing/ShareToReferralsToggle';
 import { Rows3, Columns3 } from 'lucide-react';
 import { useSalesPlanStore, type AccountInsight } from '../store/useSalesPlanStore';
@@ -552,6 +553,36 @@ export default function IndiaStaffingPage() {
     setShowAddForm(false);
   };
 
+  /* -- "Needs action today" queue helpers -- */
+  const latestStatusByReq = useMemo(() => {
+    const m = new Map<string, { date: string; text: string }>();
+    for (const s of statuses) {
+      const cur = m.get(s.requisition_id);
+      if (!cur || s.status_date > cur.date) m.set(s.requisition_id, { date: s.status_date, text: s.status_text });
+    }
+    return m;
+  }, [statuses]);
+  const reqHasJd = useCallback((id: string) => !!requisitions.find((r) => r.id === id)?.job_description?.trim(), [requisitions]);
+  /** Jump from the queue to the role's row: open its tier and account group, expand it, scroll to it. */
+  const showReqInTable = useCallback((id: string) => {
+    const row = rows.find((r) => r.id === id);
+    if (!row) return;
+    setActiveTab('overview');
+    setViewMode('table');
+    setHealthFilter('all');
+    const tier = accounts.find((a) => a.id === row.account_id)?.tier === 1 ? 1 : 2;
+    setTierCollapsed((prev) => ({ ...prev, [tier]: false }));
+    if (groupByAccount) accountCollapse.expand(row.account);
+    setExpandedRows((prev) => new Set(prev).add(id));
+    window.setTimeout(() => {
+      const el = document.getElementById(`req-row-${id}`);
+      if (!el) return;
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      el.classList.add('ring-2', 'ring-primary');
+      window.setTimeout(() => el.classList.remove('ring-2', 'ring-primary'), 1800);
+    }, 150);
+  }, [rows, accounts, groupByAccount, accountCollapse]);
+
   const tabs = [
     { key: 'overview' as const, label: 'Executive Overview', icon: BarChart3 },
     { key: 'board' as const, label: 'Board', icon: Columns },
@@ -588,7 +619,7 @@ export default function IndiaStaffingPage() {
 
     return (
       <React.Fragment key={r.id}>
-        <tr className={`border-b border-line/40 hover:bg-surface-2/50 [&>td]:align-middle ${opts.archived ? 'opacity-75' : healthRowClass(r.health)} ${isChecked ? 'bg-blue-50/40' : ''}`}>
+        <tr id={opts.archived ? undefined : `req-row-${r.id}`} className={`border-b border-line/40 hover:bg-surface-2/50 [&>td]:align-middle ${opts.archived ? 'opacity-75' : healthRowClass(r.health)} ${isChecked ? 'bg-blue-50/40' : ''}`}>
           {opts.selectable && (
             <td className="p-2 text-center">
               <input
@@ -1061,6 +1092,16 @@ export default function IndiaStaffingPage() {
         }
       />
       <ClosureTicker card={closureCard} />
+      <TodayQueue
+        rows={filtered}
+        latestStatus={latestStatusByReq}
+        hasJd={reqHasJd}
+        onOpenJd={(id) => { void openJdDrawer(id); }}
+        onSendVendor={(id) => setSendVendorReqId(id)}
+        onChangeStatus={(id, st) => handleCellSave(id, 'status_field', st)}
+        onQuickStatus={handleInlineStatus}
+        onShowInTable={showReqInTable}
+      />
       {screeningOpen && (
         <ScreeningModal
           requisitionSource="india"

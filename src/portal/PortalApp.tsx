@@ -143,20 +143,51 @@ function ItemView({ item, onBack }: { item: Row; onBack?: () => void }) {
   const tasks: Row[] = v.tasks ?? [];
   const done = tasks.filter((t) => t.done).length;
   const pct = tasks.length ? Math.round((done / tasks.length) * 100) : 0;
+  // The one thing a client asks first: what's next, and is anything late?
+  const today = new Date().toISOString().slice(0, 10);
+  const openTasks = tasks.filter((t) => !t.done && t.end).sort((a, b) => String(a.end).localeCompare(String(b.end)));
+  const lateCount = openTasks.filter((t) => t.end < today).length;
+  const next = openTasks.find((t) => t.end >= today) ?? openTasks[0];
+  const canUpload = tabs.some(([k]) => k === 'deliverables');
 
   return (
     <div className="space-y-6">
       {onBack && <button onClick={onBack} className="inline-flex items-center gap-1 text-sm text-slate-500 hover:text-slate-900"><ChevronLeft size={15} /> All items</button>}
       <div className="rounded-2xl bg-white p-6 ring-1 ring-slate-200">
-        <div className="text-xs font-semibold uppercase tracking-wide text-slate-500">{v.kind === 'project' ? 'Project' : 'Managed services'}</div>
-        <h1 className="text-2xl font-bold mt-1">{v.name}</h1>
-        {v.kind === 'project' && (
-          <div className="mt-4 grid grid-cols-2 md:grid-cols-4 gap-4 text-sm">
-            <Stat label="Progress" value={tasks.length ? `${pct}%` : '—'} sub={tasks.length ? `${done} of ${tasks.length} tasks` : undefined} />
-            <Stat label="Start" value={fmt(v.startDate)} />
-            <Stat label="Target end" value={fmt(v.endDate)} />
-            <Stat label="Project manager" value={v.pm ?? '—'} />
+        <div className="flex flex-wrap items-start gap-3">
+          <div className="flex-1 min-w-[220px]">
+            <div className="text-xs font-semibold uppercase tracking-wide text-slate-500">{v.kind === 'project' ? 'Project' : 'Managed services'}</div>
+            <h1 className="text-2xl font-bold mt-1">{v.name}</h1>
           </div>
+          {canUpload && (
+            <button onClick={() => setTab('deliverables')}
+              className="inline-flex items-center gap-2 rounded-lg bg-navy px-4 py-2 text-sm font-semibold text-white hover:opacity-90">
+              <Upload size={15} /> Send files to your team
+            </button>
+          )}
+        </div>
+        {v.kind === 'project' && (
+          <>
+            {tasks.length > 0 && (
+              <div className="mt-4">
+                <div className="h-2.5 w-full rounded-full bg-slate-100 overflow-hidden">
+                  <div className="h-full rounded-full bg-emerald-500" style={{ width: `${pct}%` }} />
+                </div>
+                <div className="mt-1.5 flex flex-wrap gap-x-4 text-xs text-slate-500">
+                  <span><span className="font-semibold text-slate-800">{pct}% complete</span> · {done} of {tasks.length} tasks</span>
+                  {lateCount > 0
+                    ? <span className="font-semibold text-amber-700">{lateCount} task{lateCount === 1 ? '' : 's'} past due — your project manager will follow up</span>
+                    : <span className="text-emerald-700">On schedule</span>}
+                </div>
+              </div>
+            )}
+            <div className="mt-4 grid grid-cols-2 md:grid-cols-4 gap-4 text-sm">
+              <Stat label="Next milestone" value={next ? String(next.name) : '—'} sub={next?.end ? `due ${fmt(next.end)}` : undefined} />
+              <Stat label="Start" value={fmt(v.startDate)} />
+              <Stat label="Target end" value={fmt(v.endDate)} />
+              <Stat label="Project manager" value={v.pm ?? '—'} />
+            </div>
+          </>
         )}
         {v.kind === 'concierge' && v.tickets && (
           <div className="mt-4 grid grid-cols-2 md:grid-cols-4 gap-4 text-sm">
@@ -169,7 +200,7 @@ function ItemView({ item, onBack }: { item: Row; onBack?: () => void }) {
       {tabs.length > 1 && (
         <div className="flex flex-wrap gap-1 rounded-xl bg-white p-1 ring-1 ring-slate-200 w-fit">
           {tabs.map(([k, l]) => (
-            <button key={k} onClick={() => setTab(k)} className={`px-3 py-1.5 rounded-lg text-sm font-semibold ${active === k ? 'bg-blue-600 text-white' : 'text-slate-500 hover:text-slate-900'}`}>{l}</button>
+            <button key={k} onClick={() => setTab(k)} className={`px-3 py-1.5 rounded-lg text-sm font-semibold ${active === k ? 'bg-navy text-white' : 'text-slate-500 hover:text-slate-900'}`}>{l}</button>
           ))}
         </div>
       )}
@@ -205,7 +236,8 @@ function Plan({ tasks }: { tasks: Row[] }) {
       return { name, items, start: starts[0], end: ends.at(-1), done: items.filter((t) => t.done).length };
     });
   }, [tasks]);
-  const [openPhase, setOpenPhase] = useState<string | null>(null);
+  // Open the phase in progress by default: that is what the client came to see.
+  const [openPhase, setOpenPhase] = useState<string | null>(() => phases.find((p) => p.done < p.items.length)?.name ?? null);
   if (!tasks.length) return <Panel><Empty text="The plan hasn’t been published yet." /></Panel>;
   const today = new Date().toISOString().slice(0, 10);
   return (
@@ -301,5 +333,5 @@ function Deliverables({ item, docs, onUploaded }: { item: Row; docs: Row[]; onUp
 const Panel = ({ children }: { children: React.ReactNode }) => <div className="rounded-2xl bg-white ring-1 ring-slate-200 overflow-hidden">{children}</div>;
 const Empty = ({ text }: { text: string }) => <div className="px-5 py-6 text-sm text-slate-500">{text}</div>;
 function Stat({ label, value, sub }: { label: string; value: string; sub?: string }) {
-  return <div><div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">{label}</div><div className="mt-0.5 text-lg font-bold">{value}</div>{sub && <div className="text-xs text-slate-500">{sub}</div>}</div>;
+  return <div><div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">{label}</div><div className="mt-0.5 text-lg font-bold truncate" title={value}>{value}</div>{sub && <div className="text-xs text-slate-500">{sub}</div>}</div>;
 }

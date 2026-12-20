@@ -472,7 +472,7 @@ async function deploy(db: Db, admin: Db, email: string, b: Row) {
 
   const { files: ticketFiles } = await loadTicketCode(admin, s.ticket_id);
   const pkg = await packageBuild(build, ticketFiles);
-  if (pkg.members.length === 0) throw new UserError(`Nothing deployable in this build (supported: Apex classes and triggers, LWC, Aura, Flows). Not packaged: ${pkg.skipped.join(', ')}`);
+  if (pkg.members.length === 0) throw new UserError(`Nothing deployable in this build (supported: Apex classes and triggers, LWC, Aura, Flows, and object fields, record types, validation rules). Not packaged: ${pkg.skipped.join(', ')}`);
   const tests = (build.test_classes ?? []) as string[];
   if (prod && pkg.hasApex && tests.length === 0) throw new UserError('Production needs Apex tests for this build (none listed). Build again with its test classes.');
   const testLevel = tests.length ? 'RunSpecifiedTests' : 'NoTestRun';

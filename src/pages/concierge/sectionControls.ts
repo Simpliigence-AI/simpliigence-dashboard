@@ -14,8 +14,8 @@ export const useSectionControls = () => useContext(SectionContext);
 
 /** Collapse or expand every section of the open ticket at once. */
 export const SECTIONS_EVENT = 'ticket-sections:set';
-export function setAllSections(collapsed: boolean) {
-  window.dispatchEvent(new CustomEvent(SECTIONS_EVENT, { detail: { collapsed } }));
+export function setAllSections(collapsed: boolean, ids?: string[]) {
+  window.dispatchEvent(new CustomEvent(SECTIONS_EVENT, { detail: { collapsed, ids } }));
 }
 
 /** Expand one section of the open ticket and scroll it into view. */

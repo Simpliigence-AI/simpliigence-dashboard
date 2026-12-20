@@ -28,6 +28,7 @@ import { TicketSection } from './TicketSection';
 import { AuditTrail } from './AuditTrail';
 import { setAllSections, openSection } from './sectionControls';
 import { IncidentProgress } from './IncidentProgress';
+import { FixWorkflowStepper } from './FixWorkflowStepper';
 import { Clock, Mail, StickyNote, Check, RotateCcw, Trash2, Loader2, Paperclip, Download, UploadCloud, SlidersHorizontal, FileText, CheckCircle2, MessagesSquare, History } from 'lucide-react';
 
 interface Props {
@@ -351,6 +352,9 @@ export function TicketDrawer({ ticket, onClose }: Props) {
           </div>
           {uploadError && <div className="mt-1 text-xs text-red-600">{uploadError}</div>}
         </TicketSection>
+
+        {/* One guided path through the analysis panels below: Diagnose → Fix → Review → Deploy */}
+        <FixWorkflowStepper key={`flow-${ticket.id}`} ticketId={ticket.id} />
 
         {/* ADLC Incident skill — diagnose the issue from the thread + attachments above */}
         <TicketSection id="incident-analysis" title="ADLC Incident analysis" framed windowTitle={`#${ticket.ticketNumber} · ADLC Incident analysis`}>

@@ -12,6 +12,8 @@ import { IndiaMatchingResumesButton } from '../components/staffing/MatchingResum
 import { IndiaStaffingSplitView } from './india-staffing/IndiaStaffingSplitView';
 import { JobCodeChip } from '../components/staffing/JobCodeChip';
 import { approvedCostInrPerMonth } from '../lib/margin';
+import { useUrlState } from '../hooks/useUrlState';
+import { SavedViews } from '../components/shared/SavedViews';
 import { computeReqHealth, buildClosureScorecard } from '../lib/reqHealth';
 import { ReqHealthBadge } from '../components/staffing/ReqHealthBadge';
 import { healthRowClass, HEALTH_META } from '../lib/reqHealthStyle';
@@ -144,11 +146,12 @@ function EditableCell({ value, onSave, type = 'text', options, className = '', d
 export default function IndiaStaffingPage() {
   const { accounts, requisitions, statuses, history, candidates, addRequisition, addStatus, addAccount, updateRequisition, removeRequisition, removeStatus, importRows, historyFor, addCandidate, updateCandidate, removeCandidate, candidatesFor } = useStaffingStore();
 
-  const [monthFilter, setMonthFilter] = useState('all');
-  const [accountFilter, setAccountFilter] = useState('all');
-  const [riskFilter, setRiskFilter] = useState<string>('all');
+  // Filters live in the URL: they survive reloads and coming back, and a view can be saved or shared.
+  const [monthFilter, setMonthFilter] = useUrlState<string>('month', 'all');
+  const [accountFilter, setAccountFilter] = useUrlState<string>('account', 'all');
+  const [riskFilter, setRiskFilter] = useUrlState<string>('risk', 'all');
   // Overdue / needs a push / fast closing chip above the list. 'all' = no filter.
-  const [healthFilter, setHealthFilter] = useState<'all' | 'overdue' | 'push' | 'fast'>('all');
+  const [healthFilter, setHealthFilter] = useUrlState<'all' | 'overdue' | 'push' | 'fast'>('health', 'all');
   const [activeTab, setActiveTab] = useState<'overview' | 'board' | 'accounts' | 'forecast'>('overview');
   const [selectedAccount, setSelectedAccount] = useState<string | null>(null);
   const [expandedRows, setExpandedRows] = useState<Set<string>>(new Set());
@@ -1090,6 +1093,7 @@ export default function IndiaStaffingPage() {
           <option value="medium">Medium Risk</option>
           <option value="low">Low Risk</option>
         </select>
+        <SavedViews page="india-demand" />
         <div className="flex-1" />
         {(() => {
           // Count active reqs that haven't been status-updated today.

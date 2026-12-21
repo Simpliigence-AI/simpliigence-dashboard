@@ -68,7 +68,7 @@ export function Drawer({ open, onClose, title, children, width = 'max-w-lg', max
           </div>
         </div>
         <div className="flex-1 overflow-y-auto p-6">
-          <div className={maximized ? (fullWidth ? 'mx-auto max-w-[1920px]' : 'mx-auto max-w-7xl') : ''}>{children}</div>
+          <div className={maximized ? (fullWidth ? 'w-full' : 'mx-auto max-w-7xl') : ''}>{children}</div>
         </div>
       </div>
     </div>

@@ -12,7 +12,7 @@ import { isTicketClosed } from '../../lib/ticketStatus';
 function plain(md: string | null | undefined, max = 320): string | null {
   if (!md) return null;
   const firstPara = md.split(/\n\s*\n/).map((p) => p.trim()).find((p) => p && !p.startsWith('#')) ?? md;
-  const t = firstPara.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').replace(/[*_`>]/g, '').replace(/\s+/g, ' ').trim();
+  const t = firstPara.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').replace(/\*\*|[*`>]/g, '').replace(/(^|\s)__?([^_\s][^_]*?)__?(?=\s|[.,;:]|$)/g, '$1$2').replace(/\s+/g, ' ').trim();
   return t.length > max ? `${t.slice(0, max - 1).trimEnd()}…` : t;
 }
 

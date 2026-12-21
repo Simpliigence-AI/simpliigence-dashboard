@@ -26,3 +26,7 @@ services:
         sync: false
       - key: ADLC_ENGINE_TOKEN
         sync: false
+      # Support tickets: pushes the fix branch and opens its pull request on the client's sandbox
+      # repo (contents and pull requests: write). Never used on a production repo.
+      - key: SANDBOX_PUSH_TOKEN
+        sync: false

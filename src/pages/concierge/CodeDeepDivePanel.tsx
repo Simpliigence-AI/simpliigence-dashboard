@@ -29,7 +29,7 @@ import { announceIncidentProgress, notifyDive, runOrgAnalysisWithSavedLogin, use
  * saved login (the ADLC engine needs code, so it is not used).
  */
 
-type Stage = 'code_check' | 'readiness' | 'ba_gate' | 'scope' | 'analysis' | 'info_request' | 'architect_gate' | 'developer' | 'rejected' | 'error';
+type Stage = 'code_check' | 'readiness' | 'ba_gate' | 'scope' | 'analysis' | 'info_request' | 'architect_gate' | 'drift_blocked' | 'build' | 'fix_review' | 'developer' | 'rejected' | 'error';
 
 interface Dive {
   id: string;
@@ -69,6 +69,10 @@ interface Dive {
   imported_run_id: string | null;
   imported_saved_at: string | null;
   imported_by: string | null;
+  fix_branch?: string | null;
+  fix_commit?: string | null;
+  fix_pr_url?: string | null;
+  review_verdict?: string | null;
   version: number;
   created_by: string | null;
   created_at: string;
@@ -125,13 +129,16 @@ const SUPPORT_STEPS: { stage: Stage[]; label: string }[] = [
   { stage: ['code_check', 'readiness', 'ba_gate'], label: 'Code and readiness' },
   { stage: ['scope', 'analysis', 'info_request'], label: 'Impact and investigation' },
   { stage: ['architect_gate'], label: 'Design review' },
-  { stage: ['developer'], label: 'Design approved' },
+  { stage: ['drift_blocked', 'build'], label: 'Fix on sandbox' },
+  { stage: ['fix_review'], label: 'Fix review' },
+  { stage: ['developer'], label: 'Fix approved' },
 ];
 const ROLE: Record<string, string> = { ba: 'BA', architect: 'Architect / tech lead', developer: 'Developer', worker: 'ADLC worker' };
 const KIND: Record<string, string> = {
   code_check: 'Code check', readiness: 'Readiness', context: 'Context', gate: 'Gate', scope: 'Scope',
   impact: 'Impact', investigation: 'Investigation', design: 'Design', report: 'Report', error: 'Error',
   imported_analysis: 'Existing analysis used', info_request: 'Information request',
+  build: 'Fix built', review: 'Independent review', pull_request: 'Pull request',
 };
 const ORG_KIND: Record<string, string> = { code_check: 'Org analysis started', investigation: 'Org analysis', gate: 'Gate (cockpit only)' };
 const fmt = (iso: string) => new Date(iso).toLocaleString();
@@ -363,11 +370,23 @@ export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachm
               onAnswer={(text, skip) => call('code_dive_answer_info', { p_dive_id: dive.id, p_text: text, p_skip: skip })} />
           )}
 
+          {!running && !dive.error && dive.stage === 'drift_blocked' && (
+            <RealignCard owner={dive.architect_email} me={me} busy={busy} why={latest('build')?.body_md ?? ''}
+              onBuild={(note) => call('code_dive_build_after_realign', { p_dive_id: dive.id, p_note: note })} />
+          )}
+
+          {!running && !dive.error && dive.stage === 'fix_review' && (
+            <FixReviewCard key={`${dive.id}:${dive.version}`} dive={dive} me={me} busy={busy}
+              review={latest('review')?.body_md ?? ''}
+              onDecide={(approve, note) => call('code_dive_fix_review', { p_dive_id: dive.id, p_approve: approve, p_note: note })} />
+          )}
+
           {dive.stage === 'developer' && (
             <div className="rounded border border-emerald-200 bg-emerald-50/60 p-3">
               <div className="flex items-center gap-2 text-sm font-semibold text-emerald-900">
                 <ShieldCheck size={14} /> {isSupport
-                  ? `Design approved by the reviewer (${dive.architect_email ?? '—'})`
+                  ? (dive.fix_pr_url ? `Fix approved by the reviewer (${dive.architect_email ?? '—'}): merge the pull request and deploy it to the sandbox org`
+                    : `Design approved by the reviewer (${dive.architect_email ?? '—'})`)
                   : `Approved by the BA and the architect / tech lead: handed to ${dive.developer_email ?? 'the developer'}`}
               </div>
               {isOrg ? (
@@ -378,6 +397,11 @@ export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachm
                 <div className="mt-1.5 inline-flex items-center gap-1.5 rounded bg-amber-100 px-1.5 py-0.5 text-[11px] font-medium text-amber-900">
                   <FileInput size={11} /> Approved on an {importedLabel(dive)} · recorded in the cockpit only, not by the ADLC engine
                 </div>
+              )}
+              {isSupport && dive.fix_pr_url && (
+                <a href={dive.fix_pr_url} target="_blank" rel="noreferrer" className="mt-1.5 inline-block text-xs font-medium text-violet-900 underline">
+                  {dive.fix_branch} · pull request on the sandbox repo
+                </a>
               )}
               <div className="mt-2"><Markdown md={dive.result_md ?? ''} /></div>
             </div>
@@ -541,7 +565,7 @@ function StartForm({ ticketId, accountName, account, zips, onCancel, onStarted }
 function Stepper({ stage, steps }: { stage: Stage; steps: { stage: Stage[]; label: string }[] }) {
   const at = steps.findIndex((s) => s.stage.includes(stage));
   return (
-    <div className={`grid ${steps.length === 4 ? 'grid-cols-4' : 'grid-cols-5'} gap-1.5 text-[11px]`}>
+    <div className={`grid ${steps.length === 6 ? 'grid-cols-6' : 'grid-cols-5'} gap-1.5 text-[11px]`}>
       {steps.map((s, i) => {
         const done = stage === 'developer' ? i <= at : i < at;
         const now = i === at && stage !== 'developer';
@@ -625,6 +649,75 @@ function InfoRequestCard({ owner, me, busy, questions, investigation, onAnswer }
           <div className="flex flex-wrap gap-2">
             <Button size="sm" disabled={busy || !text.trim()} onClick={() => void onAnswer(text, false)}><MessageSquarePlus size={12} /> Answer and rerun</Button>
             <Button size="sm" variant="ghost" disabled={busy} onClick={() => void onAnswer(text, true)}><X size={12} /> Skip the questions</Button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Support ticket: sandbox has drifted from production (or there is no sandbox repo), so the fix
+ * waits. Once people have realigned sandbox, the reviewer says how, and the fix is built. */
+function RealignCard({ owner, me, busy, why, onBuild }: {
+  owner: string | null; me: string; busy: boolean; why: string; onBuild: (note: string) => Promise<boolean>;
+}) {
+  const mine = !!owner && owner.toLowerCase() === me;
+  const [note, setNote] = useState('');
+  return (
+    <div className="rounded border border-amber-300 bg-amber-50/60 p-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-sm font-semibold text-ink">Realign sandbox before the fix</span>
+        <span className="ml-auto text-xs text-muted">{mine ? 'Your step' : `Waiting for ${owner ?? '—'} (reviewer)`}</span>
+      </div>
+      <p className="mt-1 text-sm text-ink">{why}</p>
+      {mine && (
+        <div className="mt-2 space-y-2">
+          <Textarea rows={2} value={note} onChange={(e) => setNote(e.target.value)}
+            placeholder="How sandbox was realigned: the commit on the sandbox repo, and the sandbox deployment" />
+          <Button size="sm" disabled={busy || !note.trim()} onClick={() => void onBuild(note)}><Check size={12} /> Sandbox is realigned: build the fix</Button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Support ticket: the fix is on a sandbox branch with a pull request, and the engine's independent
+ * review has read it. The reviewer approves (with a reason when the review blocked it) or sends it
+ * back with a note, and the fix is built again on the same branch. */
+function FixReviewCard({ dive, me, busy, review, onDecide }: {
+  dive: Dive; me: string; busy: boolean; review: string;
+  onDecide: (approve: boolean, note: string | null) => Promise<boolean>;
+}) {
+  const mine = !!dive.architect_email && dive.architect_email.toLowerCase() === me;
+  const blocked = dive.review_verdict !== 'passed';
+  const [note, setNote] = useState('');
+  return (
+    <div className="rounded border border-violet-300 bg-surface p-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-sm font-semibold text-ink">Fix review</span>
+        <span className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${blocked ? 'bg-amber-100 text-amber-900' : 'bg-emerald-100 text-emerald-900'}`}>
+          Independent review: {dive.review_verdict ?? 'not read'}
+        </span>
+        <span className="ml-auto text-xs text-muted">{mine ? 'Your decision' : `Waiting for ${dive.architect_email ?? '—'} (reviewer)`}</span>
+      </div>
+      {dive.fix_pr_url && (
+        <a href={dive.fix_pr_url} target="_blank" rel="noreferrer" className="mt-1.5 inline-block text-xs font-medium text-violet-900 underline">
+          {dive.fix_branch} at {(dive.fix_commit ?? '').slice(0, 10)} · pull request on the sandbox repo
+        </a>
+      )}
+      <pre className="mt-2 max-h-96 overflow-auto whitespace-pre-wrap rounded bg-surface-2 p-2 text-[11px] text-ink">{review}</pre>
+      {mine && (
+        <div className="mt-3 space-y-2">
+          <Textarea rows={3} value={note} onChange={(e) => setNote(e.target.value)}
+            placeholder={blocked ? 'To approve anyway, say why the blocking findings are acceptable. To send it back, say what must change.'
+              : 'Optional when approving. To send it back, say what must change.'} />
+          <div className="flex flex-wrap gap-2">
+            <Button size="sm" disabled={busy || (blocked && !note.trim())} onClick={() => void onDecide(true, note.trim() || null)}>
+              <Check size={12} /> {blocked ? 'Approve anyway (override)' : 'Approve the fix'}
+            </Button>
+            <Button size="sm" variant="secondary" disabled={busy || !note.trim()} onClick={() => void onDecide(false, note)}>
+              <RotateCcw size={12} /> Send back and rebuild
+            </Button>
           </div>
         </div>
       )}

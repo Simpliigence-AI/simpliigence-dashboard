@@ -653,7 +653,8 @@ def push_fix(dive: dict, ticket: dict, patch: Path) -> dict:
     return {"fix_branch": branch, "fix_commit": commit, "fix_pr_url": pr_url}
 
 
-def build_step(db: Db, dive: dict, ticket: dict, note: str | None = None, realigned: bool = False) -> None:
+def build_step(db: Db, dive: dict, ticket: dict, note: str | None = None, realigned: bool = False,
+               sent_back: bool = False) -> None:
     """Build the fix on the sandbox repo (never production), then the engine's independent review."""
     if not dive.get("sandbox_repo_url"):
         db.event(dive, "build", "system", "No sandbox repo on the account: the fix is not built. Add the "
@@ -678,8 +679,9 @@ def build_step(db: Db, dive: dict, ticket: dict, note: str | None = None, realig
         contexts = [e for e in db.events(dive["id"]) if e["kind"] == "context" and e.get("role") in ("ba", "architect")]
         contexts.append({"role": "architect", "actor": reviewer, "body_md": f"Fix review: {note}", "data": {}})
         write_story(dive, ticket, contexts)
-        adlc("run", "send-back", run, "--to", "implementation", "--reason", note,
-             "--expected-version", run_version(run), "--customer", customer, "--user", reviewer)
+        if not sent_back:
+            adlc("run", "send-back", run, "--to", "implementation", "--reason", note,
+                 "--expected-version", run_version(run), "--customer", customer, "--user", reviewer)
     ensure_persona(customer, WORKER_USER, "developer")
     out, took = adlc("developer", "implement", run, "--customer", customer, "--user", WORKER_USER)
     out2, _ = adlc("developer", "complete", run, "--customer", customer, "--user", WORKER_USER)
@@ -714,6 +716,120 @@ def apply_fix_review(db: Db, dive: dict) -> None:
                       "--user", dive["architect_email"])
         db.event(dive, "gate", "system", f"Engine recorded the override: {out.splitlines()[0] if out else ''}",
                  {"engine": out[:2000]})
+    test_plan_step(db, dive, db.ticket(dive["ticket_id"]))
+
+
+SCENARIO = re.compile(r"^\s+\[[^\]]*\]\s+(S\d+) \(([^,]+), ([^)]+)\) (.*)$", re.M)
+EVIDENCE = re.compile(r"^\s+\[(pass|FAILED|MISSING)\s*\] (\S+): (.*?)(?:  (\S.*))?$", re.M)
+
+
+def test_plan_step(db: Db, dive: dict, ticket: dict) -> None:
+    """The engine's tester designs the scenarios for the reviewed change; people run them."""
+    customer, run, reviewer = customer_of(ticket.get("account")), dive["adlc_run_id"], dive["architect_email"]
+    db.update(dive["id"], {"stage": "testing", "progress": "Test plan: the tester writes the scenarios"})
+    ensure_persona(customer, reviewer, "qa")
+    out, took = adlc("tester", "plan", run, "--code", "--customer", customer, "--user", reviewer)
+    plan = re.search(r"^Test plan (\d+):", out, re.M)
+    scenarios = [{"id": m.group(1), "kind": m.group(2), "priority": m.group(3), "title": m.group(4).strip()}
+                 for m in SCENARIO.finditer(out)]
+    db.event(dive, "test_plan", "ai", out[:30000], {"seconds": round(took, 1), "scenarios": scenarios,
+                                                     "plan": int(plan.group(1)) if plan else None})
+    db.update(dive["id"], {"stage": "testing", "pending_action": None, "progress": None, "error": None,
+                           "test_plan_number": int(plan.group(1)) if plan else None, "cost_usd": spent(run)})
+
+
+def record_tests(db: Db, dive: dict, ticket: dict) -> None:
+    """Record what the person saw for each scenario. A failure sends the fix back to be built
+    again; when every scenario passed or was waived, testing completes and the release is prepared."""
+    p = dive.get("action_payload") or {}
+    customer, run, plan = customer_of(ticket.get("account")), dive["adlc_run_id"], str(dive["test_plan_number"])
+    who = (p.get("by") or "").lower()
+    ensure_persona(customer, who, "qa")
+    for r in p.get("results") or []:
+        adlc("tester", "record", run, "--plan", plan, "--scenario", r["scenario"], "--result", r["result"],
+             "--note", r.get("note") or "", "--customer", customer, "--user", who)
+    failed = [r for r in p.get("results") or [] if r["result"] == "fail"]
+    if failed:
+        why = "; ".join(f"{r['scenario']}: {r.get('note')}" for r in failed)
+        adlc("tester", "rework", run, "--plan", plan, "--rationale", why, "--customer", customer,
+             "--user", dive["architect_email"])
+        build_step(db, dive, ticket, note=f"Tests failed: {why}", sent_back=True)
+        return
+    out, _ = adlc("tester", "complete", run, "--plan", plan, "--customer", customer, "--user", who, check=False)
+    db.event(dive, "test_result", "system", out[:5000], {"plan": dive["test_plan_number"]})
+    if not re.search(r"^Plan \d+ completed:", out, re.M):
+        # not every scenario is recorded yet (or one is blocked): testing stays open
+        db.update(dive["id"], {"pending_action": None, "progress": None, "error": None})
+        return
+    release_step(db, dive, ticket)
+
+
+def ensure_environment(app: str) -> None:
+    """The production environment a support ticket's release goes to (a reference only: the
+    platform deploys nothing)."""
+    config = ADLC_HOME / "adlc.toml"
+    text = config.read_text()
+    start = text.find(f'id = "{app}"')
+    if start < 0:
+        raise RuntimeError(f"application {app} is not registered")
+    nxt = text.find("[[application]]", start)
+    block = text[start: nxt if nxt >= 0 else len(text)]
+    if "[[application.environments]]" in block:
+        return
+    anchor = text.find('area_path = "Concierge"\n', start)
+    if anchor < 0 or (nxt >= 0 and anchor > nxt):
+        raise RuntimeError(f"cannot find where to add the environment to {app}")
+    at = anchor + len('area_path = "Concierge"\n')
+    config.write_text(text[:at] + '\n[[application.environments]]\nname = "production"\nkind = "production"\n' + text[at:])
+
+
+def release_step(db: Db, dive: dict, ticket: dict) -> None:
+    """The engine's release package for production: components, evidence, risks, recovery."""
+    customer, run = customer_of(ticket.get("account")), dive["adlc_run_id"]
+    db.update(dive["id"], {"stage": "release_review", "progress": "Release package for production"})
+    ensure_environment(app_id(dive))
+    ensure_persona(customer, dive["architect_email"], "release_manager")
+    prev = ["--previous-revision", dive["prod_commit"]] if dive.get("prod_commit") else []
+    out, _ = adlc("release", "prepare", run, "--environment", "production", *prev, "--customer", customer,
+                  "--user", dive["architect_email"])
+    digest = re.search(r"^Digest:\s+(\S+)", out, re.M)
+    ask = re.search(r"--package-digest (\S+) --expected-version (\d+)(?: --request (\S+))?(?: --evidence (\S+))?", out)
+    evidence = [{"id": m.group(2), "title": m.group(3), "status": m.group(1).lower(), "reference": m.group(4)}
+                for m in EVIDENCE.finditer(out)]
+    blocked = "BLOCKED" in out or ask is None
+    db.event(dive, "release", "ai", out[:30000], {
+        "evidence": evidence, "blocked": blocked,
+        "approve": {"digest": ask.group(1), "version": ask.group(2), "request": ask.group(3),
+                    "evidence": ask.group(4)} if ask else None})
+    db.update(dive["id"], {"stage": "release_review", "pending_action": None, "progress": None, "error": None,
+                           "release_digest": digest.group(1) if digest else None, "release_blocked": blocked})
+
+
+def record_evidence(db: Db, dive: dict, ticket: dict) -> None:
+    p = dive.get("action_payload") or {}
+    customer, run = customer_of(ticket.get("account")), dive["adlc_run_id"]
+    who = (p.get("by") or "").lower()
+    ensure_persona(customer, who, "release_manager")
+    for e in p.get("items") or []:
+        adlc("release", "evidence", run, "--environment", "production", "--requirement", e["requirement"],
+             "--result", e["result"], "--reference", e["reference"], "--detail", e.get("detail") or "",
+             "--customer", customer, "--user", who)
+    release_step(db, dive, ticket)
+
+
+def apply_release(db: Db, dive: dict, ticket: dict) -> None:
+    p = dive.get("action_payload") or {}
+    if (p.get("by") or "").lower() != (dive.get("architect_email") or "").lower():
+        raise RuntimeError("the release was not decided by the reviewer")
+    ev = next((e for e in reversed(db.events(dive["id"])) if e["kind"] == "release" and (e.get("data") or {}).get("approve")), None)
+    a = (ev or {}).get("data", {}).get("approve") if ev else None
+    if not a:
+        raise RuntimeError("no release package is waiting for approval")
+    flags = (["--request", a["request"]] if a.get("request") else []) + (["--evidence", a["evidence"]] if a.get("evidence") else [])
+    out, _ = adlc("release", "approve", dive["adlc_run_id"], "--package-digest", a["digest"],
+                  "--expected-version", a["version"], *flags, "--rationale", p.get("note") or "Approved in the cockpit",
+                  "--customer", customer_of(ticket.get("account")), "--user", dive["architect_email"])
+    db.event(dive, "gate", "system", f"Engine recorded: {out.splitlines()[0] if out else ''}", {"engine": out[:2000]})
     db.update(dive["id"], {"stage": "developer", "pending_action": None, "progress": None, "error": None})
 
 
@@ -802,6 +918,12 @@ def handle(db: Db, dive: dict) -> None:
                    realigned=bool(p.get("realigned")))
     elif action == "apply_fix_review":
         apply_fix_review(db, dive)
+    elif action == "record_tests":
+        record_tests(db, dive, ticket)
+    elif action == "record_evidence":
+        record_evidence(db, dive, ticket)
+    elif action == "apply_release":
+        apply_release(db, dive, ticket)
     else:
         raise RuntimeError(f"unknown action {action}")
 

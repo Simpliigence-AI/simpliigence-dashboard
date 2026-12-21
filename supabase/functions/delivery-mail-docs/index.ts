@@ -190,7 +190,7 @@ async function alertOnChange(errors: Record<string, string>) {
 async function run(days: number | null, onlyProject: string | null) {
   const last = await setting('mail_docs_last_ok');
   const floor = Date.now() - (days ? Math.min(Math.max(days, 1), 180) : FIRST_RUN_DAYS) * 864e5;
-  const since = new Date(days || !last ? floor : Math.max(Date.now() - 7 * 864e5, new Date(last).getTime() - 15 * 60_000));
+  const since = new Date(days || !last ? floor : Math.max(Date.now() - 21 * 864e5, new Date(last).getTime() - 15 * 60_000));
   const startedAt = new Date().toISOString();
   const targets = await loadTargets();
   const boxes = await mailboxes();

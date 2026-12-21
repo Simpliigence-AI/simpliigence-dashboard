@@ -247,3 +247,34 @@ export async function scanForSignoffs(projectId: string, days = 180): Promise<Sc
 }
 
 export const EVIDENCE_LABEL: Record<EvidenceSource, string> = { email: 'Email', slack: 'Slack', teams: 'Teams', meeting: 'Meeting notes', manual: 'Recorded by hand' };
+
+/* ── Check now ─────────────────────────────────────────────────────────── */
+
+export interface CheckNowResult { suggested: number; documents: number; notes: number; failed: string[] }
+
+/** Read project mail, attachments and the caller's own notetaker now, rather than waiting for Sunday's run. */
+export async function checkSourcesNow(): Promise<CheckNowResult> {
+  const call = async (fn: string, body: Record<string, unknown>) => {
+    const { data, error } = await supabase.functions.invoke(fn, { body });
+    if (error) throw new Error(error.message);
+    if ((data as { error?: unknown } | null)?.error) throw new Error(String((data as { error?: unknown }).error));
+    return (data ?? {}) as Record<string, unknown>;
+  };
+  const [issues, docs, notes] = await Promise.allSettled([
+    call('delivery-extract', { action: 'run' }),
+    call('delivery-mail-docs', { action: 'run' }),
+    call('delivery-notetaker', { action: 'sync' }),
+  ]);
+  const failed: string[] = [];
+  if (issues.status === 'rejected') failed.push('issues and sign-offs');
+  if (docs.status === 'rejected') failed.push('emailed documents');
+  if (notes.status === 'rejected') failed.push('meeting notes');
+  if (failed.length === 3) throw new Error(issues.status === 'rejected' ? String((issues.reason as Error)?.message ?? issues.reason) : 'Nothing could be checked');
+  const people = notes.status === 'fulfilled' ? ((notes.value.people ?? []) as Array<Record<string, unknown>>) : [];
+  return {
+    suggested: issues.status === 'fulfilled' ? Number(issues.value.suggested ?? 0) : 0,
+    documents: docs.status === 'fulfilled' ? Number(docs.value.added ?? 0) : 0,
+    notes: people.reduce((n, p) => n + Number(p.attached ?? p.added ?? 0), 0),
+    failed,
+  };
+}

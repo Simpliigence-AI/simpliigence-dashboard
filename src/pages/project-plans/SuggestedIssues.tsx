@@ -1,5 +1,5 @@
 /**
- * Issues the hourly extractor pulled out of email, Teams, Slack, status
+ * Issues the extractor (Sundays and on demand) pulled out of email, Teams, Slack, status
  * reports or Concierge ticket mail. Nothing counts until a person accepts it;
  * accepting creates the real issue (and it then shows on the heat map).
  */
@@ -69,7 +69,7 @@ export function SuggestedIssues({ projectId, conciergeAccountId, canEdit, onDeci
         </div>
       </div>
       {rows.length === 0 ? (
-        <div className="px-5 py-4 text-sm text-muted">Nothing waiting. New suggestions appear here within the hour.</div>
+        <div className="px-5 py-4 text-sm text-muted">Nothing waiting. Sources are checked every Sunday at 9 am Eastern, or when you press Check now.</div>
       ) : (
         <ul className="divide-y divide-line/50">
           {rows.map((x) => {

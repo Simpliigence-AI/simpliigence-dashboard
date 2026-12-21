@@ -14,7 +14,7 @@ import { useAuthStore } from '../../store/useAuthStore';
 import { useDeliveryStore } from '../../store/useDeliveryStore';
 import { fmtAgo } from '../../lib/deliveryHome';
 import {
-  loadMembers, addMember, removeMember, connectGranola, connectReadAi, disconnectNotetaker, syncMyNotetaker, loadNotetakerDocs,
+  loadMembers, addMember, removeMember, connectGranola, connectReadAi, disconnectNotetaker, syncMyNotetaker, loadNotetakerDocs, checkSourcesNow,
   type ProjectMember, type MemberRole, type Connection, type NotetakerProvider,
 } from '../../lib/projectAdmin';
 import type { DeliveryProject } from '../../types/delivery';
@@ -78,7 +78,7 @@ export function AdminTab({ project, canEdit, onMembers }: { project: DeliveryPro
           <div className="text-xs text-muted">From the PM’s and BA’s notetakers. They also show under Documents (type Meeting) and feed user stories, suggested issues and milestone sign-offs.</div>
         </div>
         {docs.length === 0 ? (
-          <div className="px-5 py-4 text-sm text-muted">Nothing yet. Notes arrive within the hour after a client meeting, once a PM or BA has connected a notetaker.</div>
+          <div className="px-5 py-4 text-sm text-muted">Nothing yet. Notes are pulled every Sunday at 9 am Eastern, or when you press Check now, once a PM or BA has connected a notetaker.</div>
         ) : (
           <ul className="divide-y divide-line/50">
             {docs.map((d) => (
@@ -105,6 +105,17 @@ function TeamCard({ project, members, canEdit, me, nameOf, onChanged }: {
   const [who, setWho] = useState('');
   const [role, setRole] = useState<MemberRole>('ba');
   const [busy, setBusy] = useState(false);
+  const [checking, setChecking] = useState(false);
+
+  const checkNow = async () => {
+    setChecking(true);
+    try {
+      const r = await checkSourcesNow();
+      const found = `${r.suggested} suggested issue${r.suggested === 1 ? '' : 's'}, ${r.documents} emailed document${r.documents === 1 ? '' : 's'}, ${r.notes} meeting note${r.notes === 1 ? '' : 's'}`;
+      toast(r.failed.length ? `Checked, but could not read: ${r.failed.join(', ')}. New: ${found}` : `Checked mail and notes. New: ${found}`, r.failed.length ? 'error' : 'ok');
+      await onChanged();
+    } catch (e) { alertError(e); } finally { setChecking(false); }
+  };
 
   // The plan header already names a PM; offer to add that person rather than retyping.
   const headerPm = people.find((p) => project.pm && (p.fullName.toLowerCase() === project.pm.toLowerCase() || p.fullName.toLowerCase().startsWith(`${project.pm.toLowerCase()} `) || project.pm.toLowerCase().startsWith(p.fullName.toLowerCase().split(' ')[0])));
@@ -126,7 +137,12 @@ function TeamCard({ project, members, canEdit, me, nameOf, onChanged }: {
       <div className="flex flex-wrap items-center gap-3 px-5 py-3 border-b border-line/60">
         <UserPlus size={16} className="text-muted" />
         <div className="font-bold text-ink">Project manager and business analyst</div>
-        <div className="text-xs text-muted">Their Outlook is read automatically for this project from the moment they are added. Developers are never read.</div>
+        <div className="text-xs text-muted">Their Outlook is read for this project every Sunday at 9 am Eastern, or when you press Check now. Developers are never read.</div>
+        {canEdit && members.length > 0 && (
+          <Button size="sm" variant="ghost" className="ml-auto" disabled={checking} onClick={checkNow}>
+            {checking ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />} {checking ? 'Checking… up to 2 minutes' : 'Check now'}
+          </Button>
+        )}
       </div>
       {members.length === 0 ? (
         <div className="px-5 py-4 text-sm text-muted">
@@ -191,7 +207,7 @@ function TeamCard({ project, members, canEdit, me, nameOf, onChanged }: {
 function OutlookStatus({ c }: { c: Connection | null }) {
   if (!c?.outlookEnabled) return <span className="inline-flex items-center gap-1.5 text-muted"><Clock size={13} /> Starting</span>;
   if (c.outlookLastError) return <span className="inline-flex items-start gap-1.5 text-rose" title={c.outlookLastError}><AlertTriangle size={13} className="mt-0.5 shrink-0" /> <span>Can’t be read<span className="block text-[11px]">{c.outlookLastError.slice(0, 90)}</span></span></span>;
-  return <span className="inline-flex items-start gap-1.5 text-ink"><CheckCircle2 size={13} className="mt-0.5 text-green shrink-0" /> <span>Read automatically<span className="block text-[11px] text-muted">{c.outlookLastReadAt ? `Last read ${fmtAgo(c.outlookLastReadAt)}` : 'First read within the hour'}</span></span></span>;
+  return <span className="inline-flex items-start gap-1.5 text-ink"><CheckCircle2 size={13} className="mt-0.5 text-green shrink-0" /> <span>Read automatically<span className="block text-[11px] text-muted">{c.outlookLastReadAt ? `Last read ${fmtAgo(c.outlookLastReadAt)}` : 'First read on Sunday, or press Check now'}</span></span></span>;
 }
 
 function NotetakerStatus({ c }: { c: Connection | null }) {
@@ -230,7 +246,7 @@ function MyConnections({ connection, onChanged }: { connection: Connection | nul
             <p className="mt-1 text-xs text-muted">
               Delivery Cockpit reads mail in your mailbox that belongs to a project you run — recognised by the client’s email domain or the project’s keywords. Other mail is skipped after its subject line and never stored. It is used to suggest issues, find milestone sign-offs and add emailed attachments to the project’s Documents.
             </p>
-            {!c?.outlookLastError && <p className="mt-2 text-xs text-muted">{c?.outlookLastReadAt ? `Last read ${fmtAgo(c.outlookLastReadAt)}.` : 'Your mailbox is read for the first time at 40 minutes past the hour.'}</p>}
+            {!c?.outlookLastError && <p className="mt-2 text-xs text-muted">{c?.outlookLastReadAt ? `Last read ${fmtAgo(c.outlookLastReadAt)}.` : 'Your mailbox is first read on Sunday at 9 am Eastern, or when someone presses Check now.'}</p>}
             {c?.outlookLastError && <p className="mt-2 text-xs text-rose">{c.outlookLastError}</p>}
             <p className="mt-2 text-xs text-muted">On automatically for every project PM and BA. It stops when you are no longer PM or BA on a live project.</p>
           </div>

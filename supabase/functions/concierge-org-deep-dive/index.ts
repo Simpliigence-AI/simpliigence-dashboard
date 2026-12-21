@@ -64,6 +64,12 @@ const cors = {
 const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: cors });
 class UserError extends Error { constructor(m: string, public status = 400) { super(m); } }
 
+/** Org logins are for internal Simpliigence tickets only (same test as migrations 071 and 078). */
+function isInternalAccount(account: unknown): boolean {
+  return String(account ?? '').toLowerCase().replace(/[\s_-]+/g, '') === 'simpliigenceinternal';
+}
+const CLIENT_ORG_REFUSED = "This uses a Salesforce org login, which is for internal Simpliigence tickets only. Client tickets work from the account's GitHub repos: use Deep Dive from code.";
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Db = any;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -559,6 +565,7 @@ Deno.serve(async (req: Request) => {
     // Access check + ticket context, as the caller (RLS decides).
     const { ticket, text: ticketText } = await ticketContext(db, ticketId);
     const accountName = String(ticket.account ?? '').trim();
+    if (!isInternalAccount(accountName)) throw new UserError(CLIENT_ORG_REFUSED, 403);
 
     // Credentials: saved for the account, or entered now.
     let loginUrl: string; let username: string; let password: string; let token: string;

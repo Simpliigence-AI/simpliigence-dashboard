@@ -17,6 +17,18 @@
  *   slack          The project's / account's Slack channel (slack_channel_id;
  *                  SLACK_BOT_TOKEN secret).
  *   ticket         Inbound Concierge ticket emails, per account.
+ *   meeting        Meeting notes a PM / BA's notetaker attached to the project
+ *                  (delivery_documents, source 'notetaker').
+ *
+ * The same messages are also checked for milestone SIGN-OFFS (migration 072):
+ * a cheap keyword filter first, then one Haiku call per project that has
+ * candidates. A clear approval emailed by the client confirms the milestone on
+ * the spot; anything weaker is left as a possible sign-off for the PM. Slack
+ * and Teams messages reach this through delivery_comm_inbox, which the
+ * scheduled connector task fills.
+ *
+ * Mailboxes read: check-in owners, the core calendar mailboxes, and every
+ * project PM / BA who has connected their Outlook on a project's Admin tab.
  *
  * Cost: only messages already matched to a project are sent to Claude, in
  * one batched call per project, using Haiku. Unmatched mail is never read
@@ -27,7 +39,8 @@
  * raghu@simpliigence.com) — only when the set of failures changes, so a
  * broken source alerts once, not every hour.
  *
- * Actions (body.action): probe | run. Auth: X-Cron-Secret (pg_cron) or a
+ * Actions (body.action): probe | run | signoffs { projectId, days } (look back
+ * through the project's mailboxes for sign-offs already given). Auth: X-Cron-Secret (pg_cron) or a
  * signed-in user with Project Plans edit.
  */
 // eslint-disable-next-line @typescript-eslint/triple-slash-reference
@@ -195,7 +208,7 @@ function matchEmail(targets: Target[], subject: string, addrs: string[]): Target
   return bestScore >= 2 && !tie ? best : null;
 }
 
-interface Msg { ref: string; source: string; title: string; from: string; at: string; text: string; url: string | null }
+interface Msg { ref: string; source: string; title: string; from: string; fromEmail?: string | null; at: string; text: string; url: string | null }
 
 // ── Claude ──────────────────────────────────────────────────────────────
 interface Found { ref: string; description: string; criticality: string; owner: string | null; due: string | null }
@@ -203,7 +216,7 @@ interface Found { ref: string; description: string; criticality: string; owner: 
 async function extract(t: Target, msgs: Msg[]): Promise<Found[]> {
   if (!ANTHROPIC_API_KEY) throw new Error('ANTHROPIC_API_KEY is not set');
   const today = new Date().toISOString().slice(0, 10);
-  const items = msgs.map((m, i) => `<item id="${i}" source="${m.source}" from="${m.from}" date="${m.at.slice(0, 10)}">\n<title>${m.title}</title>\n${m.text.slice(0, 2500)}\n</item>`).join('\n');
+  const items = msgs.map((m, i) => `<item id="${i}" source="${m.source}" from="${m.from}" date="${m.at.slice(0, 10)}">\n<title>${m.title}</title>\n${m.text.slice(0, m.source === 'meeting' ? 6000 : 2500)}\n</item>`).join('\n');
   const prompt = `You review project communications for a Salesforce consulting firm (Simpliigence) and pull out ISSUES for the ${t.kind === 'project' ? 'project' : 'managed-services account'} "${t.name}"${t.account ? ` (client: ${t.account})` : ''}.
 
 An issue is something that needs action or puts delivery at risk: a blocker, a defect or escalation, a missed or slipping date, a dependency the client or we owe, a scope dispute, an unhappy stakeholder, an access or environment problem, a resourcing gap. NOT issues: FYIs, meeting logistics, thanks, status that is on track, marketing, newsletters, automated notifications.
@@ -288,16 +301,41 @@ async function mailboxes(): Promise<string[]> {
   const set = new Set<string>();
   for (const r of [...(p.data ?? []), ...(c.data ?? [])] as Row[]) if (r.checkin_owner) set.add(String(r.checkin_owner).toLowerCase());
   for (const r of (cal.data ?? []) as Row[]) if (r.email) set.add(String(r.email).toLowerCase());
+  for (const e of await memberMailboxes()) set.add(e);
   return [...set];
 }
 
+/** PMs and BAs of live projects who switched their own Outlook on (Admin tab). */
+async function memberMailboxes(projectId?: string): Promise<string[]> {
+  let q = svc.from('delivery_project_members').select('email, project_id, delivery_projects!inner(status)').in('delivery_projects.status', ['active', 'on_hold']);
+  if (projectId) q = q.eq('project_id', projectId);
+  const { data: mem } = await q;
+  const emails = [...new Set(((mem ?? []) as Row[]).map((r) => String(r.email).toLowerCase()))];
+  if (!emails.length) return [];
+  const { data: on } = await svc.from('delivery_user_connections').select('email').eq('outlook_enabled', true).in('email', emails);
+  return ((on ?? []) as Row[]).map((r) => String(r.email).toLowerCase());
+}
+async function noteMailbox(box: string, error: string | null) {
+  await svc.from('delivery_user_connections')
+    .update(error ? { outlook_last_error: error.slice(0, 300), updated_at: new Date().toISOString() } : { outlook_last_read_at: new Date().toISOString(), outlook_last_error: null, updated_at: new Date().toISOString() })
+    .eq('email', box);
+}
+
 async function readEmail(targets: Target[], since: Date, b: Bucket) {
-  const stats = { read: 0, matched: 0, partial: false };
+  const stats: Row = { read: 0, matched: 0, partial: false, mailboxes: 0 };
   const boxes = await mailboxes();
+  stats.mailboxes = boxes.length;
   const seenNow: string[] = [];
+  const boxErrors: Record<string, string> = {};
+  // A mailbox that failed last time is read from further back, so nothing it received meanwhile is lost.
+  const { data: fb } = await svc.from('delivery_settings').select('value').eq('key', 'extract_failed_boxes').maybeSingle();
+  const failedBefore = new Set(String(fb?.value ?? '').split(',').filter(Boolean));
+  const floor = new Date(Date.now() - FIRST_RUN_DAYS * 864e5);
   for (const box of boxes) {
     if (timeLeft() < 60_000) { stats.partial = true; break; }
-    let next: string | null = `/users/${encodeURIComponent(box)}/messages?$filter=receivedDateTime ge ${since.toISOString()}&$orderby=receivedDateTime desc&$top=50&$select=id,internetMessageId,subject,from,toRecipients,ccRecipients,receivedDateTime,webLink`;
+    try {
+    const from = failedBefore.has(box) ? floor : since;
+    let next: string | null = `/users/${encodeURIComponent(box)}/messages?$filter=receivedDateTime ge ${from.toISOString()}&$orderby=receivedDateTime desc&$top=50&$select=id,internetMessageId,subject,from,toRecipients,ccRecipients,receivedDateTime,webLink`;
     let pages = 0;
     const headers: Row[] = [];
     while (next && pages < 4) {
@@ -324,11 +362,47 @@ async function readEmail(targets: Target[], since: Date, b: Bucket) {
       add(b, t, {
         ref, source: 'email', title: h.subject ?? '(no subject)',
         from: h.from?.emailAddress?.name || h.from?.emailAddress?.address || '',
+        fromEmail: String(h.from?.emailAddress?.address ?? '').toLowerCase() || null,
         at: h.receivedDateTime, text, url: h.webLink ?? null,
       });
     }
+    await noteMailbox(box, null);
+    } catch (e) {
+      // One unreadable mailbox must not stop the others.
+      boxErrors[box] = String((e as Error).message ?? e).slice(0, 200);
+      await noteMailbox(box, boxErrors[box]);
+    }
   }
+  if (boxes.length && Object.keys(boxErrors).length === boxes.length) throw new Error(`No mailbox could be read: ${Object.values(boxErrors)[0]}`);
+  if (Object.keys(boxErrors).length) stats.boxErrors = boxErrors;
+  const failedNow = Object.keys(boxErrors).sort().join(',');
+  if (failedNow !== [...failedBefore].sort().join(',')) await svc.from('delivery_settings').upsert({ key: 'extract_failed_boxes', value: failedNow, updated_at: new Date().toISOString() });
   return { stats, seenNow };
+}
+
+/** Meeting notes a PM / BA's notetaker attached to a project (delivery-notetaker). */
+async function readMeetings(targets: Target[], b: Bucket) {
+  const ids = targets.filter((t) => t.kind === 'project').map((t) => t.id);
+  const { data, error } = await svc.from('delivery_documents')
+    .select('id,project_id,name,modified_at,updated_at,web_url,added_by')
+    .in('project_id', ids).eq('source', 'notetaker').eq('text_status', 'ok')
+    .gte('created_at', new Date(Date.now() - 45 * 864e5).toISOString());
+  if (error) throw new Error(error.message);
+  const docs = (data ?? []) as Row[];
+  const refOf = (d: Row) => `${d.id}@${d.modified_at ?? d.updated_at}`;
+  const fresh = await unseen('meeting', docs.map(refOf));
+  const seenNow: string[] = [];
+  for (const d of docs) {
+    const ref = refOf(d);
+    if (!fresh.has(ref)) continue;
+    seenNow.push(ref);
+    const { data: txt } = await svc.from('delivery_document_text').select('body').eq('document_id', d.id).maybeSingle();
+    const body = String(txt?.body ?? '').trim();
+    const t = targets.find((x) => x.kind === 'project' && x.id === d.project_id);
+    if (!body || !t) continue;
+    add(b, t, { ref, source: 'meeting', title: d.name, from: d.added_by ?? 'Meeting notes', fromEmail: null, at: d.modified_at ?? d.updated_at, text: body.slice(0, 8000), url: d.web_url ?? null });
+  }
+  return { stats: { read: docs.length, matched: seenNow.length }, seenNow };
 }
 
 async function readStatusReports(targets: Target[], b: Bucket) {
@@ -423,6 +497,151 @@ async function readTickets(targets: Target[], since: Date, b: Bucket) {
   return { stats: { read: rows.length, matched: seenNow.length }, seenNow };
 }
 
+// ── Milestone sign-offs ────────────────────────────────────────────────
+const SIGNOFF_RE = /\b(sign(ed|ing)?[\s-]?offs?|signoffs?|approv(e|ed|al|als|ing)|accept(ed|ance|ing)?|go[\s-]?live|good to go|go[\s-]ahead|green light|kick[\s-]?off|uat (is |has been |was )?(complete|completed|passed|done|successful)|no (further|more) (changes|comments|feedback)|looks good)\b/i;
+const OURS = /@(simpliigence|simpliigencesolutions)\.com$/i;
+const squash = (x: string) => x.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+
+async function pendingMilestones(projectId: string): Promise<Row[]> {
+  await svc.rpc('delivery_milestones_ensure', { p_project_id: projectId });
+  const { data } = await svc.from('delivery_milestones').select('key,name,needs_signoff,status').eq('project_id', projectId).eq('status', 'pending').order('sort_order');
+  return (data ?? []) as Row[];
+}
+
+/** One Haiku call for a project's candidate messages. Returns how many pieces of evidence were recorded. */
+async function detectSignoffs(t: Target, msgs: Msg[]): Promise<{ found: number; confirmed: number }> {
+  const cands = msgs.filter((m) => SIGNOFF_RE.test(`${m.title} ${m.text}`)).slice(0, 20);
+  if (t.kind !== 'project' || !cands.length) return { found: 0, confirmed: 0 };
+  const ms = await pendingMilestones(t.id);
+  if (!ms.length) return { found: 0, confirmed: 0 };
+  if (!ANTHROPIC_API_KEY) throw new Error('ANTHROPIC_API_KEY is not set');
+  const items = cands.map((m, i) => `<item id="${i}" source="${m.source}" from="${m.from}${m.fromEmail ? ` <${m.fromEmail}>` : ''}" date="${m.at.slice(0, 10)}">\n<title>${m.title}</title>\n${m.text.slice(0, m.source === 'meeting' ? 5000 : 2500)}\n</item>`).join('\n');
+  const prompt = `You check project communications of a Salesforce consulting firm (Simpliigence) for MILESTONE SIGN-OFFS on the project "${t.name}"${t.account ? ` (client: ${t.account})` : ''}.
+
+Milestones still open on this project:
+${ms.map((m) => `- ${m.key}: ${m.name}${m.needs_signoff ? ' (needs the client\'s approval)' : ' (an event: report it only when the text clearly says it has happened)'}`).join('\n')}
+
+Report an item ONLY when it contains a clear statement that a milestone above has been approved, accepted, signed off or (for events) completed. Anyone at an address ending simpliigence.com is Simpliigence staff, not the client.
+NOT a sign-off: a request or reminder to sign off; "pending approval"; approval of something else (an invoice, a time sheet, a meeting time, access, a change request, a single story or bug); plans to do it later; a forwarded template; partial or conditional approval ("approved once X is fixed") — report that one with confidence "low".
+Confidence: "high" only if the wording is explicit and unconditional and names or plainly refers to this milestone; "medium" if it is probably this milestone; "low" if you are unsure.
+
+Return ONLY a JSON array, no prose. One object per sign-off found:
+{"item": <item id>, "milestone": "<key from the list>", "signer": "<name of the person who approved, or null>", "by_client": true|false, "confidence": "high|medium|low", "quote": "<the exact sentence from the item that states it, copied word for word, max 300 chars>"}
+Return [] if there are none.
+
+${items}`;
+  const r = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: { 'x-api-key': ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
+    body: JSON.stringify({ model: MODEL, max_tokens: 1500, messages: [{ role: 'user', content: prompt }] }),
+  });
+  if (!r.ok) throw new Error(`Claude ${r.status}: ${(await r.text()).slice(0, 200)}`);
+  const j = await r.json() as { content: { type: string; text?: string }[] };
+  const text = j.content.filter((c) => c.type === 'text').map((c) => c.text).join('');
+  const m = text.match(/\[[\s\S]*\]/);
+  if (!m) return { found: 0, confirmed: 0 };
+  let arr: Row[] = [];
+  try { arr = JSON.parse(m[0]); } catch { return { found: 0, confirmed: 0 }; }
+  const keys = new Set(ms.map((x) => x.key));
+  let found = 0, confirmed = 0;
+  for (const x of arr) {
+    const msg = cands[Number(x?.item)];
+    if (!msg || !keys.has(x?.milestone)) continue;
+    const quote = String(x.quote ?? '').trim();
+    // The quote must really be in the message; a sign-off the model cannot point to is not evidence.
+    const quoted = quote.length >= 8 && squash(`${msg.title} ${msg.text}`).includes(squash(quote).slice(0, 80));
+    let confidence = ['high', 'medium', 'low'].includes(x.confidence) ? String(x.confidence) : 'low';
+    if (!quoted) confidence = 'low';
+    const external = !!msg.fromEmail && !OURS.test(msg.fromEmail);
+    // Confirmed without a person only when the client wrote a clear approval in an email.
+    const auto = msg.source === 'email' && confidence === 'high' && external && x.by_client === true;
+    const { data, error } = await svc.rpc('delivery_milestone_evidence_add', {
+      p_project_id: t.id, p_key: x.milestone, p_source: msg.source, p_ref: msg.ref, p_title: msg.title, p_from: msg.from || null,
+      p_from_email: msg.fromEmail ?? null, p_at: msg.at, p_url: msg.url, p_quote: quoted ? quote : null, p_excerpt: msg.text.slice(0, 1200),
+      p_signer: x.signer ? String(x.signer).slice(0, 120) : (external ? msg.from : null), p_confidence: confidence, p_auto: auto,
+    });
+    if (error) throw new Error(error.message);
+    if (data) { found++; if (auto) confirmed++; }
+  }
+  return { found, confirmed };
+}
+
+/** Slack / Teams messages the connector task dropped in delivery_comm_inbox. */
+async function signoffsFromInbox(targets: Target[]) {
+  const { data, error } = await svc.from('delivery_comm_inbox').select('*').is('processed_at', null).order('id').limit(300);
+  if (error) throw new Error(error.message);
+  const rows = (data ?? []) as Row[];
+  const by = new Map<string, Row[]>();
+  for (const r of rows) (by.get(r.project_id) ?? by.set(r.project_id, []).get(r.project_id)!).push(r);
+  let found = 0;
+  for (const [pid, list] of by) {
+    const t = targets.find((x) => x.kind === 'project' && x.id === pid);
+    if (t && timeLeft() > 15_000) {
+      const res = await detectSignoffs(t, list.map((r) => ({ ref: `${r.source}:${r.ref}`, source: r.source, title: r.title ?? `${r.source === 'slack' ? 'Slack' : 'Teams'} · ${t.name}`, from: r.from_name ?? '', fromEmail: r.from_email ?? null, at: r.sent_at, text: String(r.body), url: r.url ?? null })));
+      found += res.found;
+    } else if (t) continue; // out of time: leave for the next run
+    await svc.from('delivery_comm_inbox').update({ processed_at: new Date().toISOString() }).in('id', list.map((r) => r.id));
+  }
+  return { read: rows.length, found };
+}
+
+/** Look back through a project's mailboxes for sign-offs that were already given. */
+async function scanSignoffs(projectId: string, days: number) {
+  const targets = await loadTargets();
+  const t = targets.find((x) => x.kind === 'project' && x.id === projectId);
+  if (!t) throw new Error('Project not found, or it is not active');
+  if (!t.domains.length && !t.keywords.length) throw new Error('This project has no client domain or keywords yet, so its mail cannot be recognised. Add keywords on the Meetings tab first.');
+  const since = new Date(Date.now() - Math.min(Math.max(days || 120, 7), 365) * 864e5);
+  const boxes = await mailboxes();
+  const kql = '"sign off" OR "sign-off" OR signoff OR "signed off" OR approved OR approval OR accepted OR acceptance OR "go live" OR "go-live" OR "kick off" OR kickoff';
+  const picked = new Map<string, { box: string; h: Row }>();
+  const boxErrors: Record<string, string> = {};
+  let scanned = 0;
+  for (const box of boxes) {
+    if (timeLeft() < 70_000) break;
+    try {
+      let next: string | null = `/users/${encodeURIComponent(box)}/messages?$search=${encodeURIComponent(`"${kql.replace(/"/g, '\\"')}"`)}&$top=50&$select=id,internetMessageId,subject,from,toRecipients,ccRecipients,receivedDateTime,webLink`;
+      let pages = 0;
+      while (next && pages < 4) {
+        const page: Row = await graph(next);
+        for (const h of (page.value ?? []) as Row[]) {
+          scanned++;
+          if (new Date(h.receivedDateTime) < since) continue;
+          const addrs = [h.from, ...(h.toRecipients ?? []), ...(h.ccRecipients ?? [])].map((x: Row) => String(x?.emailAddress?.address ?? '').toLowerCase()).filter(Boolean);
+          if (matchEmail(targets, h.subject ?? '', addrs)?.id !== projectId) continue;
+          const ref = h.internetMessageId ?? h.id;
+          if (!picked.has(ref)) picked.set(ref, { box, h });
+        }
+        next = page['@odata.nextLink'] ?? null;
+        pages++;
+      }
+    } catch (e) { boxErrors[box] = String((e as Error).message ?? e).slice(0, 200); }
+  }
+  const fresh = await unseen('signoff_scan', [...picked.keys()].map((r) => `${projectId}:${r}`));
+  const todo = [...picked.entries()].filter(([ref]) => fresh.has(`${projectId}:${ref}`))
+    .sort((a, b) => String(b[1].h.receivedDateTime).localeCompare(String(a[1].h.receivedDateTime))).slice(0, 60);
+  const msgs: Msg[] = [];
+  for (const [ref, { box, h }] of todo) {
+    if (timeLeft() < 40_000) break;
+    const full = await graph(`/users/${encodeURIComponent(box)}/messages/${h.id}?$select=uniqueBody,body`);
+    const text = String(full.uniqueBody?.content || full.body?.content || '').replace(/\s+/g, ' ').trim();
+    if (!text) continue;
+    msgs.push({ ref, source: 'email', title: h.subject ?? '(no subject)', from: h.from?.emailAddress?.name || h.from?.emailAddress?.address || '',
+      fromEmail: String(h.from?.emailAddress?.address ?? '').toLowerCase() || null, at: h.receivedDateTime, text, url: h.webLink ?? null });
+  }
+  let found = 0, confirmed = 0;
+  const done: string[] = [];
+  for (let i = 0; i < msgs.length; i += 20) {
+    if (timeLeft() < 15_000) break;
+    const chunk = msgs.slice(i, i + 20);
+    const res = await detectSignoffs(t, chunk);
+    found += res.found; confirmed += res.confirmed;
+    done.push(...chunk.map((m) => `${projectId}:${m.ref}`));
+  }
+  await markSeen('signoff_scan', done);
+  return { ok: true, mailboxes: boxes.length, scanned, matched: picked.size, checked: done.length, remaining: Math.max(0, fresh.size - done.length), found, confirmed, boxErrors };
+}
+
 // ── Alerts ──────────────────────────────────────────────────────────────
 async function alertOnChange(errors: Record<string, string>) {
   const sig = Object.keys(errors).sort().join(',');
@@ -473,6 +692,7 @@ async function run() {
     ['teams', () => readTeams(targets, since, bucket)],
     ['slack', () => readSlack(targets, since, bucket)],
     ['ticket', () => readTickets(targets, since, bucket)],
+    ['meeting', () => readMeetings(targets, bucket)],
   ];
   for (const [name, fn] of readers) {
     try {
@@ -508,10 +728,29 @@ async function run() {
       }
     }
   };
+  // Copy the list first: the workers below drain `pending`.
+  const forSignoffs = [...pending];
   await Promise.all([worker(), worker(), worker(), worker()]);
+
+  // Milestone sign-offs: same messages, only for projects, only where the keyword filter hits.
+  const signoffs: Row = { found: 0, confirmed: 0 };
+  for (const job of forSignoffs) {
+    if (job.t.kind !== 'project' || timeLeft() < 15_000) continue;
+    try {
+      const res = await detectSignoffs(job.t, job.msgs.filter((m) => !notDone.has(m.ref)));
+      signoffs.found += res.found; signoffs.confirmed += res.confirmed;
+    } catch (e) {
+      errors.signoffs = String((e as Error).message ?? e).slice(0, 300);
+      for (const m of job.msgs) notDone.add(m.ref); // read them again next hour
+    }
+  }
+  try { signoffs.inbox = await signoffsFromInbox(targets); signoffs.found += signoffs.inbox.found; }
+  catch (e) { errors.signoffs = String((e as Error).message ?? e).slice(0, 300); }
+  sources.signoffs = signoffs;
   for (const k of Object.keys(seenBy)) seenBy[k] = seenBy[k].filter((r) => !notDone.has(r));
   for (const [name, refs] of Object.entries(seenBy)) await markSeen(name, refs);
 
+  if (sources.email?.boxErrors) errors.mailboxes = Object.entries(sources.email.boxErrors as Record<string, string>).map(([k, v]) => `${k}: ${v}`).join(' | ').slice(0, 600);
   if (sources.email?.partial) errors.budget = 'Not every mailbox was read this hour; the next run continues from the same point.';
   // Only a fully clean run moves the read window forward; seen-tracking stops double work.
   const ok = !errors.claude && !errors.email && !errors.budget;
@@ -530,6 +769,7 @@ Deno.serve(async (req: Request) => {
     if (!(await authorised(req))) return reply({ error: 'Not authorised' }, 401);
     const body = await req.json().catch(() => ({})) as Row;
     if (body.action === 'probe') return reply(await probe());
+    if (body.action === 'signoffs') return reply(await scanSignoffs(String(body.projectId ?? ''), Number(body.days ?? 120)));
     return reply(await run());
   } catch (e) {
     return reply({ error: String((e as Error).message ?? e) }, 500);

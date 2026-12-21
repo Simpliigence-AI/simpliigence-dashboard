@@ -4,13 +4,13 @@
  * accepting creates the real issue (and it then shows on the heat map).
  */
 import { useCallback, useEffect, useState } from 'react';
-import { Sparkles, Check, X, Mail, MessageSquare, FileText, Hash, Ticket, ExternalLink, Loader2, RefreshCw } from 'lucide-react';
+import { Sparkles, Check, X, Mail, MessageSquare, FileText, Hash, Ticket, Mic, ExternalLink, Loader2, RefreshCw } from 'lucide-react';
 import { Card, Button } from '../../components/ui';
 import { alertError, toast } from '../../lib/planToast';
 import { loadSuggestions, decideSuggestion, lastExtractionRun, runExtractionNow, SOURCE_LABEL } from '../../lib/deliveryRebuild';
 import type { ExtractedIssue, IssueCriticality } from '../../types/delivery';
 
-const ICON = { email: Mail, teams: MessageSquare, slack: Hash, status_report: FileText, ticket: Ticket } as const;
+const ICON = { email: Mail, teams: MessageSquare, slack: Hash, status_report: FileText, ticket: Ticket, meeting: Mic } as const;
 const CRIT: IssueCriticality[] = ['low', 'medium', 'high', 'critical'];
 const CRIT_CLS: Record<IssueCriticality, string> = {
   low: 'text-muted', medium: 'text-amber-600', high: 'text-rose', critical: 'text-rose font-bold',
@@ -61,7 +61,7 @@ export function SuggestedIssues({ projectId, conciergeAccountId, canEdit, onDeci
         <Sparkles size={16} className="text-violet-500" />
         <div className="font-bold text-ink">Suggested issues <span className="text-muted font-normal tabular-nums">{rows.length}</span></div>
         <div className="text-xs text-muted">
-          Pulled from email, Teams, Slack{conciergeAccountId ? ', ticket mail' : ' and status reports'}. Accept to log it, dismiss if it isn’t one.
+          Pulled from email, Teams, Slack{conciergeAccountId ? ', ticket mail' : ', meeting notes and status reports'}. Accept to log it, dismiss if it isn’t one.
         </div>
         <div className="ml-auto flex items-center gap-2 text-[11px] text-muted">
           {run && <span title={run.error ?? ''} className={run.ok ? '' : 'text-rose'}>Last checked {new Date(run.at).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })}{run.ok ? '' : ' · a source failed'}</span>}

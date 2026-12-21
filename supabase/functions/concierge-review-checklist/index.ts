@@ -485,6 +485,7 @@ async function deploy(db: Db, admin: Db, email: string, b: Row) {
   const log = (line: string) => admin.rpc('review_deploy_log', { p_deploy: deployId, p_line: line });
   await log(`Logged in to ${org.Name} (${org.IsSandbox ? 'sandbox' : org.OrganizationType}) as ${sf.username}${prod ? ' · PRODUCTION' : ''}`);
   await log(`Package: ${pkg.members.join(', ')}${pkg.skipped.length ? ` · not packaged: ${pkg.skipped.join(', ')}` : ''}`);
+  if (pkg.adjusted.length) await log(`Inactive picklist values taken off record types (Salesforce requires it): ${pkg.adjusted.join('; ')}`);
   await log(`${checkOnly ? 'VALIDATE ONLY (nothing is changed in the org) · ' : ''}${testLevel}${tests.length ? `: ${tests.join(', ')}` : ''}`);
   watchDeploy(admin, deployId as string, sf, () => startDeploy(sf.instanceUrl, sf.sessionId, pkg.zipB64, tests, { checkOnly, production: prod }), checkOnly);
   return deployId as string;

@@ -48,6 +48,13 @@ interface Dive {
   incident_repo_url: string | null;
   project_repo_url: string | null;
   project_repo_branch: string | null;
+  prod_repo_url: string | null;
+  prod_repo_branch: string | null;
+  prod_commit: string | null;
+  sandbox_repo_url: string | null;
+  sandbox_repo_branch: string | null;
+  sandbox_commit: string | null;
+  drift_files: string[] | null;
   ba_email: string | null;
   architect_email: string | null;
   developer_email: string | null;
@@ -92,6 +99,10 @@ interface AccountDefaults {
   name: string;
   code_repo_url: string | null;
   code_repo_branch: string | null;
+  prod_repo_url: string | null;
+  prod_repo_branch: string | null;
+  sandbox_repo_url: string | null;
+  sandbox_repo_branch: string | null;
   dd_ba_email: string | null;
   dd_architect_email: string | null;
   dd_developer_email: string | null;
@@ -171,7 +182,7 @@ export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachm
   const loadAccount = useCallback(async () => {
     if (!accountName.trim()) { setAccount(null); return; }
     const { data } = await supabase.from('concierge_accounts')
-      .select('name, code_repo_url, code_repo_branch, dd_ba_email, dd_architect_email, dd_developer_email, dd_consent_by, dd_consent_on, dd_consent_ref')
+      .select('name, code_repo_url, code_repo_branch, prod_repo_url, prod_repo_branch, sandbox_repo_url, sandbox_repo_branch, dd_ba_email, dd_architect_email, dd_developer_email, dd_consent_by, dd_consent_on, dd_consent_ref')
       .ilike('name', accountName.trim()).limit(1);
     setAccount((data?.[0] as AccountDefaults | undefined) ?? null);
   }, [accountName]);
@@ -389,7 +400,9 @@ function StartForm({ ticketId, accountName, account, zips, onCancel, onStarted }
   ticketId: string; accountName: string; account: AccountDefaults | null; zips: ConciergeAttachment[];
   onCancel: () => void; onStarted: () => Promise<void>;
 }) {
-  const [source, setSource] = useState<string>(zips[0]?.id ?? (account?.code_repo_url ? 'project' : 'repo'));
+  const hasAccountRepos = !!(account?.prod_repo_url || account?.sandbox_repo_url);
+  const [source, setSource] = useState<string>(
+    hasAccountRepos ? 'account' : zips[0]?.id ?? (account?.code_repo_url ? 'project' : 'repo'));
   const [repoUrl, setRepoUrl] = useState('');
   const [repoBranch, setRepoBranch] = useState('');
   const [ba, setBa] = useState(account?.dd_ba_email ?? '');
@@ -412,7 +425,7 @@ function StartForm({ ticketId, accountName, account, zips, onCancel, onStarted }
     if (needsConsent && !consentOn) { setErr('Record the date of the client\'s written consent to send its code to the model provider.'); return; }
     setBusy(true);
     try {
-      if (saveDefaults || source === 'project') {
+      if (source !== 'account' && (saveDefaults || source === 'project')) {
         const { error } = await supabase.rpc('code_dive_set_account_defaults', {
           p_account_name: accountName, p_repo_url: projUrl, p_repo_branch: projBranch,
           p_ba_email: ba, p_architect_email: arch, p_developer_email: dev,
@@ -423,7 +436,7 @@ function StartForm({ ticketId, accountName, account, zips, onCancel, onStarted }
         const { error } = await supabase.rpc('code_dive_record_consent', { p_account_name: accountName, p_on: consentOn, p_ref: consentRef });
         if (error) throw error;
       }
-      const zip = source !== 'repo' && source !== 'project' ? source : null;
+      const zip = source !== 'repo' && source !== 'project' && source !== 'account' ? source : null;
       const { error } = await supabase.rpc('code_dive_start', {
         p_ticket_id: ticketId, p_attachment_id: zip,
         p_repo_url: source === 'repo' ? repoUrl : (source === 'project' ? projUrl : null),
@@ -438,6 +451,7 @@ function StartForm({ ticketId, accountName, account, zips, onCancel, onStarted }
   };
 
   const options = [
+    ...(hasAccountRepos ? [{ value: 'account', label: 'Account repos: production, then sandbox' }] : []),
     ...zips.map((z) => ({ value: z.id, label: `Attached zip: ${z.fileName}` })),
     { value: 'repo', label: 'Incident repository (URL)' },
     { value: 'project', label: 'Project repository only' },
@@ -456,11 +470,18 @@ function StartForm({ ticketId, accountName, account, zips, onCancel, onStarted }
           <Input label="Branch" value={repoBranch} onChange={(e) => setRepoBranch(e.target.value)} placeholder="main" />
         </div>
       )}
-      <div className="grid grid-cols-[minmax(0,1fr)_140px] gap-2">
+      {source === 'account' && (
+        <div className="rounded border border-line bg-surface-2/70 px-2 py-1.5 text-[11px] text-muted">
+          <div>Production: <span className="text-ink">{account?.prod_repo_url ? `${account.prod_repo_url}${account.prod_repo_branch ? ` (${account.prod_repo_branch})` : ''}` : 'not set, skipped'}</span></div>
+          <div>Sandbox: <span className="text-ink">{account?.sandbox_repo_url ? `${account.sandbox_repo_url}${account.sandbox_repo_branch ? ` (${account.sandbox_repo_branch})` : ''}` : 'not set'}</span></div>
+          <div className="mt-0.5">Change these on the account page.</div>
+        </div>
+      )}
+      {source !== 'account' && <div className="grid grid-cols-[minmax(0,1fr)_140px] gap-2">
         <Input label="Project repository (account default, optional)" value={projUrl} onChange={(e) => setProjUrl(e.target.value)} placeholder="https://github.com/org/repo" />
         <Input label="Branch" value={projBranch} onChange={(e) => setProjBranch(e.target.value)} placeholder="main" />
-      </div>
-      <p className="text-[11px] text-muted">When both are given, the two are compared by content. The incident's code is used.</p>
+      </div>}
+      {source !== 'account' && <p className="text-[11px] text-muted">When both are given, the two are compared by content. The incident's code is used.</p>}
       <div className="grid grid-cols-3 gap-2">
         <Input label="BA" value={ba} onChange={(e) => setBa(e.target.value)} placeholder="name@simpliigence.com" />
         <Input label="Architect / tech lead" value={arch} onChange={(e) => setArch(e.target.value)} placeholder="name@simpliigence.com" />
@@ -515,13 +536,25 @@ function CodeSource({ dive }: { dive: Dive }) {
     <div className="rounded border border-violet-200 bg-surface px-3 py-2 text-xs">
       <div className="font-medium text-ink">Code source</div>
       <div className="mt-1 grid grid-cols-[90px_minmax(0,1fr)] gap-x-2 gap-y-0.5 text-muted">
+        {dive.prod_repo_url && (<><span>Production</span><span className="text-ink">{`${dive.prod_repo_url}${dive.prod_repo_branch ? ` (${dive.prod_repo_branch})` : ''}${dive.prod_commit ? ` · commit ${dive.prod_commit.slice(0, 10)}` : ''}`}</span></>)}
+        {dive.sandbox_repo_url && (<><span>Sandbox</span><span className="text-ink">{`${dive.sandbox_repo_url}${dive.sandbox_repo_branch ? ` (${dive.sandbox_repo_branch})` : ''}${dive.sandbox_commit ? ` · commit ${dive.sandbox_commit.slice(0, 10)}` : ''}`}</span></>)}
+        {!dive.prod_repo_url && !dive.sandbox_repo_url && (<>
         <span>Incident</span><span className="text-ink">{dive.incident_fingerprint ? `fingerprint ${dive.incident_fingerprint.slice(0, 10)}` : '—'}</span>
         <span>Project</span><span className="text-ink">{dive.project_repo_url ? `${dive.project_repo_url}${dive.project_repo_branch ? ` (${dive.project_repo_branch})` : ''}${dive.project_fingerprint ? ` · fingerprint ${dive.project_fingerprint.slice(0, 10)}` : ''}` : '—'}</span>
+        </>)}
       </div>
       {dive.code_summary && (
         <div className={`mt-1.5 inline-block rounded px-1.5 py-0.5 ${dive.code_same === false ? 'bg-amber-100 text-amber-900' : 'bg-violet-100 text-violet-900'}`}>
           {dive.code_summary}
         </div>
+      )}
+      {!!dive.drift_files?.length && (
+        <details className="mt-1.5">
+          <summary className="cursor-pointer text-amber-900">Files that differ between production and sandbox ({dive.code_diff_files ?? dive.drift_files.length})</summary>
+          <ul className="mt-1 max-h-48 overflow-auto font-mono text-[11px] text-ink">
+            {dive.drift_files.map((f) => <li key={f}>{f}</li>)}
+          </ul>
+        </details>
       )}
     </div>
   );

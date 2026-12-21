@@ -101,6 +101,10 @@ export const useConciergeAccountsStore = create<ConciergeAccountsState>()(
           currentWork: null,
           previousWork: null,
           notes: null,
+          prodRepoUrl: null,
+          prodRepoBranch: null,
+          sandboxRepoUrl: null,
+          sandboxRepoBranch: null,
           createdAt: now,
           updatedAt: now,
         };

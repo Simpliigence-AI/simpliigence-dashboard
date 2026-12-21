@@ -3132,6 +3132,10 @@ function conciergeAccountToRow(a: ConciergeAccount) {
     current_work: a.currentWork,
     previous_work: a.previousWork,
     notes: a.notes,
+    prod_repo_url: a.prodRepoUrl?.trim() || null,
+    prod_repo_branch: a.prodRepoBranch?.trim() || null,
+    sandbox_repo_url: a.sandboxRepoUrl?.trim() || null,
+    sandbox_repo_branch: a.sandboxRepoBranch?.trim() || null,
   };
 }
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -3153,6 +3157,10 @@ function rowToConciergeAccount(row: any): ConciergeAccount {
     currentWork: row.current_work ?? null,
     previousWork: row.previous_work ?? null,
     notes: row.notes ?? null,
+    prodRepoUrl: row.prod_repo_url ?? null,
+    prodRepoBranch: row.prod_repo_branch ?? null,
+    sandboxRepoUrl: row.sandbox_repo_url ?? null,
+    sandboxRepoBranch: row.sandbox_repo_branch ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };

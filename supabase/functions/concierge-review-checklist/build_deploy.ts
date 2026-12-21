@@ -342,11 +342,13 @@ export async function mdCall(instanceUrl: string, sessionId: string, body: strin
 }
 
 export async function startDeploy(instanceUrl: string, sessionId: string, zipB64: string, tests: string[],
-  opts: { checkOnly?: boolean; rollbackOnError?: boolean } = {}): Promise<{ id: string; testLevel: string }> {
-  const testLevel = tests.length ? 'RunSpecifiedTests' : 'NoTestRun';
+  opts: { checkOnly?: boolean; rollbackOnError?: boolean; production?: boolean } = {}): Promise<{ id: string; testLevel: string }> {
+  // Production refuses NoTestRun. With no tests named there, leave testLevel out (Default): Salesforce
+  // then runs no tests for a package without Apex (fields, record types, flows, LWC).
+  const testLevel = tests.length ? 'RunSpecifiedTests' : opts.production ? 'Default' : 'NoTestRun';
   // DeployOptions elements must follow the WSDL order.
   const xml = await mdCall(instanceUrl, sessionId,
-    `<met:deploy><met:ZipFile>${zipB64}</met:ZipFile><met:DeployOptions>${opts.checkOnly ? '<met:checkOnly>true</met:checkOnly>' : ''}<met:ignoreWarnings>true</met:ignoreWarnings><met:rollbackOnError>${opts.rollbackOnError === false ? 'false' : 'true'}</met:rollbackOnError>${tests.map((t) => `<met:runTests>${xmlEsc(t)}</met:runTests>`).join('')}<met:singlePackage>true</met:singlePackage><met:testLevel>${testLevel}</met:testLevel></met:DeployOptions></met:deploy>`);
+    `<met:deploy><met:ZipFile>${zipB64}</met:ZipFile><met:DeployOptions>${opts.checkOnly ? '<met:checkOnly>true</met:checkOnly>' : ''}<met:ignoreWarnings>true</met:ignoreWarnings><met:rollbackOnError>${opts.rollbackOnError === false ? 'false' : 'true'}</met:rollbackOnError>${tests.map((t) => `<met:runTests>${xmlEsc(t)}</met:runTests>`).join('')}<met:singlePackage>true</met:singlePackage>${testLevel === 'Default' ? '' : `<met:testLevel>${testLevel}</met:testLevel>`}</met:DeployOptions></met:deploy>`);
   const id = tag(xml, 'id');
   if (!id) throw new Error('Metadata API returned no deployment id');
   return { id, testLevel };

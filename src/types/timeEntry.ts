@@ -70,6 +70,7 @@ export interface TimeEntryAudit {
 export const INTERNAL_PROJECTS = [
   'Internal — Admin',
   'Internal — Training',
+  'Internal — Product & Solution',
   'Internal — Bench',
   'Internal — Other',
   'Leave / PTO',

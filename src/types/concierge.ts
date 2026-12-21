@@ -164,6 +164,11 @@ export interface ConciergeAccount {
   currentWork: string | null;       // free-text: what we're doing this month
   previousWork: string | null;      // free-text: last month/quarter
   notes: string | null;
+  // GitHub repos the AI reads for tickets: production first (optional), then sandbox.
+  prodRepoUrl: string | null;
+  prodRepoBranch: string | null;
+  sandboxRepoUrl: string | null;
+  sandboxRepoBranch: string | null;
   createdAt?: string;
   updatedAt?: string;
 }

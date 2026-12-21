@@ -530,6 +530,56 @@ function AccountDrawer({
           </div>
         </section>
 
+        {/* Code repositories the AI reads for this account's tickets */}
+        {!hideCommercials && (
+          <section className="p-3 rounded-lg border border-line bg-surface-2/70 space-y-3">
+            <div>
+              <div className="text-xs font-medium text-muted uppercase tracking-wider">Code repositories</div>
+              <p className="mt-0.5 text-xs text-muted">
+                Tickets are checked against production first, then sandbox. With no production repo, sandbox is used alone.
+              </p>
+            </div>
+            <div className="grid grid-cols-[minmax(0,1fr)_140px] gap-3">
+              <div>
+                <label className="text-xs font-medium text-muted uppercase tracking-wider">Production repo (optional)</label>
+                <Input
+                  value={account.prodRepoUrl ?? ''}
+                  onChange={(e) => store.updateAccount(account.id, { prodRepoUrl: e.target.value || null })}
+                  placeholder="https://github.com/Simpliigence/Client_Prod"
+                  className="mt-1"
+                />
+              </div>
+              <div>
+                <label className="text-xs font-medium text-muted uppercase tracking-wider">Branch</label>
+                <Input
+                  value={account.prodRepoBranch ?? ''}
+                  onChange={(e) => store.updateAccount(account.id, { prodRepoBranch: e.target.value || null })}
+                  placeholder="main"
+                  className="mt-1"
+                />
+              </div>
+              <div>
+                <label className="text-xs font-medium text-muted uppercase tracking-wider">Sandbox repo</label>
+                <Input
+                  value={account.sandboxRepoUrl ?? ''}
+                  onChange={(e) => store.updateAccount(account.id, { sandboxRepoUrl: e.target.value || null })}
+                  placeholder="https://github.com/Simpliigence/Client_Dev"
+                  className="mt-1"
+                />
+              </div>
+              <div>
+                <label className="text-xs font-medium text-muted uppercase tracking-wider">Branch</label>
+                <Input
+                  value={account.sandboxRepoBranch ?? ''}
+                  onChange={(e) => store.updateAccount(account.id, { sandboxRepoBranch: e.target.value || null })}
+                  placeholder="main"
+                  className="mt-1"
+                />
+              </div>
+            </div>
+          </section>
+        )}
+
         {/* Contract + status */}
         <section className="grid grid-cols-2 gap-4">
           {!hideCommercials && <div>

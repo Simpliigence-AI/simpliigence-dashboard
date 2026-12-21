@@ -324,11 +324,59 @@ def files_of(repo: Path) -> dict[str, str]:
     return {line.split("\t", 1)[1]: line.split()[2] for line in out.splitlines() if "\t" in line}
 
 
+def account_repos_check(db: Db, dive: dict, base: Path) -> Path:
+    """Verify the ticket against the account's production repo, then its sandbox repo. With no
+    production repo, sandbox alone. Records the commit each was read at (the checkpoint) and the
+    files where sandbox has drifted from production, for the reviewer."""
+    fields: dict = {}
+    prod = sandbox = None
+    if dive.get("prod_repo_url"):
+        raw = fetch_repo(dive["prod_repo_url"], dive.get("prod_repo_branch"), base / "prod_raw")
+        fields["prod_commit"] = git(raw, "rev-parse", "HEAD")
+        prod = sfdx_root(raw)
+        fields["incident_fingerprint"] = as_commit(prod, base / "prod")
+    if dive.get("sandbox_repo_url"):
+        try:
+            raw = fetch_repo(dive["sandbox_repo_url"], dive.get("sandbox_repo_branch"), base / "sandbox_raw")
+            fields["sandbox_commit"] = git(raw, "rev-parse", "HEAD")
+            sandbox = sfdx_root(raw)
+            fields["project_fingerprint"] = as_commit(sandbox, base / "sandbox")
+        except RuntimeError as e:
+            if prod is None:
+                raise
+            db.event(dive, "code_check", "system", f"Sandbox repo not read: {e}")
+    if prod is None and sandbox is None:
+        raise RuntimeError("no code to analyse: the account has no production or sandbox repo")
+    if prod is not None and sandbox is not None:
+        a, b = files_of(base / "prod"), files_of(base / "sandbox")
+        drift = sorted(p for p in set(a) | set(b) if a.get(p) != b.get(p))
+        fields.update(code_same=not drift, code_diff_files=len(drift), drift_files=drift[:500])
+        summary = ("Production and sandbox have the same code."
+                   if not drift else
+                   f"Sandbox has drifted from production in {len(drift)} file{'s' if len(drift) != 1 else ''}. "
+                   "Production's code is "
+                   "used; realign sandbox before the fix.")
+    elif prod is not None:
+        summary = "Production's code is used. The sandbox repo could not be read, so drift is not known."
+    else:
+        summary = "The account has no production repo, so the sandbox repo's code is used alone."
+    fields.update(code_source="prod_repo" if prod is not None else "sandbox_repo", code_summary=summary)
+    db.update(dive["id"], fields)
+    data = {k: v for k, v in fields.items() if k not in ("code_summary", "drift_files")}
+    if fields.get("drift_files"):
+        data["drift_files"] = fields["drift_files"][:50]
+    db.event(dive, "code_check", "system", summary, data)
+    return base / ("prod" if prod is not None else "sandbox")
+
+
 def code_check(db: Db, dive: dict) -> Path:
     base = CODE_DIR / dive["id"]
     if base.exists():
         shutil.rmtree(base)
     base.mkdir(parents=True)
+    if not dive.get("incident_attachment_id") and not dive.get("incident_repo_url") and (
+            dive.get("prod_repo_url") or dive.get("sandbox_repo_url")):
+        return account_repos_check(db, dive, base)
     incident = project = None
     if dive.get("incident_attachment_id"):
         name, data = db.attachment(dive["incident_attachment_id"])

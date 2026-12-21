@@ -89,7 +89,7 @@ export function MilestonesTab({ projectId, canEdit, onChanged }: { projectId: st
         <div className="flex flex-wrap items-center gap-3 px-5 py-3 border-b border-line/60">
           <Sparkles size={16} className="text-violet-500" />
           <div className="font-bold text-ink">Milestones and sign-offs</div>
-          <div className="text-xs text-muted">Checked every hour against project email, Slack, Teams and meeting notes. Each sign-off shows who approved, when, and the line that says so.</div>
+          <div className="text-xs text-muted">Checked every Sunday at 9 am Eastern, or on demand, against project email, Slack, Teams and meeting notes. Each sign-off shows who approved, when, and the line that says so.</div>
         </div>
         <ul className="divide-y divide-line/50">
           {milestones.map((m) => {

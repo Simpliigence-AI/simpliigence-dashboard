@@ -19,9 +19,9 @@ Supabase configuration so the auth flow works end-to-end.
 Supabase needs to know where to send users after they click a magic link.
 
 1. Supabase dashboard → **Authentication** → **URL Configuration**
-2. **Site URL:** `https://simpliigence-ai.github.io/simpliigence-dashboard/`
+2. **Site URL:** `https://deliverycockpit.simpliigence.com/`
 3. **Redirect URLs** (add both):
-   - `https://simpliigence-ai.github.io/simpliigence-dashboard/`
+   - `https://deliverycockpit.simpliigence.com/`
    - `http://localhost:5173/` (for local dev)
 
 ### 2. (Optional) Enable Google OAuth

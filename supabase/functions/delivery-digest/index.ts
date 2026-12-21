@@ -34,7 +34,7 @@ import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 const SUPABASE_URL = env('SUPABASE_URL')!;
 const SERVICE_KEY = env('SUPABASE_SERVICE_ROLE_KEY')!;
 const ANON_KEY = env('SUPABASE_ANON_KEY')!;
-const APP_URL = 'https://simpliigence-ai.github.io/simpliigence-dashboard';
+const APP_URL = 'https://deliverycockpit.simpliigence.com';
 
 const cors = {
   'Access-Control-Allow-Origin': '*',

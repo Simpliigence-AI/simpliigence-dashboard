@@ -30,7 +30,7 @@ const SERVICE_KEY = env('SUPABASE_SERVICE_ROLE_KEY')!;
 const SENDER = env('CODE_DIVE_SENDER') || env('GRAPH_SENDER_MAILBOX');
 const SENDER_NAME = env('CODE_DIVE_SENDER_NAME') || 'Delivery Cockpit';
 // Not DASHBOARD_URL: other functions set that to one of their own pages.
-const APP_URL = env('CODE_DIVE_APP_URL') || 'https://simpliigence-ai.github.io/simpliigence-dashboard';
+const APP_URL = env('CODE_DIVE_APP_URL') || 'https://deliverycockpit.simpliigence.com';
 
 const cors = {
   'Access-Control-Allow-Origin': '*',

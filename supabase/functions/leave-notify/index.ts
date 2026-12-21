@@ -32,7 +32,7 @@ const GRAPH_CLIENT_ID = env('GRAPH_CLIENT_ID');
 const GRAPH_CLIENT_SECRET = env('GRAPH_CLIENT_SECRET');
 const GRAPH_SENDER_MAILBOX = env('GRAPH_SENDER_MAILBOX');
 const GRAPH_SENDER_NAME = env('GRAPH_SENDER_NAME') || 'Simpliigence HR';
-const DASHBOARD_URL = env('DASHBOARD_URL') || 'https://simpliigence-ai.github.io/simpliigence-dashboard/leave';
+const DASHBOARD_URL = env('DASHBOARD_URL') || 'https://deliverycockpit.simpliigence.com/leave';
 const LEAVE_NOTIFY_CC = env('LEAVE_NOTIFY_CC') || 'akanksha@simpliigence.com';
 
 const corsHeaders = {

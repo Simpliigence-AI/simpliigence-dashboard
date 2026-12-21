@@ -1,9 +1,9 @@
 /**
  * Data access for a project's Admin and Milestones tabs (migration 072).
  *
- * Admin: who the PM and BA are, and each person's own connections — their
- * Outlook mailbox (a consent switch; the tenant app already has mail access)
- * and their notetaker (Granola API key or a Read AI webhook).
+ * Admin: who the PM and BA are, and each person's connections — their
+ * Outlook mailbox (read automatically once they are named; migration 073)
+ * and their own notetaker (Granola API key or a Read AI webhook).
  *
  * Milestones: the project's checklist and the sign-off evidence found in
  * email, Slack, Teams and meeting notes.
@@ -87,13 +87,6 @@ export async function addMember(projectId: string, email: string, role: MemberRo
 export async function removeMember(projectId: string, email: string): Promise<void> {
   const { error } = await supabase.from('delivery_project_members').delete().eq('project_id', projectId).eq('email', email);
   if (error) throw new Error(error.message);
-}
-
-/** The signed-in person switches their own mailbox on or off. */
-export async function setMyOutlook(enabled: boolean): Promise<Connection> {
-  const { data, error } = await supabase.rpc('delivery_outlook_set', { p_enabled: enabled });
-  if (error) throw new Error(error.message);
-  return toConnection(Array.isArray(data) ? data[0] : data);
 }
 
 async function notetaker<T>(body: Record<string, unknown>): Promise<T> {

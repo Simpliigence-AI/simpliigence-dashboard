@@ -228,7 +228,7 @@ export interface DeliveryDocument {
   name: string;
   docType: string | null;
   /** 'notetaker' = meeting notes a PM / BA's Granola or Read AI attached (migration 072). */
-  source: 'upload' | 'generated' | 'link' | 'sharepoint' | 'notetaker';
+  source: 'upload' | 'generated' | 'link' | 'sharepoint' | 'notetaker' | 'email';
   version: string | null;
   state: DocumentState;
   storagePath: string | null;

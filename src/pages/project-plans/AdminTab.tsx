@@ -14,7 +14,7 @@ import { useAuthStore } from '../../store/useAuthStore';
 import { useDeliveryStore } from '../../store/useDeliveryStore';
 import { fmtAgo } from '../../lib/deliveryHome';
 import {
-  loadMembers, addMember, removeMember, setMyOutlook, connectGranola, connectReadAi, disconnectNotetaker, syncMyNotetaker, loadNotetakerDocs,
+  loadMembers, addMember, removeMember, connectGranola, connectReadAi, disconnectNotetaker, syncMyNotetaker, loadNotetakerDocs,
   type ProjectMember, type MemberRole, type Connection, type NotetakerProvider,
 } from '../../lib/projectAdmin';
 import type { DeliveryProject } from '../../types/delivery';
@@ -64,8 +64,8 @@ export function AdminTab({ project, canEdit, onMembers }: { project: DeliveryPro
           <div className="flex items-start gap-3 text-sm">
             <ShieldCheck size={18} className="mt-0.5 text-muted shrink-0" />
             <div>
-              <div className="font-bold text-ink">Only the project’s PM and BA connect their mail and notetaker</div>
-              <p className="mt-0.5 text-muted">You are not listed as PM or BA on this project. {canEdit ? 'Add yourself above if you run it, then connect here.' : 'Ask the PM to add you above.'} Each person connects their own — nobody can switch on someone else’s mailbox.</p>
+              <div className="font-bold text-ink">Mail and meeting notes are read for the project’s PM and BA only</div>
+              <p className="mt-0.5 text-muted">You are not listed as PM or BA on this project. Outlook is read automatically for whoever is named above. A notetaker is connected by its owner, because it needs their own Granola key or Read AI address{canEdit ? ' — add yourself above to connect yours' : ''}.</p>
             </div>
           </div>
         </Card>
@@ -126,7 +126,7 @@ function TeamCard({ project, members, canEdit, me, nameOf, onChanged }: {
       <div className="flex flex-wrap items-center gap-3 px-5 py-3 border-b border-line/60">
         <UserPlus size={16} className="text-muted" />
         <div className="font-bold text-ink">Project manager and business analyst</div>
-        <div className="text-xs text-muted">Their mailboxes and notetakers are the ones read for this project. Developers are never read.</div>
+        <div className="text-xs text-muted">Their Outlook is read automatically for this project from the moment they are added. Developers are never read.</div>
       </div>
       {members.length === 0 ? (
         <div className="px-5 py-4 text-sm text-muted">
@@ -189,9 +189,9 @@ function TeamCard({ project, members, canEdit, me, nameOf, onChanged }: {
 }
 
 function OutlookStatus({ c }: { c: Connection | null }) {
-  if (!c?.outlookEnabled) return <span className="inline-flex items-center gap-1.5 text-muted"><Clock size={13} /> Not connected</span>;
+  if (!c?.outlookEnabled) return <span className="inline-flex items-center gap-1.5 text-muted"><Clock size={13} /> Starting</span>;
   if (c.outlookLastError) return <span className="inline-flex items-start gap-1.5 text-rose" title={c.outlookLastError}><AlertTriangle size={13} className="mt-0.5 shrink-0" /> <span>Can’t be read<span className="block text-[11px]">{c.outlookLastError.slice(0, 90)}</span></span></span>;
-  return <span className="inline-flex items-start gap-1.5 text-ink"><CheckCircle2 size={13} className="mt-0.5 text-green shrink-0" /> <span>Connected<span className="block text-[11px] text-muted">{c.outlookLastReadAt ? `Last read ${fmtAgo(c.outlookLastReadAt)}` : 'First read within the hour'}</span></span></span>;
+  return <span className="inline-flex items-start gap-1.5 text-ink"><CheckCircle2 size={13} className="mt-0.5 text-green shrink-0" /> <span>Read automatically<span className="block text-[11px] text-muted">{c.outlookLastReadAt ? `Last read ${fmtAgo(c.outlookLastReadAt)}` : 'First read within the hour'}</span></span></span>;
 }
 
 function NotetakerStatus({ c }: { c: Connection | null }) {
@@ -225,24 +225,14 @@ function MyConnections({ connection, onChanged }: { connection: Connection | nul
           <div className="flex-1 min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <div className="font-bold text-ink">My Outlook</div>
-              {c?.outlookEnabled ? <Badge variant={c.outlookLastError ? 'danger' : 'success'}>{c.outlookLastError ? 'Can’t be read' : 'Connected'}</Badge> : <Badge variant="neutral">Not connected</Badge>}
+              <Badge variant={c?.outlookLastError ? 'danger' : 'success'}>{c?.outlookLastError ? 'Can’t be read' : 'Read automatically'}</Badge>
             </div>
             <p className="mt-1 text-xs text-muted">
-              Lets Delivery Cockpit read mail in your mailbox that belongs to a project you run — recognised by the client’s email domain or the project’s keywords. Other mail is skipped after its subject line and never stored. It is used to suggest issues and to find milestone sign-offs.
+              Delivery Cockpit reads mail in your mailbox that belongs to a project you run — recognised by the client’s email domain or the project’s keywords. Other mail is skipped after its subject line and never stored. It is used to suggest issues, find milestone sign-offs and add emailed attachments to the project’s Documents.
             </p>
-            {c?.outlookEnabled && !c.outlookLastError && <p className="mt-2 text-xs text-muted">{c.outlookLastReadAt ? `Last read ${fmtAgo(c.outlookLastReadAt)}.` : 'Your mailbox is read for the first time at 40 minutes past the hour.'}</p>}
+            {!c?.outlookLastError && <p className="mt-2 text-xs text-muted">{c?.outlookLastReadAt ? `Last read ${fmtAgo(c.outlookLastReadAt)}.` : 'Your mailbox is read for the first time at 40 minutes past the hour.'}</p>}
             {c?.outlookLastError && <p className="mt-2 text-xs text-rose">{c.outlookLastError}</p>}
-            <div className="mt-3">
-              {c?.outlookEnabled ? (
-                <Button size="sm" variant="secondary" disabled={!!busy} onClick={() => run('outlook', async () => { await setMyOutlook(false); toast('Outlook disconnected', 'ok'); })}>
-                  {busy === 'outlook' ? <Loader2 size={13} className="animate-spin" /> : <Unplug size={13} />} Disconnect
-                </Button>
-              ) : (
-                <Button size="sm" disabled={!!busy} onClick={() => run('outlook', async () => { await setMyOutlook(true); toast('Outlook connected — first read within the hour', 'ok'); })}>
-                  {busy === 'outlook' ? <Loader2 size={13} className="animate-spin" /> : <Plug size={13} />} Connect my Outlook
-                </Button>
-              )}
-            </div>
+            <p className="mt-2 text-xs text-muted">On automatically for every project PM and BA. It stops when you are no longer PM or BA on a live project.</p>
           </div>
         </div>
       </Card>

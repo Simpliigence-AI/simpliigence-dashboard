@@ -56,7 +56,7 @@ export function DocumentsTab({ projectId, canEdit }: { projectId: string; canEdi
   const hasSp = docs.some((d) => d.source === 'sharepoint');
   const shown = docs.filter((d) =>
     (type === 'all' || (d.docType ?? 'Other') === type) &&
-    (src === 'all' || (src === 'sharepoint' ? d.source === 'sharepoint' : src === 'generated' ? d.source === 'generated' : d.source === 'upload' || d.source === 'link' || d.source === 'notetaker')) &&
+    (src === 'all' || (src === 'sharepoint' ? d.source === 'sharepoint' : src === 'generated' ? d.source === 'generated' : d.source === 'upload' || d.source === 'link' || d.source === 'notetaker' || d.source === 'email')) &&
     (!q.trim() || `${d.spPath ?? ''}/${d.name}`.toLowerCase().includes(q.trim().toLowerCase())));
   const moving = docs.filter((d) => d.legacyId && !d.storagePath && !d.importError).length;
   const [viewing, setViewing] = useState<string | null>(null);
@@ -183,6 +183,9 @@ function DocRow({ d, canEdit, comments, onView }: { d: DeliveryDocument; canEdit
           {pending && <span className={`text-[11px] ${d.importError ? 'text-rose' : 'text-muted'}`}>{d.importError ? 'copy failed' : 'copying…'}</span>}
           <AiBadge d={d} />
         </div>
+        {d.source === 'email' && (
+          <div className="ml-6 mt-0.5 text-[11px] text-muted truncate max-w-[32rem]" title="Attachment pulled from project email">From email · {d.addedBy ?? 'project mailbox'}</div>
+        )}
         {d.source === 'notetaker' && (
           <div className="ml-6 mt-0.5 text-[11px] text-muted truncate max-w-[32rem]" title="Attached from a PM or BA’s notetaker (Admin tab)">Meeting notes · {d.addedBy ?? 'notetaker'}</div>
         )}

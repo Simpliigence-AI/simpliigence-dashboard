@@ -182,7 +182,7 @@ export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachm
   const loadAccount = useCallback(async () => {
     if (!accountName.trim()) { setAccount(null); return; }
     const { data } = await supabase.from('concierge_accounts')
-      .select('name, code_repo_url, code_repo_branch, prod_repo_url, prod_repo_branch, sandbox_repo_url, sandbox_repo_branch, dd_ba_email, dd_architect_email, dd_developer_email, dd_consent_by, dd_consent_on, dd_consent_ref')
+      .select('*')
       .ilike('name', accountName.trim()).limit(1);
     setAccount((data?.[0] as AccountDefaults | undefined) ?? null);
   }, [accountName]);

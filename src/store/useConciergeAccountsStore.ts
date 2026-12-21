@@ -118,7 +118,10 @@ export const useConciergeAccountsStore = create<ConciergeAccountsState>()(
         if (!current) return;
         const updated: ConciergeAccount = { ...current, ...patch, updatedAt: new Date().toISOString() };
         set((s) => ({ accounts: s.accounts.map((a) => (a.id === id ? updated : a)) }));
-        await db.upsertConciergeAccount(updated);
+        const repoKeys = ['prodRepoUrl', 'prodRepoBranch', 'sandboxRepoUrl', 'sandboxRepoBranch'];
+        const keys = Object.keys(patch);
+        if (keys.some((k) => repoKeys.includes(k))) await db.updateConciergeAccountRepos(id, updated);
+        if (keys.some((k) => !repoKeys.includes(k))) await db.upsertConciergeAccount(updated);
       },
 
       removeAccount: async (id) => {

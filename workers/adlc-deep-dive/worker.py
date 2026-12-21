@@ -241,6 +241,8 @@ def write_story(dive: dict, ticket: dict, contexts: list[dict]) -> str:
     additional field: the design reads it, and the engine's change guard does not count it."""
     kept: list[dict] = []
     for c in contexts:
+        if (c.get("data") or {}).get("skip"):
+            continue
         if c.get("data", {}).get("replace"):
             kept = [k for k in kept if k["role"] != c["role"]]
         kept.append(c)
@@ -482,6 +484,16 @@ def readiness_step(db: Db, dive: dict, ticket: dict, run_id: str | None, rerun_n
     db.update(dive["id"], {"adlc_run_id": run_id, "stage": "ba_gate", "pending_action": None,
                            "readiness_verdict": verdict.group(0) if verdict else None,
                            "progress": None, "error": None, "cost_usd": spent(run_id) if run_id else None})
+    if is_support(dive) and verdict and verdict.group(1) == "READY" and gate:
+        # No BA on a support ticket: the ticket text is clear, so the AI accepts the requirement
+        # gate itself and says so. When it is not clear, the gate waits on the reviewer.
+        dive = {**dive, "adlc_run_id": run_id}
+        ensure_persona(customer_of(ticket.get("account")), WORKER_USER, "ba")
+        out, _ = adlc("gate", run_id, "--approve", "--rationale", AI_ACCEPT, "--expected-version",
+                      gate["version"], "--request", gate["request"], "--evidence", gate["evidence"],
+                      "--application", app_id(dive), "--user", WORKER_USER)
+        db.event(dive, "gate", "ai", AI_ACCEPT, {"approve": True, "engine": out[:2000]}, actor=WORKER_USER, role="ba")
+        analyse_step(db, dive, ticket)
 
 
 def apply_gate(db: Db, dive: dict, role: str) -> bool:
@@ -499,6 +511,20 @@ def apply_gate(db: Db, dive: dict, role: str) -> bool:
     return bool(p.get("approve"))
 
 
+def is_support(dive: dict) -> bool:
+    return dive.get("flow") == "support"
+
+
+AI_ACCEPT = ("Accepted by the AI on the ticket text: readiness found it clear (support ticket, "
+             "no BA). The reviewer can still add context.")
+
+
+def open_questions(investigation: str) -> list[str]:
+    """The questions the engine's investigation printed: what the ticket does not decide."""
+    m = re.search(r"^Questions the story does not decide:\n((?:- .*\n?)+)", investigation or "", re.M)
+    return [q[2:].strip() for q in m.group(1).splitlines() if q.startswith("- ")] if m else []
+
+
 def analyse_step(db: Db, dive: dict, ticket: dict) -> None:
     ensure_persona(customer_of(ticket.get("account")), dive["architect_email"], "architect,qa")
     run, app, fx = dive["adlc_run_id"], app_id(dive), str(ADLC_HOME / "fixtures")
@@ -507,10 +533,23 @@ def analyse_step(db: Db, dive: dict, ticket: dict) -> None:
     db.update(dive["id"], {"stage": "analysis", "progress": "Impact analysis"})
     out, took = adlc("architect", "impact", run, "--fixtures", fx, *hints, "--user", dive["architect_email"])
     db.event(dive, "impact", "ai", out[:20000], {"seconds": round(took, 1)})
-    db.update(dive["id"], {"progress": "Investigation: the model reads the code (up to 5 minutes)"})
+    investigate_step(db, dive, ticket)
+
+
+def investigate_step(db: Db, dive: dict, ticket: dict) -> None:
+    run, fx = dive["adlc_run_id"], str(ADLC_HOME / "fixtures")
+    db.update(dive["id"], {"stage": "analysis",
+                           "progress": "Investigation: the model reads the code (up to 5 minutes)"})
     out, took = adlc("architect", "investigate", run, "--fixtures", fx, "--code",
                      "--user", dive["architect_email"], check=False)
     db.event(dive, "investigation", "ai", out[:20000], {"seconds": round(took, 1)})
+    questions = open_questions(out) if is_support(dive) else []
+    if questions:
+        # Support ticket: the reviewer answers (the analysis runs again) or skips, then the design.
+        db.event(dive, "info_request", "ai", "\n".join(f"- {q}" for q in questions), {"questions": questions})
+        db.update(dive["id"], {"stage": "info_request", "pending_action": None, "progress": None,
+                               "error": None, "cost_usd": spent(run)})
+        return
     design_step(db, dive, ticket)
 
 
@@ -585,8 +624,19 @@ def handle(db: Db, dive: dict) -> None:
         readiness_step(db, dive, ticket, dive["adlc_run_id"], f"Context added: {note}")
     elif action == "apply_ba":
         approved = apply_gate(db, dive, "ba")
-        db.update(dive["id"], {"stage": "scope" if approved else "rejected", "pending_action": None,
-                               "progress": None, "error": None})
+        if approved and is_support(dive):
+            analyse_step(db, dive, ticket)  # a support ticket has no scope step
+        else:
+            db.update(dive["id"], {"stage": "scope" if approved else "rejected", "pending_action": None,
+                                   "progress": None, "error": None})
+    elif action == "answer_info":
+        contexts = [e for e in db.events(dive["id"]) if e["kind"] == "context" and e.get("role") in ("ba", "architect")]
+        write_story(dive, ticket, contexts)
+        # The impact is done (the engine has moved on to design): the investigation reads the
+        # code again with the reviewer's answer in the ticket.
+        investigate_step(db, dive, ticket)
+    elif action == "skip_info":
+        design_step(db, dive, ticket)
     elif action == "analyse":
         analyse_step(db, dive, ticket)
     elif action == "rerun_design" and dive.get("imported_analysis_id"):

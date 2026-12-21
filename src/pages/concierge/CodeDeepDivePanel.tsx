@@ -29,11 +29,13 @@ import { announceIncidentProgress, notifyDive, runOrgAnalysisWithSavedLogin, use
  * saved login (the ADLC engine needs code, so it is not used).
  */
 
-type Stage = 'code_check' | 'readiness' | 'ba_gate' | 'scope' | 'analysis' | 'architect_gate' | 'developer' | 'rejected' | 'error';
+type Stage = 'code_check' | 'readiness' | 'ba_gate' | 'scope' | 'analysis' | 'info_request' | 'architect_gate' | 'developer' | 'rejected' | 'error';
 
 interface Dive {
   id: string;
   source: 'code' | 'org';
+  /** 'support': started from the account's repos; one reviewer, no BA or scope step. */
+  flow?: 'story' | 'support';
   org_analysis_id: string | null;
   stage: Stage;
   pending_action: string | null;
@@ -118,11 +120,18 @@ const STEPS: { stage: Stage[]; label: string }[] = [
   { stage: ['architect_gate'], label: 'Architect / tech lead' },
   { stage: ['developer'], label: 'Developer' },
 ];
+// A support ticket: one reviewer; the AI accepts the requirement gate when the ticket is clear.
+const SUPPORT_STEPS: { stage: Stage[]; label: string }[] = [
+  { stage: ['code_check', 'readiness', 'ba_gate'], label: 'Code and readiness' },
+  { stage: ['scope', 'analysis', 'info_request'], label: 'Impact and investigation' },
+  { stage: ['architect_gate'], label: 'Design review' },
+  { stage: ['developer'], label: 'Design approved' },
+];
 const ROLE: Record<string, string> = { ba: 'BA', architect: 'Architect / tech lead', developer: 'Developer', worker: 'ADLC worker' };
 const KIND: Record<string, string> = {
   code_check: 'Code check', readiness: 'Readiness', context: 'Context', gate: 'Gate', scope: 'Scope',
   impact: 'Impact', investigation: 'Investigation', design: 'Design', report: 'Report', error: 'Error',
-  imported_analysis: 'Existing analysis used',
+  imported_analysis: 'Existing analysis used', info_request: 'Information request',
 };
 const ORG_KIND: Record<string, string> = { code_check: 'Org analysis started', investigation: 'Org analysis', gate: 'Gate (cockpit only)' };
 const fmt = (iso: string) => new Date(iso).toLocaleString();
@@ -196,6 +205,7 @@ export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachm
   useIncidentProgressChanged(ticketId, load);
 
   const isOrg = dive?.source === 'org';
+  const isSupport = dive?.flow === 'support';
   // An org deep dive is working while its org analysis runs (no worker step).
   const orgRunning = !!dive && isOrg && dive.stage === 'code_check' && !dive.error;
 
@@ -279,7 +289,7 @@ export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachm
 
       {dive && (
         <div className="mt-3 space-y-3">
-          <Stepper stage={dive.stage} />
+          <Stepper stage={dive.stage} steps={isSupport ? SUPPORT_STEPS : STEPS} />
           <CodeSource dive={dive} />
 
           {running && (
@@ -331,7 +341,7 @@ export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachm
           )}
 
           {!running && !dive.error && dive.stage === 'architect_gate' && (
-            <GateCard title="Architect / tech lead: fix approach approved" role="architect" owner={dive.architect_email} me={me} busy={busy}
+            <GateCard title={isSupport ? 'Design review' : 'Architect / tech lead: fix approach approved'} role="architect" owner={dive.architect_email} me={me} busy={busy}
               summary={<>
                 {isOrg ? <OrgBanner dive={dive} orgName={orgRun?.org_name ?? null} /> : dive.imported_analysis_id && <ImportedBanner dive={dive} />}
                 <Markdown md={dive.result_md ?? latest('design')?.body_md ?? ''} />
@@ -346,10 +356,19 @@ export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachm
               })} />
           )}
 
+          {!running && !dive.error && dive.stage === 'info_request' && (
+            <InfoRequestCard key={`${dive.id}:${dive.version}`} owner={dive.architect_email} me={me} busy={busy}
+              questions={((latest('info_request')?.data as { questions?: string[] } | undefined)?.questions) ?? []}
+              investigation={latest('investigation')?.body_md ?? ''}
+              onAnswer={(text, skip) => call('code_dive_answer_info', { p_dive_id: dive.id, p_text: text, p_skip: skip })} />
+          )}
+
           {dive.stage === 'developer' && (
             <div className="rounded border border-emerald-200 bg-emerald-50/60 p-3">
               <div className="flex items-center gap-2 text-sm font-semibold text-emerald-900">
-                <ShieldCheck size={14} /> Approved by the BA and the architect / tech lead: handed to {dive.developer_email ?? 'the developer'}
+                <ShieldCheck size={14} /> {isSupport
+                  ? `Design approved by the reviewer (${dive.architect_email ?? '—'})`
+                  : `Approved by the BA and the architect / tech lead: handed to ${dive.developer_email ?? 'the developer'}`}
               </div>
               {isOrg ? (
                 <div className="mt-1.5 inline-flex items-center gap-1.5 rounded bg-sky-100 px-1.5 py-0.5 text-[11px] font-medium text-sky-900">
@@ -419,7 +438,8 @@ function StartForm({ ticketId, accountName, account, zips, onCancel, onStarted }
 
   const start = async () => {
     setErr(null);
-    if (!ba.trim() || !arch.trim()) { setErr('Name the BA and the architect / tech lead.'); return; }
+    if (source === 'account' && !arch.trim()) { setErr('Name the reviewer.'); return; }
+    if (source !== 'account' && (!ba.trim() || !arch.trim())) { setErr('Name the BA and the architect / tech lead.'); return; }
     if (source === 'repo' && !repoUrl.trim()) { setErr('Give the incident repository URL, or pick a zip.'); return; }
     if (source === 'project' && !projUrl.trim()) { setErr('Give the project repository URL.'); return; }
     if (needsConsent && !consentOn) { setErr('Record the date of the client\'s written consent to send its code to the model provider.'); return; }
@@ -441,7 +461,8 @@ function StartForm({ ticketId, accountName, account, zips, onCancel, onStarted }
         p_ticket_id: ticketId, p_attachment_id: zip,
         p_repo_url: source === 'repo' ? repoUrl : (source === 'project' ? projUrl : null),
         p_repo_branch: source === 'repo' ? repoBranch : (source === 'project' ? projBranch : null),
-        p_ba_email: ba, p_architect_email: arch, p_developer_email: dev,
+        // a support ticket: the reviewer also holds the engine's requirement gate
+        p_ba_email: source === 'account' ? arch : ba, p_architect_email: arch, p_developer_email: dev,
       });
       if (error) throw error;
       await onStarted();
@@ -482,11 +503,16 @@ function StartForm({ ticketId, accountName, account, zips, onCancel, onStarted }
         <Input label="Branch" value={projBranch} onChange={(e) => setProjBranch(e.target.value)} placeholder="main" />
       </div>}
       {source !== 'account' && <p className="text-[11px] text-muted">When both are given, the two are compared by content. The incident's code is used.</p>}
-      <div className="grid grid-cols-3 gap-2">
+      {source === 'account' ? (
+        <div className="grid grid-cols-2 gap-2">
+          <Input label="Reviewer" value={arch} onChange={(e) => { setArch(e.target.value); setBa(e.target.value); }} placeholder="name@simpliigence.com" />
+          <p className="self-end text-[11px] text-muted">A support ticket has one reviewer: readiness questions, information requests and the design review.</p>
+        </div>
+      ) : <div className="grid grid-cols-3 gap-2">
         <Input label="BA" value={ba} onChange={(e) => setBa(e.target.value)} placeholder="name@simpliigence.com" />
         <Input label="Architect / tech lead" value={arch} onChange={(e) => setArch(e.target.value)} placeholder="name@simpliigence.com" />
         <Input label="Developer" value={dev} onChange={(e) => setDev(e.target.value)} placeholder="name@simpliigence.com" />
-      </div>
+      </div>}
       <label className="flex items-center gap-2 text-xs text-ink">
         <input type="checkbox" checked={saveDefaults} onChange={(e) => setSaveDefaults(e.target.checked)} />
         Save the repository and these people as the defaults for {accountName || 'this account'}
@@ -512,11 +538,11 @@ function StartForm({ ticketId, accountName, account, zips, onCancel, onStarted }
   );
 }
 
-function Stepper({ stage }: { stage: Stage }) {
-  const at = STEPS.findIndex((s) => s.stage.includes(stage));
+function Stepper({ stage, steps }: { stage: Stage; steps: { stage: Stage[]; label: string }[] }) {
+  const at = steps.findIndex((s) => s.stage.includes(stage));
   return (
-    <div className="grid grid-cols-5 gap-1.5 text-[11px]">
-      {STEPS.map((s, i) => {
+    <div className={`grid ${steps.length === 4 ? 'grid-cols-4' : 'grid-cols-5'} gap-1.5 text-[11px]`}>
+      {steps.map((s, i) => {
         const done = stage === 'developer' ? i <= at : i < at;
         const now = i === at && stage !== 'developer';
         return (
@@ -564,6 +590,46 @@ function CodeSource({ dive }: { dive: Dive }) {
 function readinessOf(ev?: DiveEvent): ReadinessData {
   const r = ev?.data?.report as ReadinessData | null | undefined;
   return r ?? parseReadinessText(ev?.body_md ?? '');
+}
+
+/** Support ticket: the investigation left questions about this ticket. The reviewer answers (the
+ * investigation runs again with the answer) or skips them (the design is drafted). */
+function InfoRequestCard({ owner, me, busy, questions, investigation, onAnswer }: {
+  owner: string | null; me: string; busy: boolean; questions: string[]; investigation: string;
+  onAnswer: (text: string, skip: boolean) => Promise<boolean>;
+}) {
+  const mine = !!owner && owner.toLowerCase() === me;
+  const [text, setText] = useState('');
+  const [showInvestigation, setShowInvestigation] = useState(false);
+  return (
+    <div className="rounded border border-amber-300 bg-amber-50/60 p-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-sm font-semibold text-ink">The AI needs more information</span>
+        <span className="ml-auto text-xs text-muted">{mine ? 'Your answer' : `Waiting for ${owner ?? '—'} (reviewer)`}</span>
+      </div>
+      <p className="mt-1 text-[11px] text-muted">
+        The investigation read the code and left these questions about this ticket. Answer them here (from what you know, or after asking the client),
+        and the investigation runs again with your answer. Or skip them, and the design is drafted with them open.
+      </p>
+      <ol className="mt-2 list-decimal space-y-1 pl-5 text-sm text-ink">
+        {questions.map((q) => <li key={q}>{q}</li>)}
+      </ol>
+      <button type="button" className="mt-2 flex items-center gap-1 text-xs font-medium text-violet-900" onClick={() => setShowInvestigation((v) => !v)}>
+        {showInvestigation ? <ChevronUp size={12} /> : <ChevronDown size={12} />} What the investigation found
+      </button>
+      {showInvestigation && <pre className="mt-1 max-h-80 overflow-auto whitespace-pre-wrap rounded bg-surface p-2 text-[11px] text-ink">{investigation}</pre>}
+      {mine && (
+        <div className="mt-3 space-y-2">
+          <Textarea rows={4} value={text} onChange={(e) => setText(e.target.value)}
+            placeholder="Answer each question by its number. To widen what the AI looks at, say so here." />
+          <div className="flex flex-wrap gap-2">
+            <Button size="sm" disabled={busy || !text.trim()} onClick={() => void onAnswer(text, false)}><MessageSquarePlus size={12} /> Answer and rerun</Button>
+            <Button size="sm" variant="ghost" disabled={busy} onClick={() => void onAnswer(text, true)}><X size={12} /> Skip the questions</Button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
 }
 
 function GateCard({ title, role, owner, me, busy, summary, needScope, rerunNote, onDecide, onContext }: {

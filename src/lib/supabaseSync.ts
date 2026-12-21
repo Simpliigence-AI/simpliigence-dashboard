@@ -3090,6 +3090,16 @@ export const db = {
     const { error } = await supabase.from('concierge_accounts').upsert(conciergeAccountToRow(a), { onConflict: 'id' });
     if (error) { console.error('[supabase] upsert concierge_account failed:', error); throw error; }
   },
+  // The repo fields are saved on their own, so other account edits never send (or overwrite) them.
+  async updateConciergeAccountRepos(id: string, a: Pick<ConciergeAccount, 'prodRepoUrl' | 'prodRepoBranch' | 'sandboxRepoUrl' | 'sandboxRepoBranch'>) {
+    const { error } = await supabase.from('concierge_accounts').update({
+      prod_repo_url: a.prodRepoUrl?.trim() || null,
+      prod_repo_branch: a.prodRepoBranch?.trim() || null,
+      sandbox_repo_url: a.sandboxRepoUrl?.trim() || null,
+      sandbox_repo_branch: a.sandboxRepoBranch?.trim() || null,
+    }).eq('id', id);
+    if (error) { console.error('[supabase] update concierge_account repos failed:', error); throw error; }
+  },
   async deleteConciergeAccount(id: string) {
     const { error } = await supabase.from('concierge_accounts').delete().eq('id', id);
     if (error) console.warn('[supabase] delete concierge_account failed:', error);
@@ -3132,10 +3142,6 @@ function conciergeAccountToRow(a: ConciergeAccount) {
     current_work: a.currentWork,
     previous_work: a.previousWork,
     notes: a.notes,
-    prod_repo_url: a.prodRepoUrl?.trim() || null,
-    prod_repo_branch: a.prodRepoBranch?.trim() || null,
-    sandbox_repo_url: a.sandboxRepoUrl?.trim() || null,
-    sandbox_repo_branch: a.sandboxRepoBranch?.trim() || null,
   };
 }
 // eslint-disable-next-line @typescript-eslint/no-explicit-any

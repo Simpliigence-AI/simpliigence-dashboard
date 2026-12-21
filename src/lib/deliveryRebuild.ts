@@ -136,7 +136,7 @@ export async function runExtractionNow(): Promise<any> {
   return data;
 }
 
-export const SOURCE_LABEL: Record<string, string> = { email: 'Email', teams: 'Teams', slack: 'Slack', status_report: 'Status report', ticket: 'Ticket' };
+export const SOURCE_LABEL: Record<string, string> = { email: 'Email', teams: 'Teams', slack: 'Slack', status_report: 'Status report', ticket: 'Ticket', meeting: 'Meeting notes' };
 
 /* ── Client portal administration ─────────────────────────────────────── */
 

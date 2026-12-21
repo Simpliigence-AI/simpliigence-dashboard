@@ -64,7 +64,7 @@ export interface PortalSettings {
   meetings: boolean;
 }
 
-export type ExtractedSource = 'email' | 'teams' | 'slack' | 'status_report' | 'ticket';
+export type ExtractedSource = 'email' | 'teams' | 'slack' | 'status_report' | 'ticket' | 'meeting';
 
 export interface ExtractedIssue {
   id: string;
@@ -227,7 +227,8 @@ export interface DeliveryDocument {
   projectId: string;
   name: string;
   docType: string | null;
-  source: 'upload' | 'generated' | 'link' | 'sharepoint';
+  /** 'notetaker' = meeting notes a PM / BA's Granola or Read AI attached (migration 072). */
+  source: 'upload' | 'generated' | 'link' | 'sharepoint' | 'notetaker';
   version: string | null;
   state: DocumentState;
   storagePath: string | null;

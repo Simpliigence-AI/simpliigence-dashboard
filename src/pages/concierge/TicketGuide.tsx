@@ -3,22 +3,60 @@
  * thing to do next with the exact button to press, and a plain list of what every button does.
  * Replaces the old Fix workflow bar and the separate Incident progress box, which could
  * disagree with each other and with the panels.
+ *
+ * Client tickets get five steps instead (Analyze → Design review → Fix on sandbox → Test &
+ * release → Close), all worked in the Deep Dive from code panel. See ticketProgress.ts.
  */
 import { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2, Circle, Loader2, Stethoscope, PencilRuler, Rocket, Flag, ArrowRight,
-  AlertTriangle, ShieldCheck, HelpCircle, ChevronDown, ChevronRight, MousePointerClick,
+  AlertTriangle, ShieldCheck, HelpCircle, ChevronDown, ChevronRight, MousePointerClick, GitPullRequest,
 } from 'lucide-react';
 import { openSection, setAllSections } from './sectionControls';
-import { nextStep, stageStates, type StageKey, type TicketProgress } from './ticketProgress';
+import { nextStep, stageStates, type GuideKind, type StageKey, type TicketProgress } from './ticketProgress';
 
 const WORKFLOW_SECTIONS = ['incident-analysis', 'org-deep-dive', 'code-deep-dive', 'review-checklist', 'fix-review'];
 
-const STAGES: { key: StageKey; name: string; icon: typeof Stethoscope; sections: string[]; what: string }[] = [
+type Stage = { key: StageKey; name: string; icon: typeof Stethoscope; sections: string[]; what: string };
+
+const STAGES: Stage[] = [
   { key: 'diagnose', name: 'Diagnose', icon: Stethoscope, sections: ['incident-analysis'], what: 'Find out what is wrong and why.' },
   { key: 'design', name: 'Design the fix', icon: PencilRuler, sections: ['review-checklist'], what: 'Agree the problem, what it touches, the changes and the tests.' },
   { key: 'deploy', name: 'Build & deploy', icon: Rocket, sections: ['review-checklist'], what: 'Write the change, review it, deploy, then promote to production.' },
   { key: 'close', name: 'Close', icon: Flag, sections: [], what: 'Tell the client what was done and resolve.' },
+];
+
+/** Client tickets: the support flow on the ADLC engine, all in the Deep Dive from code panel. */
+const CLIENT_STAGES: Stage[] = [
+  { key: 'analyze', name: 'Analyze', icon: Stethoscope, sections: ['code-deep-dive'], what: 'The AI reads the repos and the ticket, and asks only what the ticket needs.' },
+  { key: 'review', name: 'Design review', icon: PencilRuler, sections: ['code-deep-dive'], what: 'Approve the impact and the fix approach.' },
+  { key: 'fix', name: 'Fix on sandbox', icon: GitPullRequest, sections: ['code-deep-dive'], what: 'The AI builds the fix on a sandbox branch; you review the PR.' },
+  { key: 'release', name: 'Test & release', icon: Rocket, sections: ['code-deep-dive'], what: 'Run the test plan on sandbox, then approve the release package.' },
+  { key: 'close', name: 'Close', icon: Flag, sections: [], what: 'Deploy to production, tell the client, resolve.' },
+];
+
+const CLIENT_BUTTONS: { step: string; rows: [string, string][] }[] = [
+  { step: '1 · Analyze — "Deep Dive from code" panel', rows: [
+    ['Start deep dive', 'Choose "Account repos: production, then sandbox" and name the reviewer. The AI reads production, compares sandbox, and checks the ticket is clear. The repos are set on the account page.'],
+    ['Send answers and rerun readiness', 'When the ticket is unclear, the AI asks questions about what it changes only. Your answers go back in and readiness runs again.'],
+    ['Answer and rerun / Skip the questions', 'When the code cannot answer, the AI asks for data as SOQL. Run it in your own Salesforce session and paste the result, or skip.'],
+  ] },
+  { step: '2 · Design review', rows: [
+    ['Approve', 'Accepts the impact and the fix approach. The AI then builds the fix.'],
+    ['Add context and rerun / Change context', 'Your note goes into the AI\'s context and the step runs again. Notes never go to the client.'],
+  ] },
+  { step: '3 · Fix on sandbox', rows: [
+    ['Sandbox is realigned: build the fix', 'Only when sandbox had drifted: push production to the sandbox repo and deploy it, then press this.'],
+    ['Approve the fix / Send back and rebuild', 'Read the sandbox pull request and the independent review. Sending it back rebuilds on the same branch.'],
+  ] },
+  { step: '4 · Test & release', rows: [
+    ['Record results', 'After merging and deploying to the sandbox org, record pass, fail, blocked or waived per scenario. A failure rebuilds the fix.'],
+    ['Record evidence', 'Check-only deploy, Apex test and coverage results from your pipeline, for this exact commit.'],
+    ['Approve this release', 'Approves the package: the components to deploy from sandbox to production.'],
+  ] },
+  { step: '5 · Close', rows: [
+    ['Resolve ticket', 'After the developer deploys to production, write what was done for the client and close the ticket.'],
+  ] },
 ];
 
 /** What each button does, step by step. Labels match the panels exactly. */
@@ -49,23 +87,27 @@ const BUTTONS: { step: string; rows: [string, string][] }[] = [
   ] },
 ];
 
-function focusStage(key: StageKey | string, section?: string) {
-  const st = STAGES.find((s) => s.key === key);
+function focusStage(stages: Stage[], key: StageKey | string, section?: string) {
+  const st = stages.find((s) => s.key === key);
   const target = section ?? st?.sections[0];
   if (!target) return;
   setAllSections(true, WORKFLOW_SECTIONS.filter((id) => id !== target));
   openSection(target);
 }
 
-export function TicketGuide({ ticketId, status, progress, onResolve }: {
-  ticketId: string; status: string; progress: TicketProgress; onResolve: () => void;
+export function TicketGuide({ ticketId, status, progress, kind = 'internal', onResolve }: {
+  ticketId: string; status: string; progress: TicketProgress; kind?: GuideKind; onResolve: () => void;
 }) {
   const [help, setHelp] = useState(false);
-  const states = stageStates(progress, status);
-  const next = progress.loaded ? nextStep(progress, status) : null;
-  const working = progress.orgRunning || !!progress.session?.generating;
+  const client = kind === 'client';
+  const stages = client ? CLIENT_STAGES : STAGES;
+  const buttons = client ? CLIENT_BUTTONS : BUTTONS;
+  const states = stageStates(progress, status, kind);
+  const next = progress.loaded ? nextStep(progress, status, kind) : null;
+  const working = progress.orgRunning || !!progress.session?.generating || (client && !!progress.codeDive?.pendingAction);
 
-  const go = (section: string, stage: StageKey) => (section === 'resolve' ? onResolve() : focusStage(stage, section));
+  const focus = (key: StageKey | string, section?: string) => focusStage(stages, key, section);
+  const go = (section: string, stage: StageKey) => (section === 'resolve' ? onResolve() : focus(stage, section));
 
   // Opening a ticket shows only the panel for the step it is on; the rest fold away (still one click off).
   const focused = useRef<string | null>(null);
@@ -73,23 +115,23 @@ export function TicketGuide({ ticketId, status, progress, onResolve }: {
     if (!next || focused.current === ticketId) return;
     focused.current = ticketId;
     if (next.section === 'resolve') setAllSections(true, WORKFLOW_SECTIONS);
-    else focusStage(next.stage, next.section);
-  }, [next, ticketId]);
+    else focusStage(client ? CLIENT_STAGES : STAGES, next.stage, next.section);
+  }, [next, ticketId, client]);
 
   const blocking = progress.review?.blocking === true;
 
   return (
     <section aria-label="Ticket guide" className="rounded-xl border border-line bg-surface p-4">
-      <ol className="grid grid-cols-2 gap-2 @3xl:grid-cols-4">
-        {STAGES.map((st, i) => {
-          const state = states[st.key];
+      <ol className={`grid grid-cols-2 gap-2 ${client ? '@3xl:grid-cols-5' : '@3xl:grid-cols-4'}`}>
+        {stages.map((st, i) => {
+          const state = states[st.key] ?? 'todo';
           const Icon = st.icon;
           const tone = state === 'done' ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
             : state === 'current' ? 'border-primary bg-primary/10 text-primary ring-1 ring-primary/30'
             : 'border-line bg-surface text-muted';
           return (
             <li key={st.key}>
-              <button type="button" onClick={() => (st.key === 'close' ? onResolve() : focusStage(st.key))}
+              <button type="button" onClick={() => (st.key === 'close' ? onResolve() : focus(st.key))}
                 aria-current={state === 'current' ? 'step' : undefined}
                 className={`flex h-full w-full items-start gap-2 rounded-lg border px-3 py-2 text-left transition-colors hover:shadow-sm ${tone}`}>
                 <span className="mt-0.5 shrink-0">
@@ -134,17 +176,22 @@ export function TicketGuide({ ticketId, status, progress, onResolve }: {
       </div>
 
       <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
-        {states.diagnose !== 'todo' && (
+        {!client && states.diagnose !== 'todo' && (
           <>
-            <button type="button" className="text-primary hover:underline" onClick={() => focusStage('diagnose', 'org-deep-dive')}>Check against the org</button>
-            <button type="button" className="text-primary hover:underline" onClick={() => focusStage('diagnose', 'code-deep-dive')}>Check the code</button>
+            <button type="button" className="text-primary hover:underline" onClick={() => focus('diagnose', 'org-deep-dive')}>Check against the org</button>
+            <button type="button" className="text-primary hover:underline" onClick={() => focus('diagnose', 'code-deep-dive')}>Check the code</button>
           </>
         )}
-        <button type="button" onClick={() => focusStage('deploy', 'fix-review')}
-          className={`inline-flex items-center gap-1 hover:underline ${blocking ? 'font-semibold text-rose-700' : 'text-primary'}`}>
-          {blocking ? <AlertTriangle size={12} /> : <ShieldCheck size={12} />}
-          {blocking ? 'Independent review found a blocking issue' : progress.review ? 'Independent review done' : 'Optional: independent review'}
-        </button>
+        {client && (
+          <button type="button" className="text-primary hover:underline" onClick={() => focus('analyze', 'incident-analysis')}>Optional: diagnose from the emails</button>
+        )}
+        {!client && (
+          <button type="button" onClick={() => focus('deploy', 'fix-review')}
+            className={`inline-flex items-center gap-1 hover:underline ${blocking ? 'font-semibold text-rose-700' : 'text-primary'}`}>
+            {blocking ? <AlertTriangle size={12} /> : <ShieldCheck size={12} />}
+            {blocking ? 'Independent review found a blocking issue' : progress.review ? 'Independent review done' : 'Optional: independent review'}
+          </button>
+        )}
         <button type="button" className="text-muted hover:text-ink hover:underline" onClick={() => setAllSections(false, WORKFLOW_SECTIONS)}>Show every panel</button>
         <button type="button" onClick={() => setHelp((h) => !h)} className="ml-auto inline-flex items-center gap-1 font-semibold text-ink/80 hover:text-ink">
           <HelpCircle size={13} /> What do the buttons do? {help ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
@@ -153,7 +200,7 @@ export function TicketGuide({ ticketId, status, progress, onResolve }: {
 
       {help && (
         <div className="mt-3 grid gap-3 @3xl:grid-cols-2 @7xl:grid-cols-3">
-          {BUTTONS.map((g) => (
+          {buttons.map((g) => (
             <div key={g.step} className="rounded-lg border border-line bg-surface-2/50 p-3">
               <div className="mb-1.5 text-xs font-semibold text-ink">{g.step}</div>
               <dl className="space-y-1.5 text-xs">

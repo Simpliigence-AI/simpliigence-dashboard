@@ -10,6 +10,18 @@
  *
  * The Independent code review is an optional check. It never holds a ticket back, but a
  * blocking finding is shown as a warning.
+ *
+ * Client tickets (any account but Simpliigence-Internal) follow the support flow on the ADLC
+ * engine instead, read from the ticket's latest Deep Dive from code:
+ *
+ *   1 Analyze          code check, readiness, impact and investigation, information requests
+ *   2 Design review    the reviewer approves the fix approach
+ *   3 Fix on sandbox   the fix is built on a sandbox branch, independently reviewed, then approved
+ *   4 Test & release   the test plan is run on sandbox and the release package approved
+ *   5 Close            the components are deployed to production and the ticket resolved
+ *
+ * A client ticket that already has a Review fix keeps the internal guide, so work in flight is
+ * not stranded.
  */
 import { useCallback, useEffect, useState } from 'react';
 import { supabase } from '../../lib/supabase';
@@ -17,7 +29,23 @@ import { isTicketClosed } from '../../lib/ticketStatus';
 import { useIncidentProgressChanged } from './incidentProgressBus';
 import { readAnalysis } from './analysisText';
 
-export type StageKey = 'diagnose' | 'design' | 'deploy' | 'close';
+export type StageKey = 'diagnose' | 'design' | 'deploy' | 'close' | 'analyze' | 'review' | 'fix' | 'release';
+export type GuideKind = 'internal' | 'client';
+
+export const STAGE_ORDER: Record<GuideKind, StageKey[]> = {
+  internal: ['diagnose', 'design', 'deploy', 'close'],
+  client: ['analyze', 'review', 'fix', 'release', 'close'],
+};
+
+/** Same test as migration 071: the account name, ignoring case, spaces, dashes and underscores. */
+export function isInternalAccount(account: string | null | undefined): boolean {
+  return (account ?? '').toLowerCase().replace(/[\s_-]+/g, '') === 'simpliigenceinternal';
+}
+
+/** Which guide a ticket follows. A client ticket with a Review fix already started stays on it. */
+export function guideKind(account: string | null | undefined, p: TicketProgress): GuideKind {
+  return isInternalAccount(account) || !!p.session ? 'internal' : 'client';
+}
 export type StageState = 'done' | 'current' | 'todo';
 
 export interface ReviewItem { kind: 'analysis' | 'scope' | 'change' | 'test'; code: string; title: string; area: string | null; decision: string | null }
@@ -27,7 +55,10 @@ export interface TicketProgress {
   incident: { summary: string | null; rootCause: string | null; accepted: boolean } | null;
   orgDone: boolean;
   orgRunning: boolean;
-  codeDive: { stage: string; pendingAction: string | null; source: string | null } | null;
+  codeDive: {
+    stage: string; pendingAction: string | null; source: string | null; flow: string | null; error: string | null;
+    fixPrUrl: string | null; releaseDigest: string | null; releaseBlocked: boolean | null;
+  } | null;
   session: {
     stage: number; status: string; symptom: string | null; impact: string | null;
     deployStatus: string; deployKind: string | null; deployTarget: string | null;
@@ -48,7 +79,7 @@ async function load(ticketId: string): Promise<TicketProgress> {
     supabase.from('ticket_incident_analyses').select('analysis_md, accepted_at')
       .eq('ticket_id', ticketId).order('created_at', { ascending: false }).limit(5),
     supabase.from('ticket_org_analyses').select('status').eq('ticket_id', ticketId).order('created_at', { ascending: false }).limit(5),
-    supabase.from('ticket_code_dives').select('stage, pending_action, source').eq('ticket_id', ticketId)
+    supabase.from('ticket_code_dives').select('*').eq('ticket_id', ticketId)
       .order('created_at', { ascending: false }).limit(1),
     supabase.from('ticket_review_sessions').select('*')
       .eq('ticket_id', ticketId).neq('status', 'archived').order('created_at', { ascending: false }).limit(1),
@@ -59,7 +90,8 @@ async function load(ticketId: string): Promise<TicketProgress> {
   const incRows = (inc.data ?? []) as { analysis_md: string; accepted_at: string | null }[];
   const incRow = incRows.find((r) => r.accepted_at) ?? incRows[0];
   const orgRows = (org.data ?? []) as { status: string }[];
-  const dive = (code.data ?? [])[0] as { stage: string; pending_action: string | null; source: string | null } | undefined;
+  // select('*') above so this works before the support-flow columns (migrations 074-076) exist.
+  const dive = (code.data ?? [])[0] as Record<string, unknown> | undefined;
   // select('*') so the bar keeps working on a database without the production columns yet.
   const s = (sess.data ?? [])[0] as Record<string, unknown> | undefined;
 
@@ -81,7 +113,16 @@ async function load(ticketId: string): Promise<TicketProgress> {
     incident: incRow ? { ...readAnalysis(incRow.analysis_md), accepted: !!incRow.accepted_at } : null,
     orgDone: orgRows.some((r) => r.status === 'done'),
     orgRunning: orgRows.some((r) => r.status === 'running'),
-    codeDive: dive ? { stage: dive.stage, pendingAction: dive.pending_action, source: dive.source } : null,
+    codeDive: dive ? {
+      stage: String(dive.stage ?? ''),
+      pendingAction: (dive.pending_action as string | null) ?? null,
+      source: (dive.source as string | null) ?? null,
+      flow: (dive.flow as string | null) ?? null,
+      error: (dive.error as string | null) ?? null,
+      fixPrUrl: (dive.fix_pr_url as string | null) ?? null,
+      releaseDigest: (dive.release_digest as string | null) ?? null,
+      releaseBlocked: (dive.release_blocked as boolean | null) ?? null,
+    } : null,
     session: s ? {
       stage: Number(s.stage ?? 1),
       status: String(s.status ?? 'open'),
@@ -116,19 +157,43 @@ export function useTicketProgress(ticketId: string): TicketProgress {
   return p;
 }
 
-export function stageStates(p: TicketProgress, ticketStatus: string): Record<StageKey, StageState> {
+const AFTER_ANALYZE = ['architect_gate', 'drift_blocked', 'build', 'fix_review', 'testing', 'release_review', 'developer'];
+const AFTER_REVIEW = ['drift_blocked', 'build', 'fix_review', 'testing', 'release_review', 'developer'];
+
+function doneMap(p: TicketProgress, ticketStatus: string, kind: GuideKind): Partial<Record<StageKey, boolean>> {
+  const close = isTicketClosed(ticketStatus);
+  if (kind === 'client') {
+    const d = p.codeDive;
+    const st = d?.stage ?? '';
+    const released = st === 'developer' && !!d?.releaseDigest && d?.releaseBlocked === false;
+    return {
+      analyze: AFTER_ANALYZE.includes(st),
+      review: AFTER_REVIEW.includes(st),
+      fix: st === 'testing' || st === 'release_review' || released,
+      release: released,
+      close,
+    };
+  }
   const s = p.session;
-  const done: Record<StageKey, boolean> = {
+  return {
     diagnose: !!p.incident || p.orgDone || !!p.codeDive || !!s,
     design: !!s && (s.stage >= 5 || s.status === 'done'),
     deploy: !!s && (s.prodDeployStatus === 'succeeded' || s.status === 'done'),
-    close: isTicketClosed(ticketStatus),
+    close,
   };
+}
+
+export function stageStates(p: TicketProgress, ticketStatus: string, kind: GuideKind = 'internal'): Partial<Record<StageKey, StageState>> {
+  const order = STAGE_ORDER[kind];
+  const done = doneMap(p, ticketStatus, kind);
+  const out: Partial<Record<StageKey, StageState>> = {};
   // A resolved ticket is finished whatever was skipped on the way (not every ticket needs a code change).
-  if (done.close) return { diagnose: 'done', design: done.design ? 'done' : 'todo', deploy: done.deploy ? 'done' : 'todo', close: 'done' };
-  const out = {} as Record<StageKey, StageState>;
+  if (done.close) {
+    for (const k of order) out[k] = done[k] || k === order[0] || k === 'close' ? 'done' : 'todo';
+    return out;
+  }
   let current = false;
-  for (const k of ['diagnose', 'design', 'deploy', 'close'] as StageKey[]) {
+  for (const k of order) {
     if (done[k]) out[k] = 'done';
     else if (!current) { out[k] = 'current'; current = true; }
     else out[k] = 'todo';
@@ -152,8 +217,9 @@ const DESIGN_STEPS = ['', 'Step 1 · Problem & cause', 'Step 2 · Scope & impact
 const DESIGN_BUTTONS = ['', 'Confirm and go to scope', 'Submit impact assessment', 'Go to testing', 'Go to deployment'];
 
 /** The one thing to do next on this ticket. */
-export function nextStep(p: TicketProgress, ticketStatus: string): NextStep | null {
-  const st = stageStates(p, ticketStatus);
+export function nextStep(p: TicketProgress, ticketStatus: string, kind: GuideKind = 'internal'): NextStep | null {
+  if (kind === 'client') return nextClientStep(p, ticketStatus);
+  const st = stageStates(p, ticketStatus, 'internal');
   const s = p.session;
   if (st.close === 'done') return null;
 
@@ -178,4 +244,45 @@ export function nextStep(p: TicketProgress, ticketStatus: string): NextStep | nu
     return { stage: 'deploy', title: 'Write the design document', detail: 'Built from your decisions. It is filed in the knowledge base and unlocks production sign-off.', button: 'Generate design document', section: 'review-checklist' };
   }
   return { stage: 'close', title: 'Resolve the ticket', detail: s?.prodDeployStatus === 'succeeded' ? 'The fix is live in production. Write a short resolution for the client and resolve the ticket.' : 'Write a short resolution and resolve the ticket.', button: 'Resolve ticket', section: 'resolve' };
+}
+
+
+const WORKER_STAGES = ['code_check', 'readiness', 'scope', 'analysis', 'build'];
+
+/** Next step on a client ticket: the support flow in the Deep Dive from code panel. */
+function nextClientStep(p: TicketProgress, ticketStatus: string): NextStep | null {
+  if (isTicketClosed(ticketStatus)) return null;
+  const d = p.codeDive;
+  const sec = 'code-deep-dive';
+  if (!d) return { stage: 'analyze', title: 'Start the analysis', detail: 'Open "Deep Dive from code", choose "Account repos: production, then sandbox", name the reviewer and press Start. The AI reads the account\'s production repo, compares the sandbox repo, and checks whether the ticket says enough to act on. If the account has no repos yet, add them on the account page first.', button: 'Start deep dive', section: sec };
+
+  const stage = d.stage;
+  const where: StageKey = ['architect_gate'].includes(stage) ? 'review'
+    : ['drift_blocked', 'build', 'fix_review'].includes(stage) ? 'fix'
+    : ['testing', 'release_review'].includes(stage) ? 'release'
+    : stage === 'developer' ? 'close' : 'analyze';
+
+  if (d.error && !d.pendingAction) return { stage: where, title: 'The last AI step failed', detail: 'The error is shown on the panel. Fix the cause (a repo setting or a missing token, for example), then retry the step.', button: 'Retry', section: sec };
+  if (d.pendingAction || WORKER_STAGES.includes(stage)) {
+    const what = stage === 'build' || d.pendingAction === 'build_fix' ? 'The AI is building the fix on a sandbox branch and reviewing it'
+      : stage === 'testing' || d.pendingAction === 'record_tests' ? 'The AI is updating the test plan'
+      : stage === 'release_review' ? 'The AI is updating the release package'
+      : 'The AI is analysing the ticket against the repos';
+    return { stage: where, title: what, detail: 'Each step takes a few minutes. This page updates by itself.', button: 'Wait — nothing to press', section: sec };
+  }
+  switch (stage) {
+    case 'ba_gate': return { stage: 'analyze', title: 'Answer the AI\'s questions on the ticket', detail: 'The ticket does not say enough to act on yet. The questions stay within what the ticket changes. Answer them (or ask the client), and readiness runs again. If it is clear enough as it is, approve it.', button: 'Send answers and rerun readiness', section: sec };
+    case 'info_request': return { stage: 'analyze', title: 'The AI needs more information', detail: 'The code alone cannot answer these questions. Run any SOQL it gives in your own Salesforce session and paste the result, or skip, and the AI carries on.', button: 'Answer and rerun', section: sec };
+    case 'architect_gate': return { stage: 'review', title: 'Design review', detail: 'Read the impact, the investigation and the proposed fix. Approve it, or add a note and rerun if the approach is not the one you want.', button: 'Approve', section: sec };
+    case 'drift_blocked': return { stage: 'fix', title: 'Realign sandbox with production', detail: 'Sandbox differs from production, so the fix waits. Push production to the sandbox repo and deploy it to the sandbox org, then say what you did.', button: 'Sandbox is realigned: build the fix', section: sec };
+    case 'fix_review': return { stage: 'fix', title: 'Fix review', detail: 'The fix is on a sandbox branch with a pull request, and the independent review has read it. Approve it, or send it back with what must change.', button: 'Approve the fix', section: sec };
+    case 'testing': return { stage: 'release', title: 'Test the fix on sandbox', detail: 'Merge the pull request and deploy it to the sandbox org (the nightly backup overwrites it otherwise). Run the test plan and record a result for each scenario. A failure rebuilds the fix.', button: 'Record results', section: sec };
+    case 'release_review':
+      if (d.releaseBlocked !== false) return { stage: 'release', title: 'Record the release evidence', detail: 'Add the check-only deploy, Apex test and coverage results from your pipeline. The release can be approved once nothing is missing.', button: 'Record evidence', section: sec };
+      return { stage: 'release', title: 'Approve the release', detail: 'The release package lists the components to deploy from sandbox to production, with the evidence for this exact commit. Approve it, or send it back.', button: 'Approve this release', section: sec };
+    case 'developer':
+      if (d.releaseDigest && d.releaseBlocked === false) return { stage: 'close', title: 'Deploy to production, then resolve', detail: 'The release is approved. Deploy the components in the release package from sandbox to production, then write a short resolution for the client.', button: 'Resolve ticket', section: 'resolve' };
+      return { stage: 'close', title: 'Resolve the ticket', detail: 'Write a short resolution and resolve the ticket.', button: 'Resolve ticket', section: 'resolve' };
+  }
+  return { stage: where, title: 'Continue on the Deep Dive from code panel', detail: 'Open the panel to see the current step.', button: 'Take me there', section: sec };
 }

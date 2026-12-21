@@ -4,6 +4,7 @@ import { Badge, Button } from '../../components/ui';
 import { TICKET_TYPE_LABEL, TICKET_TYPE_LABEL_FR, type ConciergeTicket } from '../../store/useConciergeStore';
 import { useIsPartner } from '../../lib/partner';
 import { isTicketClosed, isTicketOpen, isTicketStatus } from '../../lib/ticketStatus';
+import { ticketBillMonthKey } from './billMonth';
 
 /**
  * The Tickets tab: quick views, filters and search above tickets grouped by account in sections
@@ -28,6 +29,11 @@ const fmtDate = (iso: string | null) => (iso ? new Date(iso).toLocaleDateString(
 const priVariant = (p: string | null) => (['high', 'urgent'].includes((p ?? '').toLowerCase()) ? 'danger' : (p ?? '').toLowerCase() === 'low' ? 'neutral' : 'warning');
 const statusVariant = (s: string) => (isTicketStatus(s, 'Open') || isTicketStatus(s, 'Escalated') ? 'danger' : isTicketClosed(s) ? 'success' : 'warning');
 const who = (email: string | null) => (email ? email.split('@')[0] : null);
+
+const billMonthLabel = (m: string) => {
+  const [y, mo] = m.split('-');
+  return new Date(Number(y), Number(mo) - 1, 1).toLocaleString('en-US', { month: 'short', year: '2-digit' });
+};
 
 function useWide() {
   const q = '(min-width: 1280px)';
@@ -153,8 +159,8 @@ export function TicketsBoard({ tickets, me, selected, onToggleTicket, onToggleGr
                 <div className={`grid transition-[grid-template-rows] duration-200 ease-out ${open ? 'grid-rows-[1fr]' : 'grid-rows-[0fr]'}`}>
                   <div className="overflow-hidden">
                     <div className="overflow-x-auto border-t border-line/60">
-                      <table className="w-full min-w-[740px] table-fixed text-sm">
-                        <colgroup><col className="w-10" /><col /><col className="w-28" /><col className="w-28" /><col className="w-24" /><col className="w-36" /><col className="w-20" /></colgroup>
+                      <table className={`w-full ${isPartner ? 'min-w-[740px]' : 'min-w-[836px]'} table-fixed text-sm`}>
+                        <colgroup><col className="w-10" /><col /><col className="w-28" /><col className="w-28" /><col className="w-24" /><col className="w-36" /><col className="w-20" />{!isPartner && <col className="w-24" />}</colgroup>
                         <thead>
                           <tr className="text-left text-[11px] font-semibold uppercase tracking-wide text-muted">
                             <th className="w-10 px-4 py-2" />
@@ -164,6 +170,7 @@ export function TicketsBoard({ tickets, me, selected, onToggleTicket, onToggleGr
                             <th className="py-2 pr-4">Priority</th>
                             <th className="py-2 pr-4">Assignee</th>
                             <th className="py-2 pr-4">Opened</th>
+                            {!isPartner && <th className="py-2 pr-4">Bill in</th>}
                           </tr>
                         </thead>
                         <tbody>
@@ -184,6 +191,14 @@ export function TicketsBoard({ tickets, me, selected, onToggleTicket, onToggleGr
                               <td className="py-2.5 pr-4"><Badge variant={priVariant(t.priority)}>{t.priority ?? 'None'}</Badge></td>
                               <td className="truncate py-2.5 pr-4 text-xs">{who(t.assigneeEmail) ?? <span className="font-medium text-amber-700">Unassigned</span>}</td>
                               <td className="whitespace-nowrap py-2.5 pr-4 text-xs text-muted">{fmtDate(t.createdTime)}</td>
+                              {!isPartner && (
+                                <td
+                                  className={`whitespace-nowrap py-2.5 pr-4 text-xs ${t.billingMonth ? 'text-ink/80' : 'text-muted/70'}`}
+                                  title={t.billingMonth ? 'Billing month set on the ticket' : 'No billing month set — billed in the month it was raised'}
+                                >
+                                  {(() => { const m = ticketBillMonthKey(t); return m ? billMonthLabel(m) : '—'; })()}
+                                </td>
+                              )}
                             </tr>
                           ))}
                         </tbody>

@@ -18,7 +18,13 @@ export function MeetingsTab({ projectId, projectName, canEdit }: { projectId: st
   const [domains, setDomains] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
   const [note, setNote] = useState<string | null>(null);
-  const recordings = useDeliveryStore((s) => s.documents.filter((d) => d.projectId === projectId && d.docType === 'Meeting'));
+  // Select the stable array and filter in useMemo: a selector that returns a new
+  // array on every call loops forever on Zustand 5 (React error #185).
+  const documents = useDeliveryStore((s) => s.documents);
+  const recordings = useMemo(
+    () => documents.filter((d) => d.projectId === projectId && d.docType === 'Meeting'),
+    [documents, projectId],
+  );
 
   const load = useCallback(async () => {
     try {

@@ -184,8 +184,12 @@ def is_demo(customer: str) -> bool:
 def setup_customer(customer: str, consent: dict | None) -> str:
     """Once per customer (and again if its consent is recorded later): the customer, and its
     policy with the investigation switched on and, for a real client, the consent to send its
-    code to the model provider. Returns the policy version new runs start under."""
-    version = "1.3.0" if consent else "1.2.0"
+    code to the model provider. A consent with basis "managed_services_agreement" is not a written
+    consent: the code is sent under the managed-services agreement, as decided by the reviewer who
+    started the support ticket's deep dive, and the policy says so. Returns the policy version new
+    runs start under."""
+    msa = bool(consent and consent.get("basis") == "managed_services_agreement")
+    version = "1.4.0" if msa else ("1.3.0" if consent else "1.2.0")
     marker = ADLC_HOME / f".ready-{customer}-{version}"
     if marker.exists():
         return version
@@ -198,7 +202,8 @@ def setup_customer(customer: str, consent: dict | None) -> str:
     if consent:
         text += ("\n[handling.provider_consent]\n"
                  f"recorded_by = {json.dumps(consent['by'])}\nrecorded_on = {json.dumps(consent['on'])}\n"
-                 + (f"reference = {json.dumps(consent['ref'])}\n" if consent.get("ref") else ""))
+                 + (f"reference = {json.dumps(consent['ref'])}\n" if consent.get("ref") else "")
+                 + ('basis = "managed_services_agreement"\n' if msa else ""))
     policy.write_text(text)
     adlc("policy", "validate", str(policy), "--user", WORKER_USER)
     adlc("policy", "publish", str(policy), "--user", WORKER_USER)
@@ -867,9 +872,17 @@ def handle(db: Db, dive: dict) -> None:
         consent = ({"by": acc["dd_consent_by"], "on": str(acc["dd_consent_on"])[:10], "ref": acc.get("dd_consent_ref")}
                    if acc and acc.get("dd_consent_by") and acc.get("dd_consent_on") else None)
         if consent is None and not is_demo(customer):
-            raise RuntimeError("The client's written consent to send its code to the model provider is not "
-                               "recorded for this account. Record it on the panel (who recorded it, the date "
-                               "and the agreement's reference), then retry.")
+            if not is_support(dive):
+                raise RuntimeError("The client's written consent to send its code to the model provider is not "
+                                   "recorded for this account. Record it on the account page (the date and the "
+                                   "agreement's reference), then retry.")
+            # A managed-services support ticket: the code is sent under the managed-services
+            # agreement, recorded as such under the reviewer who started the deep dive. Never as
+            # a written consent nobody entered.
+            consent = {"by": dive.get("architect_email") or WORKER_USER,
+                       "on": time.strftime("%Y-%m-%d", time.gmtime()),
+                       "ref": "Managed-services agreement (no separate consent recorded)",
+                       "basis": "managed_services_agreement"}
         workspace = code_check(db, dive)
         ensure_application(app_id(dive), customer, workspace, consent)
         # No word search index: the engine keeps a client's code text only in a hosted, encrypted

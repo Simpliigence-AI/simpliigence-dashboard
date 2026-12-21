@@ -155,6 +155,7 @@ export function ReviewChecklistPanel({ ticketId, ticketNumber }: { ticketId: str
   const [newTest, setNewTest] = useState('');
   const [dep, setDep] = useState({ target: '', status: 'succeeded', ref: '', log: '' });
   const [prodRef, setProdRef] = useState('');
+  const [isInternal, setIsInternal] = useState(false);
   const [docShown, setDocShown] = useState(0);
   const [showLog, setShowLog] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -163,6 +164,7 @@ export function ReviewChecklistPanel({ ticketId, ticketNumber }: { ticketId: str
   const load = useCallback(async () => {
     const { data: tk } = await supabase.from('tickets').select('account').eq('id', ticketId).maybeSingle();
     const acct = String((tk as { account?: string } | null)?.account ?? '').trim().toLowerCase();
+    setIsInternal(/^simpliigence[\s_-]*internal$/.test(acct));
     if (acct) {
       const { data: oc } = await supabase.from('concierge_org_connections').select('sf_username, last_org_name').eq('account_key', acct).maybeSingle();
       setSavedOrg(oc ? { username: (oc as { sf_username: string | null }).sf_username, last_org_name: (oc as { last_org_name: string | null }).last_org_name } : null);
@@ -404,12 +406,14 @@ export function ReviewChecklistPanel({ ticketId, ticketNumber }: { ticketId: str
       ) : (
         <div className="space-y-2">
           <div className="flex items-center gap-2 font-semibold text-ink"><Lock size={14} /> Promote to production — locked until change approval</div>
-          <div className="text-muted">Approver: {session.approver_email ?? 'not named yet (set it under People)'}. The reviewer cannot approve their own change. Needs a successful sandbox deployment or a passing production validation at stage 5.</div>
-          {isApprover && stage >= 6 && session.deploy_status === 'succeeded' && (
+          <div className="text-muted">Approver: {session.approver_email ?? 'not named yet (set it under People)'}. {isInternal && !session.approver_email
+            ? 'Internal ticket: with no approver named, the reviewer can self-approve (recorded as self-approved).'
+            : 'The reviewer cannot approve their own change.'} Needs a successful sandbox deployment or a passing production validation at stage 5.</div>
+          {(isApprover || (isInternal && !session.approver_email && isReviewer)) && stage >= 6 && session.deploy_status === 'succeeded' && (
             <div className="flex gap-2">
               <input type="text" className="flex-1 rounded-md border border-line bg-surface px-2 py-1" value={prodRef}
-                onChange={(e) => setProdRef(e.target.value)} placeholder="CAB or client sign-off reference" aria-label="Change approval reference" />
-              <Button size="sm" disabled={busy || !prodRef.trim()} onClick={() => { void call('review_approve_production', { p_session: session.id, p_ref: prodRef }); }}>Approve for production</Button>
+                onChange={(e) => setProdRef(e.target.value)} placeholder={isApprover ? 'CAB or client sign-off reference' : 'Reason / reference for self-approval'} aria-label="Change approval reference" />
+              <Button size="sm" disabled={busy || !prodRef.trim()} onClick={() => { void call('review_approve_production', { p_session: session.id, p_ref: prodRef }); }}>{isApprover ? 'Approve for production' : 'Self-approve for production'}</Button>
             </div>
           )}
         </div>

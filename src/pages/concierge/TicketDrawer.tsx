@@ -30,7 +30,7 @@ import { setAllSections, openSection } from './sectionControls';
 import { IncidentProgress } from './IncidentProgress';
 import { TicketGuide } from './TicketGuide';
 import { TicketBrief } from './TicketBrief';
-import { useTicketProgress } from './ticketProgress';
+import { guideKind, isInternalAccount, useTicketProgress } from './ticketProgress';
 import { Clock, Mail, StickyNote, Check, RotateCcw, Trash2, Loader2, Paperclip, Download, UploadCloud, SlidersHorizontal, FileText, CheckCircle2, MessagesSquare, History } from 'lucide-react';
 
 interface Props {
@@ -187,6 +187,10 @@ export function TicketDrawer({ ticket, onClose }: Props) {
 
   // Where the ticket stands, shared by the summary row and the guide so they always agree.
   const progress = useTicketProgress(ticket.id);
+  // Client accounts work on the support flow (Deep Dive from code, GitHub repos, no org login).
+  // A client ticket that already started a Review fix or an org analysis keeps those panels.
+  const kind = guideKind(ticket.account, progress);
+  const showOrgPanel = isInternalAccount(ticket.account) || progress.orgDone || progress.orgRunning || !!progress.session;
   const startResolve = () => {
     setShowResolve(true);
     window.setTimeout(() => document.getElementById('ts-resolve')?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 50);
@@ -218,7 +222,7 @@ export function TicketDrawer({ ticket, onClose }: Props) {
           * where it stands) and the one next step. Below: the ticket | the work | details and close. */}
         <div className="@container space-y-4">
         <TicketBrief progress={progress} description={ticket.description} status={ticket.status} />
-        <TicketGuide ticketId={ticket.id} status={ticket.status} progress={progress} onResolve={startResolve} />
+        <TicketGuide ticketId={ticket.id} status={ticket.status} progress={progress} kind={kind} onResolve={startResolve} />
 
         <div className="space-y-6 @5xl:grid @5xl:grid-cols-[minmax(0,1fr)_320px] @5xl:items-start @5xl:gap-6 @5xl:space-y-0 @7xl:grid-cols-[minmax(0,0.85fr)_minmax(0,1.35fr)_320px]">
 
@@ -348,11 +352,14 @@ export function TicketDrawer({ ticket, onClose }: Props) {
           onAcceptedChange={() => setAcceptedVersion((v) => v + 1)} />
         </TicketSection>
 
-        {/* Deep Dive Analysis — log in to the client's org and read it against the ticket */}
+        {/* Deep Dive Analysis — log in to the client's org and read it against the ticket.
+            Internal tickets only; a client ticket shows it only to read an analysis already run. */}
+        {showOrgPanel && (
         <TicketSection id="org-deep-dive" title="Deep Dive Analysis" framed windowTitle={`#${ticket.ticketNumber} · Deep Dive Analysis`}>
           <OrgDeepDivePanel key={`org-${ticket.id}`} ticketId={ticket.id} ticketNumber={ticket.ticketNumber}
           accountName={ticket.account ?? ''} />
         </TicketSection>
+        )}
 
         {/* Deep Dive from code — the ADLC engine reads the client's code through BA and architect gates */}
         <TicketSection id="code-deep-dive" title="Deep Dive from code" framed windowTitle={`#${ticket.ticketNumber} · Deep Dive from code`}>
@@ -361,15 +368,20 @@ export function TicketDrawer({ ticket, onClose }: Props) {
         </TicketSection>
 
         {/* Review fix — staged checklist: AI proposes, the reviewer decides, ends in a design document + KB entry */}
+        {kind === 'internal' && (
         <TicketSection id="review-checklist" title="Review fix" framed windowTitle={`#${ticket.ticketNumber} · Review fix`}>
           <ReviewChecklistPanel key={`review-${ticket.id}`} ticketId={ticket.id} ticketNumber={ticket.ticketNumber} />
         </TicketSection>
+        )}
 
         {/* ADLC Incident Review — independent review of a written fix, against the accepted diagnosis */}
+        {/* Client tickets get the engine's independent review inside Fix review instead. */}
+        {(kind === 'internal' || !!progress.review) && (
         <TicketSection id="fix-review" title="Independent code review" framed windowTitle={`#${ticket.ticketNumber} · Independent code review`}>
           <FixReviewPanel key={`fix-${ticket.id}`} ticketId={ticket.id} ticketNumber={ticket.ticketNumber}
           attachments={fileAttachments} acceptedVersion={acceptedVersion} />
         </TicketSection>
+        )}
         </div>
 
         {/* Details, close, hours, history */}

@@ -40,6 +40,29 @@ function List({ rows, more }: { rows: { code: string; title: string; tag?: strin
   );
 }
 
+const SUPPORT_WHERE: Record<string, string> = {
+  code_check: 'AI is checking the account repos.',
+  readiness: 'AI is checking the ticket is clear enough to act on.',
+  ba_gate: 'Waiting on answers to the AI\'s questions.',
+  analysis: 'AI is working out the impact and the fix.',
+  info_request: 'AI needs more information (SOQL or a question).',
+  architect_gate: 'Fix designed. Waiting for design review.',
+  drift_blocked: 'Sandbox differs from production. Realign it before the fix.',
+  build: 'AI is building the fix on a sandbox branch.',
+  fix_review: 'Fix is in a sandbox pull request. Waiting for fix review.',
+  testing: 'Fix approved. Testing on sandbox.',
+  release_review: 'Tested. Waiting for the release evidence and approval.',
+};
+
+/** Where a client ticket on the support flow stands, from its Deep Dive from code. */
+function supportWhere(d: NonNullable<TicketProgress['codeDive']>): { where: string; whereTone: 'default' | 'good' | 'warn' } {
+  if (d.error && !d.pendingAction) return { where: 'The last AI step failed. See Deep Dive from code.', whereTone: 'warn' };
+  if (d.stage === 'developer') return d.releaseDigest && d.releaseBlocked === false
+    ? { where: 'Release approved. Deploy the components to production, then resolve.', whereTone: 'good' }
+    : { where: 'Approved. Waiting for the developer.', whereTone: 'default' };
+  return { where: SUPPORT_WHERE[d.stage] ?? 'In progress on Deep Dive from code.', whereTone: d.stage === 'drift_blocked' ? 'warn' : 'default' };
+}
+
 const Unknown = ({ children }: { children: ReactNode }) => <p className="text-sm italic text-muted">{children}</p>;
 
 export function TicketBrief({ progress, description, status }: { progress: TicketProgress; description: string | null; status: string }) {
@@ -59,6 +82,7 @@ export function TicketBrief({ progress, description, status }: { progress: Ticke
   else if (s?.deployStatus === 'succeeded') where = s.deployKind === 'production_validation' ? 'Passed production validation. Waiting for sign-off and promotion.' : `Deployed to sandbox${s.deployTarget ? ` (${s.deployTarget})` : ''}. Waiting for production.`;
   else if (p.build) where = p.build.status === 'approved' ? `Build v${p.build.version} approved, not deployed yet.` : `Build v${p.build.version} waiting for code review.`;
   else if (s) where = s.stage <= 4 ? `Designing the fix (step ${s.stage} of 4).` : 'Fix designed. Build not generated yet.';
+  else if (p.codeDive?.flow === 'support') ({ where, whereTone } = supportWhere(p.codeDive));
   else if (p.incident || p.orgDone || p.codeDive) where = 'Diagnosed. Fix not designed yet.';
   else { where = 'New. Not diagnosed yet.'; whereTone = 'warn'; }
   if (p.review?.blocking) { where += ' Independent review flagged a blocking issue.'; whereTone = 'warn'; }

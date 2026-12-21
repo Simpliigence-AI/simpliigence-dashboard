@@ -17,12 +17,17 @@ Background worker, Docker, this folder. A disk at `/data` keeps the engine's sta
 | `ADLC_ENGINE_TOKEN` | read-only token for `Simpliigence/adlc-accelerator` (secret) |
 | `ADLC_ENGINE_REF` | engine branch or tag, default `main` |
 | `CODE_REPO_TOKEN` | optional, read-only token for private client repositories |
+| `SANDBOX_PUSH_TOKEN` | support tickets: push the fix branch and open its pull request on the sandbox repo (contents and pull requests: write) |
 
 ## Rules the worker keeps
 - Code comes from the account's repos (`concierge_accounts.prod_repo_url`, `sandbox_repo_url`)
   unless a zip or incident repository is given: production is analysed and sandbox is compared
   with it (drift is listed on the dive for the reviewer); with no production repo, sandbox is
   analysed alone. The commit each repo was read at is kept (`prod_commit`, `sandbox_commit`).
+- A support ticket's fix is built by the engine's developer agent (Claude Code, file tools only) and
+  pushed only to a branch of the sandbox repo, with a draft pull request. Never to production, and
+  not while sandbox has drifted from production. The engine's independent review then reads it,
+  and the reviewer decides the fix review in the cockpit.
 - A client's code goes to the model only when the account's written consent is recorded
   (`concierge_accounts.dd_consent_*`); a demo account (name ending "-demo") is exempt.
 - No word-by-word code search: the incident is judged as written; impact uses the names the

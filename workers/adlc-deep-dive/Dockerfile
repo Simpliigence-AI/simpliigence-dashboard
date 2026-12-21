@@ -2,8 +2,11 @@
 # The ADLC engine is not copied into this image: it is fetched from its own repository when the
 # worker starts (entrypoint.sh), with a read-only token, so this repository never holds it.
 FROM python:3.12-slim
-RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
-    && rm -rf /var/lib/apt/lists/* && pip install --no-cache-dir uv
+# Node and the Claude Code CLI: the engine's developer agent runs it (file tools only) to build a
+# support ticket's fix in an isolated copy of the code.
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates nodejs npm \
+    && rm -rf /var/lib/apt/lists/* && pip install --no-cache-dir uv \
+    && npm install -g @anthropic-ai/claude-code && npm cache clean --force
 WORKDIR /app
 COPY worker.py entrypoint.sh ./
 RUN chmod +x entrypoint.sh

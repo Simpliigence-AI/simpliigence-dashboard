@@ -10,15 +10,22 @@ interface DrawerProps {
   width?: string;
   /** Shows a button that widens the drawer to the whole window; the choice is remembered under this key. */
   maximizeKey?: string;
+  /** Maximized, use the whole window width instead of a centred 80rem column. */
+  fullWidth?: boolean;
+  /** Open maximized until the person chooses the side panel (then remembered under maximizeKey). */
+  defaultMaximized?: boolean;
 }
 
-function readMax(key?: string): boolean {
+function readMax(key?: string, fallback = false): boolean {
   if (!key) return false;
-  try { return window.localStorage.getItem(`drawer-max:${key}`) === '1'; } catch { return false; }
+  try {
+    const v = window.localStorage.getItem(`drawer-max:${key}`);
+    return v === null ? fallback : v === '1';
+  } catch { return fallback; }
 }
 
-export function Drawer({ open, onClose, title, children, width = 'max-w-lg', maximizeKey }: DrawerProps) {
-  const [maximized, setMaximized] = useState(() => readMax(maximizeKey));
+export function Drawer({ open, onClose, title, children, width = 'max-w-lg', maximizeKey, fullWidth = false, defaultMaximized = false }: DrawerProps) {
+  const [maximized, setMaximized] = useState(() => readMax(maximizeKey, defaultMaximized));
   const toggleMax = () => {
     const next = !maximized;
     setMaximized(next);
@@ -61,7 +68,7 @@ export function Drawer({ open, onClose, title, children, width = 'max-w-lg', max
           </div>
         </div>
         <div className="flex-1 overflow-y-auto p-6">
-          <div className={maximized ? 'mx-auto max-w-7xl' : ''}>{children}</div>
+          <div className={maximized ? (fullWidth ? 'mx-auto max-w-[1920px]' : 'mx-auto max-w-7xl') : ''}>{children}</div>
         </div>
       </div>
     </div>

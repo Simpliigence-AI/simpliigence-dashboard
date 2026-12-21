@@ -475,7 +475,7 @@ async function deploy(db: Db, admin: Db, email: string, b: Row) {
   if (pkg.members.length === 0) throw new UserError(`Nothing deployable in this build (supported: Apex classes and triggers, LWC, Aura, Flows, and object fields, record types, validation rules). Not packaged: ${pkg.skipped.join(', ')}`);
   const tests = (build.test_classes ?? []) as string[];
   if (prod && pkg.hasApex && tests.length === 0) throw new UserError('Production needs Apex tests for this build (none listed). Build again with its test classes.');
-  const testLevel = tests.length ? 'RunSpecifiedTests' : 'NoTestRun';
+  const testLevel = tests.length ? 'RunSpecifiedTests' : prod ? 'Default' : 'NoTestRun';
   const { data: deployId, error } = await admin.rpc('review_deploy_begin', {
     p_session: sessionId, p_build: buildId, p_by: email, p_org_id: org.Id ?? null, p_org_name: org.Name ?? null,
     p_org_type: org.IsSandbox ? 'Sandbox' : org.OrganizationType ?? null, p_is_sandbox: !!org.IsSandbox, p_username: sf.username, p_test_level: testLevel,
@@ -486,7 +486,7 @@ async function deploy(db: Db, admin: Db, email: string, b: Row) {
   await log(`Logged in to ${org.Name} (${org.IsSandbox ? 'sandbox' : org.OrganizationType}) as ${sf.username}${prod ? ' · PRODUCTION' : ''}`);
   await log(`Package: ${pkg.members.join(', ')}${pkg.skipped.length ? ` · not packaged: ${pkg.skipped.join(', ')}` : ''}`);
   await log(`${checkOnly ? 'VALIDATE ONLY (nothing is changed in the org) · ' : ''}${testLevel}${tests.length ? `: ${tests.join(', ')}` : ''}`);
-  watchDeploy(admin, deployId as string, sf, () => startDeploy(sf.instanceUrl, sf.sessionId, pkg.zipB64, tests, { checkOnly }), checkOnly);
+  watchDeploy(admin, deployId as string, sf, () => startDeploy(sf.instanceUrl, sf.sessionId, pkg.zipB64, tests, { checkOnly, production: prod }), checkOnly);
   return deployId as string;
 }
 

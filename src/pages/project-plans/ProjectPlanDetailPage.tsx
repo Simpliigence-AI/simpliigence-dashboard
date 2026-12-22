@@ -1,6 +1,6 @@
 /**
  * One project's plan: tasks grouped by phase, issues, and plan history
- * (baselines and change requests). Replaces the plan, issues and baseline
+ * (baselines). Replaces the plan, issues and baseline
  * pages of the standalone Delivery Governance app.
  *
  * Edits save on blur / change, one row at a time. Users with view-only access
@@ -9,7 +9,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, Navigate, useParams, useSearchParams } from 'react-router-dom';
 import {
-  ArrowLeft, ChevronDown, ChevronRight, Plus, Trash2, Loader2, AlertTriangle, CheckCircle2, Circle, History, ListChecks, Flag, LayoutGrid, ClipboardCheck, MessageSquareWarning, FolderOpen, FileSignature, CalendarClock, FileSearch, LayoutTemplate, CalendarDays, Globe, BookOpen, Milestone as MilestoneIcon, Settings2, GitBranch,
+  ArrowLeft, ChevronDown, ChevronRight, Plus, Trash2, Loader2, AlertTriangle, CheckCircle2, Circle, History, ListChecks, Flag, LayoutGrid, ClipboardCheck, MessageSquareWarning, FolderOpen, CalendarClock, FileSearch, LayoutTemplate, CalendarDays, Globe, BookOpen, Milestone as MilestoneIcon, Settings2, GitBranch,
 } from 'lucide-react';
 import { Card, Badge, Button, EmptyState } from '../../components/ui';
 import { useDeliveryStore } from '../../store/useDeliveryStore';
@@ -23,7 +23,6 @@ import { GanttChart } from './GanttChart';
 import { CheckinsTab } from './CheckinsTab';
 import { DocumentsTab } from './DocumentsTab';
 import { RequestsTab } from './RequestsTab';
-import { ChangeRequestsTab } from './ChangeRequestsTab';
 import { HistoryTab } from './HistoryTab';
 import { MeetingsTab } from './MeetingsTab';
 import { loadPlanTm, setProjectTm } from '../../lib/deliveryHome';
@@ -40,8 +39,9 @@ import { AdminTab } from './AdminTab';
 import { MilestonesTab } from './MilestonesTab';
 import { milestoneCounts, memberCount as loadMemberCount } from '../../lib/projectAdmin';
 
-type Tab = 'plan' | 'milestones' | 'issues' | 'requests' | 'changes' | 'heatmap' | 'stories' | 'devops' | 'checkins' | 'meetings' | 'documents' | 'portal' | 'history' | 'admin';
-const TABS: Tab[] = ['plan', 'milestones', 'issues', 'requests', 'changes', 'heatmap', 'stories', 'devops', 'checkins', 'meetings', 'documents', 'portal', 'history', 'admin'];
+type Tab = 'plan' | 'admin' | 'meetings' | 'documents' | 'heatmap' | 'stories' | 'devops' | 'checkins' | 'requests' | 'portal' | 'history' | 'issues' | 'milestones';
+/** Left to right is the order a project is run in: set up, gather documents, write stories, build, then track. */
+const TABS: Tab[] = ['plan', 'admin', 'meetings', 'documents', 'heatmap', 'stories', 'devops', 'checkins', 'requests', 'portal', 'history', 'issues', 'milestones'];
 
 export default function ProjectPlanDetailPage() {
   const { id = '' } = useParams();
@@ -163,12 +163,26 @@ export default function ProjectPlanDetailPage() {
 
       <ProjectSummary project={project} canEdit={canEdit} />
 
-      <div className="flex gap-1 border-b border-line overflow-x-auto">
-        {([['plan', 'Plan', ListChecks, tasks.length], ['milestones', 'Milestones', MilestoneIcon, ms ? `${ms.done}/${ms.total}${ms.suggested ? ' •' : ''}` : ''], ['issues', 'Issues', Flag, openIssues], ['requests', 'Requests', MessageSquareWarning, s.requests.filter((r) => r.projectId === project.id && (r.state === 'open' || r.state === 'awaiting-clarification')).length], ['changes', 'Change requests', FileSignature, s.changeRequests.filter((c) => c.projectId === project.id && c.state === 'pending').length], ['heatmap', 'Heatmap', LayoutGrid, s.features.filter((f) => f.projectId === project.id).length], ['stories', 'User Stories', BookOpen, storyCounts.__total ?? 0], ['devops', 'Azure DevOps', GitBranch, ''], ['checkins', 'Check-ins', ClipboardCheck, s.checkins.filter((c) => c.projectId === project.id && c.status === 'submitted').length], ['meetings', 'Meetings', CalendarDays, s.documents.filter((d) => d.projectId === project.id && d.docType === 'Meeting').length], ['documents', 'Documents', FolderOpen, s.documents.filter((d) => d.projectId === project.id).length], ['portal', 'Client portal', Globe, s.documents.filter((d) => d.projectId === project.id && d.clientVisible).length], ['history', 'History', History, s.baselines.filter((b) => b.projectId === project.id).length], ['admin', 'Admin', Settings2, memberCount || '']] as const).map(([k, label, Icon, n]) => (
+      <div className="flex gap-x-1 border-b border-line overflow-x-auto md:flex-wrap md:overflow-visible">
+        {([
+          ['plan', 'Plan', ListChecks, tasks.length],
+          ['admin', 'Admin', Settings2, memberCount || ''],
+          ['meetings', 'Meetings', CalendarDays, s.documents.filter((d) => d.projectId === project.id && d.docType === 'Meeting').length],
+          ['documents', 'Documents', FolderOpen, s.documents.filter((d) => d.projectId === project.id).length],
+          ['heatmap', 'Heatmap', LayoutGrid, s.features.filter((f) => f.projectId === project.id).length],
+          ['stories', 'User Stories', BookOpen, storyCounts.__total ?? 0],
+          ['devops', 'Azure DevOps', GitBranch, ''],
+          ['checkins', 'Check-ins', ClipboardCheck, s.checkins.filter((c) => c.projectId === project.id && c.status === 'submitted').length],
+          ['requests', 'Requests', MessageSquareWarning, s.requests.filter((r) => r.projectId === project.id && (r.state === 'open' || r.state === 'awaiting-clarification')).length],
+          ['portal', 'Client portal', Globe, s.documents.filter((d) => d.projectId === project.id && d.clientVisible).length],
+          ['history', 'History', History, s.baselines.filter((b) => b.projectId === project.id).length],
+          ['issues', 'Issues', Flag, openIssues],
+          ['milestones', 'Milestones', MilestoneIcon, ms ? `${ms.done}/${ms.total}${ms.suggested ? ' •' : ''}` : ''],
+        ] as const).map(([k, label, Icon, n]) => (
           <button
             key={k}
             onClick={() => setTab(k)}
-            className={`inline-flex items-center gap-1.5 px-4 py-2.5 text-sm font-semibold border-b-2 -mb-px ${tab === k ? 'border-primary text-ink' : 'border-transparent text-muted hover:text-ink'}`}
+            className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap px-3 py-2.5 text-sm font-semibold border-b-2 -mb-px ${tab === k ? 'border-primary text-ink' : 'border-transparent text-muted hover:text-ink'}`}
           >
             <Icon size={15} /> {label} <span className="text-xs text-muted tabular-nums">{n}</span>
           </button>
@@ -181,13 +195,12 @@ export default function ProjectPlanDetailPage() {
       {tab === 'milestones' && <MilestonesTab projectId={project.id} canEdit={canEdit} onChanged={refreshMs} />}
       {tab === 'issues' && <IssuesTab projectId={project.id} issues={issues} canEdit={canEdit} />}
       {tab === 'requests' && <RequestsTab project={project} canEdit={canEdit} />}
-      {tab === 'changes' && <ChangeRequestsTab projectId={project.id} canEdit={canEdit} />}
       {tab === 'heatmap' && <HeatmapTab projectId={project.id} canEdit={canEdit} />}
       {tab === 'stories' && <UserStoriesTab projectId={project.id} canEdit={canEdit} onOpenAdo={() => setTab('devops')} />}
       {tab === 'devops' && <AdoTab planId={project.id} canEdit={canEdit} />}
       {tab === 'checkins' && <CheckinsTab projectId={project.id} projectName={project.name} canEdit={canEdit} />}
       {tab === 'meetings' && <MeetingsTab projectId={project.id} projectName={project.name} canEdit={canEdit} />}
-      {tab === 'documents' && <DocumentsTab projectId={project.id} canEdit={canEdit} />}
+      {tab === 'documents' && <DocumentsTab projectId={project.id} canEdit={canEdit} onOpenAdmin={() => setTab('admin')} />}
       {tab === 'portal' && <PortalTab project={project} canEdit={canEdit} />}
       {tab === 'history' && <HistoryTab projectId={project.id} />}
       {tab === 'admin' && <AdminTab project={project} canEdit={canEdit} onMembers={setMemberCount} />}

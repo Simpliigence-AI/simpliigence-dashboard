@@ -3,14 +3,13 @@
  * mid-project is logged here and judged by Claude against the signed scope
  * (frozen requirements, exclusions and the frozen SOW PDF):
  *   green — in scope, absorb it · amber — unclear, clarify · red — out of
- *   scope, raise a change request.
- * PMs can override a verdict (the first verdict is kept) and turn a request
- * into a change request in one click.
+ *   scope, reply to the client, absorb or decline.
+ * PMs can override a verdict (the first verdict is kept).
  */
 import { useEffect, useMemo, useState } from 'react';
-import { MessageSquareWarning, Loader2, RefreshCw, FileSignature, Copy, Trash2, ChevronDown, ChevronRight, Pencil, ShieldCheck, AlertTriangle, Mail, Sparkles } from 'lucide-react';
+import { MessageSquareWarning, Loader2, RefreshCw, Copy, Trash2, ChevronDown, ChevronRight, Pencil, ShieldCheck, AlertTriangle, Mail, Sparkles } from 'lucide-react';
 import { Card, Button, Badge, EmptyState, Drawer } from '../../components/ui';
-import { useDeliveryStore, type CrDraft } from '../../store/useDeliveryStore';
+import { useDeliveryStore } from '../../store/useDeliveryStore';
 import { alertError, toast } from '../../lib/planToast';
 import { fmtDate, todayIso } from '../../lib/deliveryPlan';
 import type { DeliveryProject, DeliveryRequest, RequestVerdict, RequestState } from '../../types/delivery';
@@ -213,7 +212,7 @@ function LogRequest({ projectId }: { projectId: string }) {
 }
 
 function RequestRow({ r, canEdit }: { r: DeliveryRequest; canEdit: boolean }) {
-  const { classifyRequest, overrideVerdict, setRequestState, removeRequest, raiseChangeRequest, ai } = useDeliveryStore.getState();
+  const { classifyRequest, overrideVerdict, setRequestState, removeRequest } = useDeliveryStore.getState();
   const [replyOpen, setReplyOpen] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -283,19 +282,6 @@ function RequestRow({ r, canEdit }: { r: DeliveryRequest; canEdit: boolean }) {
 
       {canEdit && (
         <div className="mt-3 ml-0 md:ml-[8.75rem] flex flex-wrap gap-2">
-          {!r.crId && r.verdict !== 'green' && r.state !== 'declined' && (
-            <Button size="sm" disabled={busy} onClick={() => run(async () => {
-              // Let Claude write the CR from the request and the SOW; fall back to the plain version.
-              let draft: CrDraft | undefined;
-              try {
-                const out = await ai<{ draft: { title: string; description: string; impact_days: number; impact_hours: number; milestone_shift: string } }>('draft-cr', { requestId: r.id });
-                draft = { title: out.draft.title, description: out.draft.description, impactDays: out.draft.impact_days, impactHours: out.draft.impact_hours, milestoneShift: out.draft.milestone_shift };
-              } catch { /* plain CR below */ }
-              await raiseChangeRequest(r.id, draft);
-            }, 'Change request drafted — review and sign off on the Change requests tab')}>
-              {busy ? <Loader2 size={14} className="animate-spin" /> : <FileSignature size={14} />} Raise change request
-            </Button>
-          )}
           {r.verdict && r.verdict !== 'green' && (
             <Button size="sm" variant="secondary" disabled={busy} onClick={() => setReplyOpen(true)}>
               <Mail size={14} /> Draft client reply

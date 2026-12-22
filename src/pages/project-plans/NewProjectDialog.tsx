@@ -77,7 +77,7 @@ export function NewProjectDialog({ open, onClose }: { open: boolean; onClose: ()
           <Field label="Project manager"><input list="new-project-people" value={f.pm} onChange={set('pm')} className={inputClass} placeholder="Type a name" /></Field>
           <Field label="Delivery lead"><input list="new-project-people" value={f.deliveryLead} onChange={set('deliveryLead')} className={inputClass} /></Field>
           <Field label="Solution architect"><input list="new-project-people" value={f.architect} onChange={set('architect')} className={inputClass} /></Field>
-          <Field label="Client sponsor" hint="Signs off change requests."><input value={f.sponsor} onChange={set('sponsor')} className={inputClass} placeholder="Name at the client" /></Field>
+          <Field label="Client sponsor"><input value={f.sponsor} onChange={set('sponsor')} className={inputClass} placeholder="Name at the client" /></Field>
         </div>
         <PeopleDatalist id="new-project-people" />
         <div className="flex justify-end gap-2 border-t border-line/60 pt-4">

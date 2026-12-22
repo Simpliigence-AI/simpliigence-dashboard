@@ -66,7 +66,7 @@ export function SharePointPanel({ projectId, canEdit }: { projectId: string; can
       <div className="rounded-xl border border-line bg-surface px-5 py-4 space-y-3">
         <div className="flex items-center gap-2 text-sm font-semibold text-ink"><FolderSync size={16} className="text-primary" /> Link the project’s SharePoint folder</div>
         <p className="text-sm text-muted">
-          Paste the folder where the team keeps this project’s files — SOW, requirements, designs, meeting recordings and transcripts. Every file in it (and its subfolders) shows up below and stays in step every night. Files stay in SharePoint; the AI reads their text when it writes user stories, test cases and process flows.
+          Paste the folder where the team keeps this project’s files — SOW, requirements, designs, meeting recordings and transcripts. Every file in it (and its subfolders) shows up under Documents and stays in step every night. Files stay in SharePoint; the AI reads their text when it writes user stories, test cases and process flows.
         </p>
         <form className="flex flex-wrap gap-2" onSubmit={(e) => { e.preventDefault(); if (url.trim()) void link(url); }}>
           <input value={url} onChange={(e) => setUrl(e.target.value)} disabled={!!busy}
@@ -115,7 +115,7 @@ export function SharePointPanel({ projectId, canEdit }: { projectId: string; can
             <Button size="sm" variant="ghost" disabled={!!busy} onClick={() => { setUrl(''); setEditing(true); }}>Change</Button>
             <button title="Unlink the folder" disabled={!!busy} className="p-1.5 text-muted/70 hover:text-rose"
               onClick={async () => {
-                if (!window.confirm('Unlink this folder? Its files disappear from this list (nothing is deleted in SharePoint).')) return;
+                if (!window.confirm('Unlink this folder? Its files disappear from Documents (nothing is deleted in SharePoint).')) return;
                 try { await unlinkSharePoint(projectId); } catch (e) { alertError(e); }
               }}><Unlink size={14} /></button>
           </div>

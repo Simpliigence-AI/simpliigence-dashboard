@@ -1,6 +1,7 @@
 /**
  * Check before a push. Asks for the board if the project has none, then shows what will be created or updated in Azure DevOps, which stories look
- * like ones already on the board (left out unless ticked), and which epics the board lacks.
+ * like ones already on the board (left out unless ticked), and which epics the board lacks
+ * (created with the stories unless unticked).
  */
 import { useEffect, useState } from 'react';
 import { AlertTriangle, ExternalLink, Loader2, Upload } from 'lucide-react';
@@ -10,10 +11,13 @@ import { LinkEditor } from './AdoTab';
 
 const count = (n: number) => `${n} ${n === 1 ? 'story' : 'stories'}`;
 
+const NO_EPIC = 'No epic';
+
 export function PushToAdoDrawer({ planId, team, areaPath, storyIds, onClose, onMapped, onPush }: {
-  planId: string; team: string | null; areaPath: string | null; storyIds: string[]; onClose: () => void; onMapped: () => Promise<void>; onPush: (ids: string[]) => void;
+  planId: string; team: string | null; areaPath: string | null; storyIds: string[]; onClose: () => void; onMapped: () => Promise<void>; onPush: (ids: string[], createEpics: string[]) => void;
 }) {
   const [preview, setPreview] = useState<PushPreview | null>(null);
+  const [addEpics, setAddEpics] = useState(true);
   const [changing, setChanging] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [picked, setPicked] = useState<Record<string, boolean>>({});
@@ -33,7 +37,10 @@ export function PushToAdoDrawer({ planId, team, areaPath, storyIds, onClose, onM
   const rest = all.filter((s) => !s.matches.length);
   // Parents are set only when a story is created.
   const noEpic = new Map<string, number>();
-  for (const s of chosen) if (!s.adoId && !s.epicFound) noEpic.set(s.epic ?? 'No epic', (noEpic.get(s.epic ?? 'No epic') ?? 0) + 1);
+  for (const s of chosen) if (!s.adoId && !s.epicFound) noEpic.set(s.epic?.trim() || NO_EPIC, (noEpic.get(s.epic?.trim() || NO_EPIC) ?? 0) + 1);
+
+  const newEpics = [...noEpic.keys()].filter((e) => e !== NO_EPIC);
+  const creating = addEpics && preview?.canCreateEpics ? newEpics : [];
 
   const row = (s: PushPreviewStory) => (
     <li key={s.id} className="px-3 py-2">
@@ -78,8 +85,15 @@ export function PushToAdoDrawer({ planId, team, areaPath, storyIds, onClose, onM
         )}
         {noEpic.size > 0 && (
           <section>
-            <h3 className="flex items-center gap-1.5 font-bold text-ink"><AlertTriangle size={14} className="text-gold" /> Epics not on the board</h3>
-            <p className="mt-0.5 text-xs text-muted">These stories are created without a parent. To file them under an epic, add it in ADO with exactly this name, then reopen this check.</p>
+            <h3 className="font-bold text-ink">Epics not on the board</h3>
+            {preview?.canCreateEpics ? (
+              <label className="mt-1 flex items-start gap-2">
+                <input type="checkbox" className="mt-1" checked={addEpics} onChange={(e) => setAddEpics(e.target.checked)} />
+                <span className="text-ink">Create {newEpics.length === 1 ? 'this epic' : 'these epics'} and file the stories under {newEpics.length === 1 ? 'it' : 'them'}
+                  <span className="block text-xs text-muted">{addEpics ? 'If the board has the same epic under another name, rename that one in ADO to match first, then reopen this check.' : 'The stories will be created without a parent.'}</span>
+                </span>
+              </label>
+            ) : <p className="mt-0.5 text-xs text-muted">These stories are created without a parent. Deploy the latest ado-sync function to have the epics created too.</p>}
             <ul className="mt-2 list-disc space-y-1 pl-5 text-ink">{[...noEpic].map(([e, n]) => <li key={e}>{e} <span className="text-muted">({count(n)})</span></li>)}</ul>
           </section>
         )}
@@ -98,7 +112,7 @@ export function PushToAdoDrawer({ planId, team, areaPath, storyIds, onClose, onM
         )}
         <div className="flex justify-end gap-2">
           <Button variant="ghost" onClick={onClose}>Cancel</Button>
-          <Button disabled={!chosen.length} onClick={() => onPush(chosen.map((s) => s.id))}><Upload size={14} /> Push {count(chosen.length)}</Button>
+          <Button disabled={!chosen.length} onClick={() => onPush(chosen.map((s) => s.id), creating)}><Upload size={14} /> Push {count(chosen.length)}{creating.length ? ` and ${creating.length} ${creating.length === 1 ? 'epic' : 'epics'}` : ''}</Button>
         </div>
       </div>
     </Drawer>

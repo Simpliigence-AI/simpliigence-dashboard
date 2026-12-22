@@ -160,17 +160,17 @@ export function UserStoriesTab({ projectId, canEdit, onOpenAdo }: { projectId: s
     setBusy('ready');
     try { await setReady(list.map((s) => s.id)); } catch (e) { alertError(e); } finally { setBusy(null); }
   };
-  const pushToAdo = async (ids: string[]) => {
+  const pushToAdo = async (ids: string[], createEpics: string[]) => {
     if (!view || !ids.length) return;
     setPushIds(null);
     setPushError(null);
     setBusy('push');
     try {
       await setReady(ids);
-      const r = await adoCall<PushResult>('push', { planId: projectId, storyIds: ids });
+      const r = await adoCall<PushResult>('push', { planId: projectId, storyIds: ids, createEpics });
       const bad = r.results.find((x) => x.error);
       if (bad) setPushError(`${r.pushed} pushed to Azure DevOps, ${r.failed} failed. ${bad.key}: ${bad.error}`);
-      else toast(`${r.created} created, ${r.updated} updated in ADO${r.left ? `; ${r.left} left, push again` : ''}`, 'ok');
+      else toast(`${r.epicsCreated ? `${r.epicsCreated} epics, ` : ''}${r.created} stories created, ${r.updated} updated in ADO${r.left ? `; ${r.left} left, push again` : ''}`, 'ok');
     } catch (e) { setPushError(`Push to Azure DevOps failed. ${(e as Error).message}`); } finally {
       const { data, error } = await supabase.from('delivery_user_stories').select('*').eq('set_id', view.id).order('order_index');
       if (error) alertError(error); else setStories((data ?? []).map(toStory));

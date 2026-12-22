@@ -16,9 +16,9 @@ export interface AdoItem {
   createdAt: string | null; changedAt: string | null; changedBy: string | null; parent: AdoBrief | null; tasks: AdoBrief[]; tasksDone: number; bugs: AdoBrief[]; bugsOpen: number;
   comments: { id: number; text: string; by: string | null; at: string | null }[];
 }
-export interface PushResult { pushed: number; created: number; updated: number; failed: number; left: number; results: { storyId: string; key: string; ok?: boolean; error?: string }[] }
+export interface PushResult { epicsCreated?: number; pushed: number; created: number; updated: number; failed: number; left: number; results: { storyId: string; key: string; ok?: boolean; error?: string }[] }
 export interface PushPreviewStory { id: string; key: string; title: string; epic: string | null; adoId: number | null; epicFound: boolean; matches: { id: number; title: string; state: string; url: string }[] }
-export interface PushPreview { boardStories: number; unreadable: number; stories: PushPreviewStory[] }
+export interface PushPreview { canCreateEpics?: boolean; boardStories: number; unreadable: number; stories: PushPreviewStory[] }
 
 export async function adoCall<T>(action: string, body: Record<string, unknown> = {}): Promise<T> {
   const { data, error } = await supabase.functions.invoke('ado-sync', { body: { action, ...body } });

@@ -36,6 +36,7 @@ import { TicketDrawer } from './concierge/TicketDrawer';
 import { TicketsBoard } from './concierge/TicketsBoard';
 import { ConciergeNav } from './concierge/ConciergeNav';
 import { AccountsTable } from './concierge/AccountsTable';
+import { AccountConsent } from './concierge/AccountConsent';
 import { useAuthStore } from '../store/useAuthStore';
 import type {
   ConciergeAccount,
@@ -597,6 +598,7 @@ function AccountDrawer({
                 />
               </div>
             </div>
+            <AccountConsent key={account.id} accountId={account.id} accountName={account.name} />
           </section>
         )}
 

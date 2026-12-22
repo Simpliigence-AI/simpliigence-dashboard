@@ -476,8 +476,6 @@ function StartForm({ ticketId, accountName, account, zips, onCancel, onStarted }
   const [projUrl, setProjUrl] = useState(account?.code_repo_url ?? '');
   const [projBranch, setProjBranch] = useState(account?.code_repo_branch ?? '');
   const [saveDefaults, setSaveDefaults] = useState(!account?.dd_ba_email);
-  const [consentOn, setConsentOn] = useState('');
-  const [consentRef, setConsentRef] = useState('');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const needsConsent = !isDemo(accountName) && !account?.dd_consent_by;
@@ -488,7 +486,7 @@ function StartForm({ ticketId, accountName, account, zips, onCancel, onStarted }
     if (source !== 'account' && (!ba.trim() || !arch.trim())) { setErr('Name the BA and the architect / tech lead.'); return; }
     if (source === 'repo' && !repoUrl.trim()) { setErr('Give the incident repository URL, or pick a zip.'); return; }
     if (source === 'project' && !projUrl.trim()) { setErr('Give the project repository URL.'); return; }
-    if (needsConsent && !consentOn) { setErr('Record the date of the client\'s written consent to send its code to the model provider.'); return; }
+    if (needsConsent && source !== 'account') { setErr('Record the client\'s consent on the account page first (Code repositories).'); return; }
     setBusy(true);
     try {
       if (source !== 'account' && (saveDefaults || source === 'project')) {
@@ -496,10 +494,6 @@ function StartForm({ ticketId, accountName, account, zips, onCancel, onStarted }
           p_account_name: accountName, p_repo_url: projUrl, p_repo_branch: projBranch,
           p_ba_email: ba, p_architect_email: arch, p_developer_email: dev,
         });
-        if (error) throw error;
-      }
-      if (needsConsent) {
-        const { error } = await supabase.rpc('code_dive_record_consent', { p_account_name: accountName, p_on: consentOn, p_ref: consentRef });
         if (error) throw error;
       }
       const zip = source !== 'repo' && source !== 'project' && source !== 'account' ? source : null;
@@ -559,25 +553,30 @@ function StartForm({ ticketId, accountName, account, zips, onCancel, onStarted }
         <Input label="Architect / tech lead" value={arch} onChange={(e) => setArch(e.target.value)} placeholder="name@simpliigence.com" />
         <Input label="Developer" value={dev} onChange={(e) => setDev(e.target.value)} placeholder="name@simpliigence.com" />
       </div>}
-      <label className="flex items-center gap-2 text-xs text-ink">
+      {source !== 'account' && <label className="flex items-center gap-2 text-xs text-ink">
         <input type="checkbox" checked={saveDefaults} onChange={(e) => setSaveDefaults(e.target.checked)} />
         Save the repository and these people as the defaults for {accountName || 'this account'}
-      </label>
-      {needsConsent && (
-        <div className="rounded border border-amber-200 bg-amber-50 p-2">
-          <div className="text-xs font-medium text-amber-900">Client consent to send its code to the model provider</div>
-          <p className="mt-0.5 text-[11px] text-amber-900/80">Required for a real client. You are recorded as the person who recorded it.</p>
-          <div className="mt-2 grid grid-cols-[150px_minmax(0,1fr)] gap-2">
-            <Input label="Consent given on" type="date" value={consentOn} onChange={(e) => setConsentOn(e.target.value)} />
-            <Input label="Agreement reference (optional)" value={consentRef} onChange={(e) => setConsentRef(e.target.value)} placeholder="MSA 2026 clause 9" />
-          </div>
+      </label>}
+      {needsConsent && source === 'account' && (
+        <p className="rounded border border-line bg-surface-2/70 px-2 py-1.5 text-[11px] text-muted">
+          No client consent is recorded for {accountName || 'this account'}. This support ticket runs under the managed-services
+          agreement, recorded under the reviewer's name. A written consent can be added on the account page.
+        </p>
+      )}
+      {needsConsent && source !== 'account' && (
+        <div className="rounded border border-amber-200 bg-amber-50 p-2 text-xs text-amber-900">
+          <div className="font-medium">Client consent is not recorded for {accountName || 'this account'}</div>
+          <p className="mt-0.5 text-[11px] text-amber-900/80">
+            Outside a support ticket on the account's repos, the AI cannot read a real client's code until the client's written
+            consent to send it to the model provider is recorded. Record it once on the account page, under Code repositories.
+          </p>
         </div>
       )}
       {account?.dd_consent_by && (
         <p className="text-[11px] text-muted">Consent recorded by {account.dd_consent_by} on {account.dd_consent_on}{account.dd_consent_ref ? ` (${account.dd_consent_ref})` : ''}.</p>
       )}
       {err && <div className="text-xs text-red-600">{err}</div>}
-      <Button size="sm" disabled={busy} onClick={() => void start()}>
+      <Button size="sm" disabled={busy || (needsConsent && source !== 'account')} onClick={() => void start()}>
         {busy ? <Loader2 size={14} className="animate-spin" /> : <Code2 size={14} />} Start
       </Button>
     </div>

@@ -31,7 +31,9 @@ function compose(issues: Issue[], drafts: Draft[], extra: string): string {
   return lines.join('\n');
 }
 
-export function ReadinessReview({ report, diveId, version, owner, me, busy, priorContext, onDecide, onContext, onTakeOver }: {
+export function ReadinessReview({ report, diveId, version, owner, me, busy, priorContext, onDecide, onContext, onTakeOver, support = false }: {
+  /** A client support ticket: one reviewer, no BA, no user story. */
+  support?: boolean;
   report: ReadinessData; diveId: string; version: number; owner: string | null; me: string; busy: boolean;
   priorContext: string[];
   onDecide: (approve: boolean, note: string | null) => Promise<boolean>;
@@ -88,7 +90,7 @@ export function ReadinessReview({ report, diveId, version, owner, me, busy, prio
     <div className="rounded border border-violet-300 bg-surface p-3">
       {/* Header: what this gate is, the verdict and how far the answers have got */}
       <div className="flex flex-wrap items-center gap-2">
-        <span className="text-sm font-semibold text-ink">BA: incident accepted</span>
+        <span className="text-sm font-semibold text-ink">{support ? 'Readiness: the AI\'s questions on this ticket' : 'BA: incident accepted'}</span>
         <span className={`rounded-full px-2 py-0.5 text-[11px] font-bold ${report.ready ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'}`}>
           {report.ready ? 'READY' : 'NOT READY'}
         </span>

@@ -342,7 +342,7 @@ export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachm
           {!running && !dive.error && dive.stage === 'ba_gate' && !isOrg && (
             <ReadinessReview key={`${dive.id}:${dive.version}:${latest('readiness')?.id ?? ''}`}
               report={readinessOf(latest('readiness'))} diveId={dive.id} version={dive.version}
-              owner={dive.ba_email} me={me} busy={busy}
+              owner={dive.ba_email} me={me} busy={busy} support={isSupport}
               priorContext={events.filter((e) => e.kind === 'context' && e.role === 'ba' && e.body_md).map((e) => e.body_md as string)}
               onDecide={(approve, note) => call('code_dive_decide', { p_dive_id: dive.id, p_approve: approve, p_note: note })}
               onContext={(text, replace) => call('code_dive_add_context', { p_dive_id: dive.id, p_text: text, p_replace: replace })}

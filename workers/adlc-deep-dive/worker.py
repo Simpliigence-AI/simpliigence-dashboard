@@ -25,6 +25,8 @@ Environment
     ADLC_HOME            engine state, on the service's disk (default /data/adlc)
     CODE_DIR             fetched code (default /data/code)
     CODE_REPO_TOKEN      optional: token for private client repositories on GitHub
+    PROD_REPO_TOKEN      production repos: Contents, Pull requests, Actions and Workflows read/write
+                         (the production deploy runs as a GitHub Action in the production repo)
     POLL_SECONDS         default 5
 """
 
@@ -136,6 +138,12 @@ class Db:
         """The ticket's internal notes, oldest first: how the team steers the AI. Never the client's."""
         return self._call("GET", "/rest/v1/ticket_messages?select=from_name,from_email,body_text,received_at"
                           f"&ticket_id=eq.{urllib.parse.quote(ticket_id)}&direction=eq.internal_note"
+                          "&order=received_at")
+
+    def history(self, ticket_id: str) -> list[dict]:
+        """The ticket's conversation, oldest first: the client's emails and the team's replies."""
+        return self._call("GET", "/rest/v1/ticket_messages?select=direction,from_name,from_email,body_text,received_at"
+                          f"&ticket_id=eq.{urllib.parse.quote(ticket_id)}&direction=in.(inbound,outbound)"
                           "&order=received_at")
 
     def add_requests(self, rows: list[dict]) -> None:
@@ -329,6 +337,23 @@ def earlier_tickets(db: "Db", ticket: dict) -> str:
     return "\n\n".join(parts)[:MAX_EARLIER_CHARS]
 
 
+MAX_HISTORY_CHARS = 10000
+
+
+def history_text(msgs: list[dict]) -> str:
+    """The ticket's emails and replies, oldest first; when it is long, the newest are kept."""
+    out = []
+    for m in msgs:
+        body = re.sub(r"\n{3,}", "\n\n", (m.get("body_text") or "").strip())
+        if not body:
+            continue
+        who = "Client" if m.get("direction") == "inbound" else "Simpliigence"
+        name = m.get("from_name") or m.get("from_email") or ""
+        out.append(f"{who} ({name}, {str(m.get('received_at') or '')[:10]}):\n{body[:3000]}")
+    text = "\n\n".join(out)
+    return text[-MAX_HISTORY_CHARS:] if len(text) > MAX_HISTORY_CHARS else text
+
+
 SUPPORT_GUIDE = (
     "This is a support ticket from {account}, a Salesforce managed-services client of Simpliigence "
     "(\"{account}\" is the client's name, not a place or a business unit). Support tickets carry no written "
@@ -357,12 +382,16 @@ def write_story(dive: dict, ticket: dict, contexts: list[dict], notes: list[dict
     parts += [f"Context added by {c['actor']} (BA):\n{c['body_md']}" for c in kept if c["role"] == "ba"]
     arch = [f"{c['actor']}: {c['body_md']}" for c in kept if c["role"] == "architect"]
     ext = f"{story_id(ticket)}-{dive['id'][:8]}"
-    earlier = ""
+    earlier, history = "", ""
     if db is not None and is_support(dive):
         try:
             earlier = earlier_tickets(db, ticket)
         except Exception as e:  # earlier tickets help; they never stop the step
             log(f"{dive['id'][:8]}: could not read earlier tickets: {e}")
+        try:
+            history = history_text(db.history(ticket["id"]))
+        except Exception as e:
+            log(f"{dive['id'][:8]}: could not read the ticket's history: {e}")
     path = story_path(dive, ticket)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({
@@ -372,6 +401,7 @@ def write_story(dive: dict, ticket: dict, contexts: list[dict], notes: list[dict
         "acceptance_criteria": "", "state": "New", "area_path": "Concierge",
         "fields": {**({"How to read this ticket": SUPPORT_GUIDE.format(account=ticket.get("account") or "the client")}
                       if is_support(dive) else {"Client account": ticket.get("account") or ""}),
+                   **({"Ticket history (emails and replies, oldest first)": history} if history else {}),
                    **({"Earlier tickets from the same client": earlier} if earlier else {}),
                    **({"Architect / tech lead context": "\n".join(arch)} if arch else {}),
                    # Internal notes: how the team steers the AI. A field (like the reviewer's context)
@@ -743,11 +773,11 @@ def push_token() -> str:
     return token
 
 
-def github(method: str, path: str, body: dict | None = None):
+def github(method: str, path: str, body: dict | None = None, token: str | None = None):
     req = urllib.request.Request(
         "https://api.github.com" + path, method=method,
         data=None if body is None else json.dumps(body).encode(),
-        headers={"Authorization": f"Bearer {push_token()}", "Accept": "application/vnd.github+json",
+        headers={"Authorization": f"Bearer {token or push_token()}", "Accept": "application/vnd.github+json",
                  "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "adlc-deep-dive-worker"})
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
@@ -827,10 +857,10 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def github_log(path: str) -> str:
+def github_log(path: str, token: str | None = None) -> str:
     """A job's plain-text log (GitHub answers with a redirect to a signed URL)."""
     req = urllib.request.Request("https://api.github.com" + path, headers={
-        "Authorization": f"Bearer {push_token()}", "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {token or push_token()}", "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "adlc-deep-dive-worker"})
     try:
         with urllib.request.build_opener(_NoRedirect).open(req, timeout=60) as r:
@@ -952,6 +982,330 @@ def merge_fix(db: Db, dive: dict) -> None:
     except Exception as e:
         db.event(dive, "sandbox_deploy", "system", f"Could not merge the pull request ({e}). Merge it by hand.",
                  {"ok": False, "merged": False})
+
+
+# --- production (client support tickets) --------------------------------------------------------
+
+PROD_WORKFLOW = "adlc-production.yml"
+PROD_FILES = {f".github/workflows/{PROD_WORKFLOW}": Path(__file__).resolve().parent / "github" / PROD_WORKFLOW,
+              ".github/adlc-report.js": Path(__file__).resolve().parent / "github" / "adlc-report.js"}
+PROD_WAIT = 95 * 60
+
+
+def prod_token() -> str:
+    token = os.environ.get("PROD_REPO_TOKEN") or ""
+    if not token:
+        raise RuntimeError("no token for the production repo: set PROD_REPO_TOKEN on the worker (Contents, Pull "
+                           "requests, Actions and Workflows: read and write, on the production repos only)")
+    return token
+
+
+def ensure_repo_files(owner: str, repo: str, base: str, files: dict[str, Path], token: str) -> None:
+    """The worker's copies of these files on the repo's default branch (added, or updated when changed)."""
+    for path, src in files.items():
+        want = src.read_text()
+        api = f"/repos/{owner}/{repo}/contents/{path}"
+        try:
+            cur = github("GET", f"{api}?ref={urllib.parse.quote(base)}", token=token)
+        except RuntimeError as e:
+            if ": 404 " not in str(e):
+                raise
+            cur = None
+        if cur and base64.b64decode(cur.get("content") or "").decode(errors="replace") == want:
+            continue
+        try:
+            github("PUT", api, {"message": f"ADLC: {path} (production steps for support tickets)",
+                                "content": base64.b64encode(want.encode()).decode(), "branch": base,
+                                **({"sha": cur["sha"]} if cur else {})}, token=token)
+        except RuntimeError as e:
+            raise RuntimeError(f"could not add {path} to {owner}/{repo} ({e}). The production repo token needs "
+                               "Contents and Workflows: read and write.")
+
+
+def run_action(db: Db, dive: dict, owner: str, repo: str, base: str, workflow: str, inputs: dict, token: str,
+               label: str, wait: int) -> tuple[dict, list[str], bool]:
+    """Start a workflow on the repo's default branch and follow it to the end. Returns the run, the
+    ADLC-PROD lines of its log, and whether it succeeded."""
+    tag = f"{dive['id'][:8]}-{int(time.time())}"
+    github("POST", f"/repos/{owner}/{repo}/actions/workflows/{workflow}/dispatches",
+           {"ref": base, "inputs": {**inputs, "dive": tag}}, token=token)
+    run, started = None, time.monotonic()
+    while time.monotonic() - started < wait:
+        time.sleep(15)
+        if run is None:
+            runs = github("GET", f"/repos/{owner}/{repo}/actions/workflows/{workflow}/runs"
+                                 "?event=workflow_dispatch&per_page=30", token=token).get("workflow_runs") or []
+            run = next((r for r in runs if tag in (r.get("display_title") or "")), None)
+            if run is None:
+                if time.monotonic() - started > 300:
+                    raise RuntimeError(f"{label} did not start on {owner}/{repo} (is Actions enabled?)")
+                continue
+            db.update(dive["id"], {"progress": f"{label}: {run['html_url']}"})
+        run = github("GET", f"/repos/{owner}/{repo}/actions/runs/{run['id']}", token=token)
+        if run.get("status") == "completed":
+            break
+    else:
+        raise RuntimeError(f"{label} took longer than {wait // 60} minutes: {run and run.get('html_url')}")
+    jobs = github("GET", f"/repos/{owner}/{repo}/actions/runs/{run['id']}/jobs", token=token).get("jobs") or []
+    text = github_log(f"/repos/{owner}/{repo}/actions/jobs/{jobs[0]['id']}/logs", token=token) if jobs else ""
+    lines = [l.split("ADLC-PROD ", 1)[1].strip() for l in text.splitlines()
+             if "ADLC-PROD " in l and "echo" not in l and "console.log" not in l and "lines.push" not in l
+             and "sed " not in l]
+    if not lines and run.get("conclusion") != "success":
+        lines = [f"problem {l.strip()}" for l in text.splitlines()[-20:]]
+    return run, lines, run.get("conclusion") == "success"
+
+
+def release_files(db: Db, dive: dict) -> tuple[list[str], list[str]]:
+    """What the release deploys: the files the fix changed, as deployed to the sandbox."""
+    ev = next((e for e in reversed(db.events(dive["id"]))
+               if e["kind"] == "sandbox_deploy" and (e.get("data") or {}).get("files")), None)
+    if not ev:
+        raise RuntimeError("no sandbox deploy is recorded for this fix, so there is no file list for production")
+    return list(ev["data"]["files"]), list(ev["data"].get("removed") or [])
+
+
+def file_at(owner: str, repo: str, path: str, ref: str, token: str | None = None) -> str | None:
+    try:
+        cur = github("GET", f"/repos/{owner}/{repo}/contents/{urllib.parse.quote(path)}?ref={urllib.parse.quote(ref)}",
+                     token=token)
+    except RuntimeError as e:
+        if ": 404 " in str(e):
+            return None
+        raise
+    if isinstance(cur, list):
+        return None
+    if cur.get("encoding") == "base64":
+        return base64.b64decode(cur.get("content") or "").decode(errors="replace")
+    blob = github("GET", cur["git_url"].replace("https://api.github.com", ""), token=token)
+    return base64.b64decode(blob.get("content") or "").decode(errors="replace")
+
+
+def same_text(a: str | None, b: str | None) -> bool:
+    norm = lambda t: "\n".join(l.rstrip() for l in (t or "").replace("\r\n", "\n").strip().splitlines())
+    return (a is None) == (b is None) and norm(a) == norm(b)
+
+
+def parse_prod(lines: list[str]) -> dict:
+    out: dict = {"drift_live": [], "new": [], "problems": [], "test_failures": [], "coverage": [],
+                 "status": None, "id": None, "tests_run": None, "tests_failed": None, "rollback": None}
+    for l in lines:
+        if l.startswith("drift-stat"):
+            continue
+        if l.startswith("drift "):
+            out["drift_live"].append(l[6:])
+        elif l.startswith("new "):
+            out["new"].append(l[4:])
+        elif l.startswith("problem "):
+            out["problems"].append(l[8:])
+        elif l.startswith("test-failure "):
+            out["test_failures"].append(l[13:])
+        elif l.startswith("coverage "):
+            out["coverage"].append(l[9:])
+        elif l.startswith("rollback "):
+            parts = l.split()
+            out["rollback"] = {"branch": parts[1], "commit": parts[2] if len(parts) > 2 else None}
+        elif l.startswith("tests "):
+            m = re.search(r"run=(\d+) failed=(\d+)", l)
+            if m:
+                out["tests_run"], out["tests_failed"] = int(m.group(1)), int(m.group(2))
+        elif re.match(r"(validate|deploy|rollback) status=", l):
+            m = re.search(r"status=(\S*) id=(\S*)", l)
+            if m:
+                out["status"], out["id"] = m.group(1), m.group(2) or None
+    return out
+
+
+def prod_check_step(db: Db, dive: dict, ticket: dict) -> None:
+    """After the release approval: put the release on a branch of the production repo, read the listed
+    components from production (rollback copy), check for drift, and validate in production with tests.
+    Nothing changes in production. Then anyone with access to the ticket can approve the deploy."""
+    if not dive.get("prod_repo_url"):
+        db.event(dive, "production", "system",
+                 "This account has no production repo, so the production deploy is done by hand for now: deploy "
+                 "the components in the release package, then resolve the ticket.", {"manual": True})
+        db.update(dive["id"], {"stage": "developer", "pending_action": None, "progress": None, "error": None})
+        return
+    token = prod_token()
+    owner, repo = github_repo(dive["prod_repo_url"])
+    db.update(dive["id"], {"stage": "prod_check", "progress": "Production: preparing the release branch"})
+    base = dive.get("prod_repo_branch") or github("GET", f"/repos/{owner}/{repo}", token=token)["default_branch"]
+    ensure_repo_files(owner, repo, base, PROD_FILES, token)
+    files, removed = release_files(db, dive)
+
+    # The fix as merged in the sandbox repo, and the sandbox before it.
+    s_owner, s_repo, s_number = pr_parts(dive)
+    spr = github("GET", f"/repos/{s_owner}/{s_repo}/pulls/{s_number}")
+    if not spr.get("merged") or not spr.get("merge_commit_sha"):
+        raise RuntimeError(f"the sandbox pull request is not merged yet: {spr.get('html_url')}")
+    merged = spr["merge_commit_sha"]
+    before = github("GET", f"/repos/{s_owner}/{s_repo}/commits/{merged}")["parents"][0]["sha"]
+
+    # Drift: production (its repo, as of the last backup) against what the fix was built on.
+    drift_repo = []
+    for f in files + removed:
+        prod_now = file_at(owner, repo, f, base, token)
+        built_on = file_at(s_owner, s_repo, f, before)
+        if not same_text(prod_now, built_on):
+            drift_repo.append({"path": f, "why": "not in production" if prod_now is None
+                               else "not in sandbox before the fix" if built_on is None else "differs"})
+
+    # The release branch on the production repo: production plus the fix's files.
+    head = github("GET", f"/repos/{owner}/{repo}/git/ref/heads/{urllib.parse.quote(base)}", token=token)["object"]["sha"]
+    tree = []
+    for f in files:
+        text = file_at(s_owner, s_repo, f, merged)
+        if text is None:
+            raise RuntimeError(f"{f} is not in the merged sandbox commit {merged[:10]}")
+        blob = github("POST", f"/repos/{owner}/{repo}/git/blobs",
+                      {"content": base64.b64encode(text.encode()).decode(), "encoding": "base64"}, token=token)
+        tree.append({"path": f, "mode": "100644", "type": "blob", "sha": blob["sha"]})
+    for f in removed:
+        if file_at(owner, repo, f, base, token) is not None:
+            tree.append({"path": f, "mode": "100644", "type": "blob", "sha": None})
+    base_tree = github("GET", f"/repos/{owner}/{repo}/git/commits/{head}", token=token)["tree"]["sha"]
+    new_tree = github("POST", f"/repos/{owner}/{repo}/git/trees", {"base_tree": base_tree, "tree": tree}, token=token)
+    commit = github("POST", f"/repos/{owner}/{repo}/git/commits", {
+        "message": f"Ticket #{ticket.get('ticket_number')}: {ticket.get('subject') or 'release'}\n\n"
+                   f"Release for production from sandbox commit {merged[:10]} ({spr['html_url']}).",
+        "tree": new_tree["sha"], "parents": [head]}, token=token)
+    branch = dive.get("prod_release_branch") or f"adlc/release-{ticket.get('ticket_number')}-{dive['id'][:8]}"
+    try:
+        github("PATCH", f"/repos/{owner}/{repo}/git/refs/heads/{branch}", {"sha": commit["sha"], "force": True}, token=token)
+    except RuntimeError as e:
+        if ": 422 " not in str(e) and ": 404 " not in str(e):
+            raise
+        github("POST", f"/repos/{owner}/{repo}/git/refs", {"ref": f"refs/heads/{branch}", "sha": commit["sha"]}, token=token)
+    pr_url = dive.get("prod_release_pr_url")
+    if not pr_url:
+        pr = github("POST", f"/repos/{owner}/{repo}/pulls", {
+            "title": f"Release: ticket #{ticket.get('ticket_number')}: {ticket.get('subject') or ''}"[:250],
+            "head": branch, "base": base, "draft": True,
+            "body": (f"The production release of the fix in {spr['html_url']}, as approved in the Concierge cockpit. "
+                     "The worker validates it in production and deploys it after the production approval there; "
+                     "it merges this pull request after the deploy. Do not merge by hand.")}, token=token)
+        pr_url = pr["html_url"]
+
+    # Read, drift since the backup, rollback copy, and validation: in the production repo's Action.
+    db.update(dive["id"], {"progress": "Production: reading the listed components, then validating with tests"})
+    classes = [Path(f).stem for f in files if f.endswith(".cls")]
+    tests = [c for c in classes if re.search(r"test", c, re.I)]
+    apex = any(f.endswith((".cls", ".trigger")) for f in files)
+    run, lines, ok = run_action(db, dive, owner, repo, base, PROD_WORKFLOW,
+                                {"mode": "check", "ref": branch, "paths": "\n".join(files),
+                                 "tests": ",".join(tests), "apex": "true" if apex else "false"},
+                                token, "Production check", PROD_WAIT)
+    r = parse_prod(lines)
+    drift = drift_repo + [{"path": p, "why": "changed in production since the last backup"}
+                          for p in r["drift_live"] if p not in {d["path"] for d in drift_repo}]
+    valid = ok and r["status"] == "Succeeded" and bool(r["id"])
+    body = [f"Production check ({run['html_url']}): validation {'passed' if valid else 'FAILED'}"
+            + (f", tests {r['tests_run'] - (r['tests_failed'] or 0)}/{r['tests_run']} passed" if r["tests_run"] is not None else "")]
+    body.append("Drift: none" if not drift else "Drift (production differs from what the fix was built on):\n"
+                + "\n".join(f"- {d['path']}: {d['why']}" for d in drift))
+    if r["new"]:
+        body.append("New in this release (no earlier version, so a rollback cannot restore them): " + ", ".join(r["new"]))
+    if removed:
+        body.append("Deleted by the fix (not deployed; remove by hand in production): " + ", ".join(removed))
+    if r["problems"] or r["test_failures"]:
+        body.append("Problems:\n" + "\n".join(f"- {p}" for p in (r["problems"] + r["test_failures"])[:60]))
+    if r["coverage"]:
+        body.append("Coverage: " + ", ".join(r["coverage"]))
+    text = "\n\n".join(body)
+    db.event(dive, "production", "system", text[:20000], {
+        "step": "check", "ok": valid, "run": run["html_url"], "validation_id": r["id"] if valid else None,
+        "drift": drift, "new": r["new"], "removed": removed, "tests_run": r["tests_run"],
+        "tests_failed": r["tests_failed"], "coverage": r["coverage"], "problems": r["problems"],
+        "test_failures": r["test_failures"], "rollback": r["rollback"], "release_pr": pr_url})
+    pr_comment(dive, f"### Production check\n\n{text[:20000]}")
+    prod_pr_comment(pr_url, f"### Production check\n\n{text[:20000]}", token)
+    db.update(dive["id"], {
+        "stage": "prod_approval", "pending_action": None, "progress": None, "error": None,
+        "prod_release_branch": branch, "prod_release_pr_url": pr_url,
+        "prod_validation_id": r["id"] if valid else None, "prod_validation_ok": valid,
+        "prod_drift": drift, "prod_rollback_branch": (r["rollback"] or {}).get("branch"),
+        "prod_checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+
+
+def prod_pr_comment(url: str, body: str, token: str) -> None:
+    m = re.match(r"https://github\.com/([^/]+)/([^/]+)/pull/(\d+)", url or "")
+    if not m:
+        return
+    try:
+        github("POST", f"/repos/{m.group(1)}/{m.group(2)}/issues/{m.group(3)}/comments", {"body": body[:60000]}, token=token)
+    except Exception as e:
+        log(f"could not comment on {url}: {e}")
+
+
+def prod_deploy_step(db: Db, dive: dict, ticket: dict) -> None:
+    """Approved for production: quick-deploy exactly the validated package, then merge the release PR."""
+    p = dive.get("action_payload") or {}
+    if not dive.get("prod_validation_ok") or not dive.get("prod_validation_id"):
+        raise RuntimeError("there is no passed validation to deploy: run the production check again")
+    token = prod_token()
+    owner, repo = github_repo(dive["prod_repo_url"])
+    base = dive.get("prod_repo_branch") or github("GET", f"/repos/{owner}/{repo}", token=token)["default_branch"]
+    db.update(dive["id"], {"stage": "prod_deploy", "progress": "Production: deploying the validated package"})
+    run, lines, ok = run_action(db, dive, owner, repo, base, PROD_WORKFLOW,
+                                {"mode": "deploy", "validation": dive["prod_validation_id"]},
+                                token, "Production deploy", PROD_WAIT)
+    r = parse_prod(lines)
+    if not ok or r["status"] != "Succeeded":
+        text = f"Production deploy failed ({run['html_url']}). Salesforce left production as it was.\n\n" + \
+               "\n".join(f"- {x}" for x in (r["problems"] + r["test_failures"])[:60])
+        db.event(dive, "production", "system", text[:20000], {"step": "deploy", "ok": False, "run": run["html_url"]})
+        prod_pr_comment(dive.get("prod_release_pr_url") or "", f"### Production deploy failed\n\n{text}", token)
+        db.update(dive["id"], {"stage": "prod_approval"})
+        raise RuntimeError(text[:1500] + "\nRetry, run the production check again, or send the fix back.")
+    who = (p.get("by") or "").lower()
+    merged = ""
+    try:
+        m = re.match(r"https://github\.com/[^/]+/[^/]+/pull/(\d+)", dive.get("prod_release_pr_url") or "")
+        if m:
+            pr = github("GET", f"/repos/{owner}/{repo}/pulls/{m.group(1)}", token=token)
+            if pr.get("draft"):
+                github("POST", "/graphql", {"query": "mutation($id: ID!) { markPullRequestReadyForReview(input: "
+                       "{pullRequestId: $id}) { pullRequest { id } } }", "variables": {"id": pr["node_id"]}}, token=token)
+            github("PUT", f"/repos/{owner}/{repo}/pulls/{m.group(1)}/merge",
+                   {"merge_method": "squash", "sha": pr["head"]["sha"]}, token=token)
+            merged = " The release pull request is merged."
+    except Exception as e:
+        merged = f" The release pull request could not be merged ({e}); the nightly backup records production anyway."
+    text = (f"Deployed to production by {who or 'the approver'} ({run['html_url']}), deploy id {r['id']}."
+            f"{merged}\nIf it must be undone, Roll back redeploys the copy read from production before the deploy.")
+    db.event(dive, "production", "system", text, {"step": "deploy", "ok": True, "run": run["html_url"], "deploy_id": r["id"]})
+    pr_comment(dive, f"### Deployed to production\n\n{text}")
+    prod_pr_comment(dive.get("prod_release_pr_url") or "", f"### Deployed to production\n\n{text}", token)
+    db.update(dive["id"], {"stage": "developer", "pending_action": None, "progress": None, "error": None,
+                           "prod_deployed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                           "prod_deployed_by": who or None})
+
+
+def prod_rollback_step(db: Db, dive: dict, ticket: dict) -> None:
+    """Deploy the copy read from production before the deploy. Components new in the release have no
+    earlier version: they are listed for removal by hand."""
+    token = prod_token()
+    owner, repo = github_repo(dive["prod_repo_url"])
+    base = dive.get("prod_repo_branch") or github("GET", f"/repos/{owner}/{repo}", token=token)["default_branch"]
+    if not dive.get("prod_rollback_branch"):
+        raise RuntimeError("no rollback copy was saved for this release")
+    files, _ = release_files(db, dive)
+    apex = any(f.endswith((".cls", ".trigger")) for f in files)
+    db.update(dive["id"], {"progress": "Production: rolling back to the copy read before the deploy"})
+    run, lines, ok = run_action(db, dive, owner, repo, base, PROD_WORKFLOW,
+                                {"mode": "rollback", "ref": dive["prod_rollback_branch"], "paths": "\n".join(files),
+                                 "apex": "true" if apex else "false"}, token, "Production rollback", PROD_WAIT)
+    r = parse_prod(lines)
+    good = ok and r["status"] == "Succeeded"
+    text = (f"Rollback {'done' if good else 'FAILED'} ({run['html_url']})."
+            + (f"\nNew in the release, remove by hand if needed: {', '.join(r['new'])}" if r["new"] else "")
+            + ("\n" + "\n".join(f"- {x}" for x in (r["problems"] + r["test_failures"])[:60]) if not good else ""))
+    db.event(dive, "production", "system", text[:20000], {"step": "rollback", "ok": good, "run": run["html_url"], "new": r["new"]})
+    pr_comment(dive, f"### Production rollback\n\n{text}")
+    if not good:
+        raise RuntimeError(text[:1500])
+    db.update(dive["id"], {"pending_action": None, "progress": None, "error": None,
+                           "prod_rolled_back_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
 
 
 def deploy_list(files: list[str]) -> str:
@@ -1291,7 +1645,7 @@ def apply_release(db: Db, dive: dict, ticket: dict) -> None:
                   "--expected-version", a["version"], *flags, "--rationale", p.get("note") or "Approved in the cockpit",
                   "--customer", customer_of(ticket.get("account")), "--user", dive["architect_email"])
     db.event(dive, "gate", "system", f"Engine recorded: {out.splitlines()[0] if out else ''}", {"engine": out[:2000]})
-    db.update(dive["id"], {"stage": "developer", "pending_action": None, "progress": None, "error": None})
+    prod_check_step(db, dive, ticket)
 
 
 def summary(db: Db, dive: dict, design: str) -> str:
@@ -1398,6 +1752,12 @@ def handle(db: Db, dive: dict) -> None:
         record_evidence(db, dive, ticket)
     elif action == "apply_release":
         apply_release(db, dive, ticket)
+    elif action == "recheck_prod":
+        prod_check_step(db, dive, ticket)
+    elif action == "deploy_prod":
+        prod_deploy_step(db, dive, ticket)
+    elif action == "rollback_prod":
+        prod_rollback_step(db, dive, ticket)
     else:
         raise RuntimeError(f"unknown action {action}")
 

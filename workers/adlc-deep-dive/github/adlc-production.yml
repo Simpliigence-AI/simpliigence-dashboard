@@ -1,0 +1,194 @@
+name: ADLC production
+
+# ---------------------------------------------------------------------------
+# Production steps for a client support ticket, started by the ADLC deep dive
+# worker from the Concierge cockpit. It logs in with the same JWT secrets the
+# nightly backup of this PRODUCTION repo uses (SF_CONSUMER_KEY,
+# SF_JWT_PRIVATE_KEY, SF_USERNAME, SF_LOGIN_URL). That user must be allowed to
+# deploy metadata.
+#
+#   check     reads the listed components from production now (the rollback
+#             copy, pushed to its own branch), reports what differs from this
+#             repo's last backup (drift), and validates the release branch in
+#             production with tests. Nothing changes in production.
+#   deploy    quick-deploys exactly the validated package.
+#   rollback  deploys the rollback copy back to production.
+#
+# The worker adds this file to the default branch and keeps it up to date.
+# ---------------------------------------------------------------------------
+
+run-name: ADLC production ${{ inputs.mode }} ${{ inputs.dive }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      dive:
+        description: Deep dive reference (set by the worker)
+        required: true
+      mode:
+        description: check, deploy or rollback
+        required: true
+      ref:
+        description: Release branch (check), or rollback branch (rollback)
+        required: false
+        default: ''
+      paths:
+        description: Source paths in the release, one per line
+        required: false
+        default: ''
+      tests:
+        description: Apex test classes to run, comma-separated (empty = by Salesforce's rules)
+        required: false
+        default: ''
+      apex:
+        description: '"true" when the release has Apex'
+        required: false
+        default: 'false'
+      validation:
+        description: Validation id to quick-deploy (deploy)
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: adlc-production
+  cancel-in-progress: false
+
+jobs:
+  run:
+    name: Production ${{ inputs.mode }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.mode == 'deploy' && github.event.repository.default_branch || inputs.ref || github.event.repository.default_branch }}
+          fetch-depth: 0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install Salesforce CLI
+        run: npm install --global @salesforce/cli
+
+      - name: Check the paths
+        if: inputs.mode != 'deploy'
+        env:
+          PATHS: ${{ inputs.paths }}
+        run: |
+          : > paths.txt
+          while IFS= read -r p; do
+            p="$(printf '%s' "$p" | tr -d '\r')"
+            [ -z "$p" ] && continue
+            case "$p" in *..*|/*) echo "refused path: $p"; exit 1 ;; esac
+            printf '%s\n' "$p" >> paths.txt
+          done <<< "$PATHS"
+          [ -s paths.txt ] || { echo "no paths given"; exit 1; }
+
+      - name: Log in to production (JWT)
+        env:
+          SF_JWT_PRIVATE_KEY: ${{ secrets.SF_JWT_PRIVATE_KEY }}
+          SF_CONSUMER_KEY: ${{ secrets.SF_CONSUMER_KEY }}
+          SF_USERNAME: ${{ secrets.SF_USERNAME }}
+          SF_LOGIN_URL: ${{ secrets.SF_LOGIN_URL }}
+        run: |
+          umask 077
+          printf '%s' "$SF_JWT_PRIVATE_KEY" > "$RUNNER_TEMP/server.key"
+          sf org login jwt --client-id "$SF_CONSUMER_KEY" --jwt-key-file "$RUNNER_TEMP/server.key" \
+            --username "$SF_USERNAME" --instance-url "$SF_LOGIN_URL" --alias prod --set-default
+          rm -f "$RUNNER_TEMP/server.key"
+          sf data query --query "SELECT IsSandbox FROM Organization" --json > "$RUNNER_TEMP/org.json"
+          node -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); process.exit(r.result.records[0].IsSandbox === false ? 0 : 1)' "$RUNNER_TEMP/org.json" \
+            || { echo "These secrets log in to a sandbox, not production. Nothing done."; exit 1; }
+
+      - name: Read the listed components from production (rollback copy and drift)
+        if: inputs.mode == 'check'
+        env:
+          DIVE: ${{ inputs.dive }}
+          BASE: ${{ github.event.repository.default_branch }}
+        run: |
+          git config user.name "adlc-production"
+          git config user.email "adlc-production@users.noreply.github.com"
+          git worktree add -q "$RUNNER_TEMP/now" "origin/$BASE"
+          cp paths.txt "$RUNNER_TEMP/now/"
+          cd "$RUNNER_TEMP/now"
+          args=()
+          : > existing.txt
+          while IFS= read -r p; do
+            if [ -e "$p" ]; then args+=(--source-dir "$p"); printf '%s\n' "$p" >> existing.txt
+            else echo "ADLC-PROD new $p"; fi
+          done < paths.txt
+          if [ ${#args[@]} -gt 0 ]; then
+            sf project retrieve start "${args[@]}" --target-org prod --wait 30 --ignore-conflicts --json > "$RUNNER_TEMP/retrieve.json" || true
+            node -e '
+              const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+              const res = r.result || {};
+              if (!res.files && r.message) console.log("ADLC-PROD problem retrieve: " + r.message);
+              for (const f of (res.files || [])) if (f.state === "Failed" || f.error) console.log(`ADLC-PROD problem retrieve ${f.fullName}: ${f.error || f.state}`);
+            ' "$RUNNER_TEMP/retrieve.json"
+          fi
+          git add -A -- $(cat existing.txt) 2>/dev/null || true
+          git diff --cached --name-only | while IFS= read -r f; do echo "ADLC-PROD drift $f"; done
+          git diff --cached --stat | tail -n 1 | sed 's/^/ADLC-PROD drift-stat /'
+          git checkout -q -b "adlc/rollback-$DIVE"
+          git commit -q --allow-empty -m "ADLC rollback copy for $DIVE: production as read before the deploy"
+          git push -q origin "HEAD:refs/heads/adlc/rollback-$DIVE"
+          echo "ADLC-PROD rollback adlc/rollback-$DIVE $(git rev-parse HEAD)"
+
+      - name: Validate in production (nothing changes)
+        if: inputs.mode == 'check'
+        env:
+          TESTS: ${{ inputs.tests }}
+          APEX: ${{ inputs.apex }}
+        run: |
+          args=()
+          while IFS= read -r p; do args+=(--source-dir "$p"); done < paths.txt
+          if [ -n "$TESTS" ]; then
+            IFS=',' read -ra t <<< "$TESTS"
+            args+=(--test-level RunSpecifiedTests); for x in "${t[@]}"; do args+=(--tests "$x"); done
+          elif [ "$APEX" = "true" ]; then
+            args+=(--test-level RunLocalTests)
+          fi
+          set +e
+          sf project deploy validate "${args[@]}" --target-org prod --wait 80 --json > result.json
+          code=$?
+          set -e
+          node "$GITHUB_WORKSPACE/.github/adlc-report.js" result.json validate || true
+          exit $code
+
+      - name: Quick deploy the validated package
+        if: inputs.mode == 'deploy'
+        env:
+          VALIDATION: ${{ inputs.validation }}
+        run: |
+          [ -n "$VALIDATION" ] || { echo "no validation id"; exit 1; }
+          set +e
+          sf project deploy quick --job-id "$VALIDATION" --target-org prod --wait 80 --json > result.json
+          code=$?
+          set -e
+          node "$GITHUB_WORKSPACE/.github/adlc-report.js" result.json deploy || true
+          exit $code
+
+      - name: Deploy the rollback copy
+        if: inputs.mode == 'rollback'
+        env:
+          APEX: ${{ inputs.apex }}
+        run: |
+          args=()
+          : > missing.txt
+          while IFS= read -r p; do
+            if [ -e "$p" ]; then args+=(--source-dir "$p"); else echo "ADLC-PROD new $p"; fi
+          done < paths.txt
+          [ ${#args[@]} -gt 0 ] || { echo "ADLC-PROD problem nothing in the rollback copy to deploy"; exit 1; }
+          [ "$APEX" = "true" ] && args+=(--test-level RunLocalTests)
+          set +e
+          sf project deploy start "${args[@]}" --target-org prod --wait 80 --json > result.json
+          code=$?
+          set -e
+          node "$GITHUB_WORKSPACE/.github/adlc-report.js" result.json rollback || true
+          exit $code

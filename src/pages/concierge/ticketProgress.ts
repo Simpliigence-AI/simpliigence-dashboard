@@ -157,8 +157,8 @@ export function useTicketProgress(ticketId: string): TicketProgress {
   return p;
 }
 
-const AFTER_ANALYZE = ['architect_gate', 'drift_blocked', 'build', 'fix_review', 'sandbox_deploy', 'testing', 'release_review', 'developer'];
-const AFTER_REVIEW = ['drift_blocked', 'build', 'fix_review', 'sandbox_deploy', 'testing', 'release_review', 'developer'];
+const AFTER_ANALYZE = ['architect_gate', 'drift_blocked', 'build', 'fix_review', 'sandbox_deploy', 'testing', 'release_review', 'prod_check', 'prod_approval', 'prod_deploy', 'developer'];
+const AFTER_REVIEW = ['drift_blocked', 'build', 'fix_review', 'sandbox_deploy', 'testing', 'release_review', 'prod_check', 'prod_approval', 'prod_deploy', 'developer'];
 
 function doneMap(p: TicketProgress, ticketStatus: string, kind: GuideKind): Partial<Record<StageKey, boolean>> {
   const close = isTicketClosed(ticketStatus);
@@ -247,7 +247,7 @@ export function nextStep(p: TicketProgress, ticketStatus: string, kind: GuideKin
 }
 
 
-const WORKER_STAGES = ['code_check', 'readiness', 'scope', 'analysis', 'build', 'sandbox_deploy'];
+const WORKER_STAGES = ['code_check', 'readiness', 'scope', 'analysis', 'build', 'sandbox_deploy', 'prod_check', 'prod_deploy'];
 
 /** Next step on a client ticket: the support flow in the Deep Dive from code panel. */
 function nextClientStep(p: TicketProgress, ticketStatus: string): NextStep | null {
@@ -259,7 +259,7 @@ function nextClientStep(p: TicketProgress, ticketStatus: string): NextStep | nul
   const stage = d.stage;
   const where: StageKey = ['architect_gate'].includes(stage) ? 'review'
     : ['drift_blocked', 'build', 'fix_review', 'sandbox_deploy'].includes(stage) ? 'fix'
-    : ['testing', 'release_review'].includes(stage) ? 'release'
+    : ['testing', 'release_review', 'prod_check', 'prod_approval', 'prod_deploy'].includes(stage) ? 'release'
     : stage === 'developer' ? 'close' : 'analyze';
 
   if (d.error && !d.pendingAction) return { stage: where, title: 'The last AI step failed', detail: 'The error is shown on the panel. Fix the cause (a repo setting or a missing token, for example), then retry the step.', button: 'Retry', section: sec };
@@ -267,6 +267,9 @@ function nextClientStep(p: TicketProgress, ticketStatus: string): NextStep | nul
     const what = stage === 'build' || d.pendingAction === 'build_fix' ? 'The AI is building the fix on a sandbox branch and reviewing it'
       : stage === 'sandbox_deploy' || d.pendingAction === 'apply_fix_review' ? 'The fix is being deployed to the sandbox org'
       : stage === 'testing' || d.pendingAction === 'record_tests' ? 'The AI is updating the test plan'
+      : stage === 'prod_check' || d.pendingAction === 'recheck_prod' ? 'Production check: reading production, checking drift, validating with tests'
+      : stage === 'prod_deploy' || d.pendingAction === 'deploy_prod' ? 'Deploying to production'
+      : d.pendingAction === 'rollback_prod' ? 'Rolling production back'
       : stage === 'release_review' ? 'The AI is updating the release package'
       : 'The AI is analysing the ticket against the repos';
     return { stage: where, title: what, detail: 'Each step takes a few minutes. This page updates by itself.', button: 'Wait — nothing to press', section: sec };
@@ -281,6 +284,7 @@ function nextClientStep(p: TicketProgress, ticketStatus: string): NextStep | nul
     case 'release_review':
       if (d.releaseBlocked !== false) return { stage: 'release', title: 'Record the release evidence', detail: 'Add the check-only deploy, Apex test and coverage results from your pipeline. The release can be approved once nothing is missing.', button: 'Record evidence', section: sec };
       return { stage: 'release', title: 'Approve the release', detail: 'The release package lists the components to deploy from sandbox to production, with the evidence for this exact commit. Approve it, or send it back.', button: 'Approve this release', section: sec };
+    case 'prod_approval': return { stage: 'release', title: 'Approve the production deploy', detail: 'The release is validated in production with its tests, and production was checked for drift. Anyone with access to the ticket can approve; with drift, say why the change is approved for production.', button: 'Approve and deploy', section: sec };
     case 'developer':
       if (d.releaseDigest && d.releaseBlocked === false) return { stage: 'close', title: 'Deploy to production, then resolve', detail: 'The release is approved. Deploy the components in the release package from sandbox to production, then write a short resolution for the client.', button: 'Resolve ticket', section: 'resolve' };
       return { stage: 'close', title: 'Resolve the ticket', detail: 'Write a short resolution and resolve the ticket.', button: 'Resolve ticket', section: 'resolve' };

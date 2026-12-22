@@ -20,6 +20,8 @@ export function PushToAdoDrawer({ planId, team, areaPath, storyIds, onClose, onM
   const [pushing, setPushing] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
   const [addEpics, setAddEpics] = useState(true);
+  // Bumped after the board is saved: picking the same board again leaves areaPath unchanged.
+  const [checkNo, setCheckNo] = useState(0);
   const [changing, setChanging] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [picked, setPicked] = useState<Record<string, boolean>>({});
@@ -30,7 +32,7 @@ export function PushToAdoDrawer({ planId, team, areaPath, storyIds, onClose, onM
       .then((r) => { if (live) { setPreview(r); setPicked(Object.fromEntries(r.stories.map((s) => [s.id, !s.matches.length]))); } })
       .catch((e) => { if (live) setError((e as Error).message); });
     return () => { live = false; };
-  }, [planId, areaPath, storyIds]);
+  }, [planId, areaPath, storyIds, checkNo]);
 
   const all = preview?.stories ?? [];
   const chosen = all.filter((s) => picked[s.id]);
@@ -74,7 +76,7 @@ export function PushToAdoDrawer({ planId, team, areaPath, storyIds, onClose, onM
             {areaPath ? <>Currently <b className="text-ink">{areaPath}</b>. Stories already pushed stay where they are.</> : `This project has no board yet. Pick the one for its ${count(storyIds.length)}; the Cockpit remembers it for this project. Your stories are saved, so you can close this and come back.`}
           </p>
           <LinkEditor planId={planId} team={team} area={areaPath} onCancel={areaPath ? () => setChanging(false) : onClose}
-            onSaved={async () => { setPreview(null); setError(null); await onMapped(); setChanging(false); }} />
+            onSaved={async () => { setPreview(null); setError(null); setFailed(null); await onMapped(); setCheckNo((n) => n + 1); setChanging(false); }} />
         </div>
       </Drawer>
     );

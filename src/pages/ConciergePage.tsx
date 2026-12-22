@@ -37,6 +37,7 @@ import { TicketsBoard } from './concierge/TicketsBoard';
 import { ConciergeNav } from './concierge/ConciergeNav';
 import { AccountsTable } from './concierge/AccountsTable';
 import { AccountConsent } from './concierge/AccountConsent';
+import { AccountProdLogin } from './concierge/AccountProdLogin';
 import { useAuthStore } from '../store/useAuthStore';
 import type {
   ConciergeAccount,
@@ -599,6 +600,7 @@ function AccountDrawer({
               </div>
             </div>
             <AccountConsent key={account.id} accountId={account.id} accountName={account.name} />
+            <AccountProdLogin key={`prod-${account.id}`} accountName={account.name} hasProdRepo={!!account.prodRepoUrl?.trim()} />
           </section>
         )}
 

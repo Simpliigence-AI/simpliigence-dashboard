@@ -31,6 +31,7 @@ Environment
 """
 
 import base64
+import io
 import json
 import os
 import re
@@ -145,6 +146,21 @@ class Db:
         return self._call("GET", "/rest/v1/ticket_messages?select=direction,from_name,from_email,body_text,received_at"
                           f"&ticket_id=eq.{urllib.parse.quote(ticket_id)}&direction=in.(inbound,outbound)"
                           "&order=received_at")
+
+    def prod_login(self, account: str) -> dict | None:
+        """The account's saved production login (service role only). Used for production steps only."""
+        return self._call("POST", "/rest/v1/rpc/prod_login_get", {"p_account_name": account}) or None
+
+    def upload(self, path: str, data: bytes, content_type: str = "application/zip") -> None:
+        req = urllib.request.Request(
+            f"{self.url}/storage/v1/object/ticket-attachments/{urllib.parse.quote(path)}", method="POST", data=data,
+            headers={"apikey": self.key, "Authorization": f"Bearer {self.key}", "Content-Type": content_type,
+                     "x-upsert": "true"})
+        with urllib.request.urlopen(req, timeout=300) as r:
+            r.read()
+
+    def download(self, path: str) -> bytes:
+        return self._call("GET", f"/storage/v1/object/ticket-attachments/{urllib.parse.quote(path)}", raw=True)
 
     def add_requests(self, rows: list[dict]) -> None:
         self._call("POST", "/rest/v1/ticket_ai_requests", rows, {"Prefer": "return=minimal"})
@@ -1120,10 +1136,13 @@ def prod_check_step(db: Db, dive: dict, ticket: dict) -> None:
     """After the release approval: put the release on a branch of the production repo, read the listed
     components from production (rollback copy), check for drift, and validate in production with tests.
     Nothing changes in production. Then anyone with access to the ticket can approve the deploy."""
+    if not dive.get("prod_repo_url") and db.prod_login(ticket.get("account") or ""):
+        return prod_check_login(db, dive, ticket)
     if not dive.get("prod_repo_url"):
         db.event(dive, "production", "system",
-                 "This account has no production repo, so the production deploy is done by hand for now: deploy "
-                 "the components in the release package, then resolve the ticket.", {"manual": True})
+                 "This account has no production repo and no saved production login, so the production deploy is done "
+                 "by hand: deploy the components in the release package, then resolve the ticket. (Add the production "
+                 "login on the account page to have it checked and deployed from here.)", {"manual": True})
         db.update(dive["id"], {"stage": "developer", "pending_action": None, "progress": None, "error": None})
         return
     token = prod_token()
@@ -1242,6 +1261,24 @@ def prod_deploy_step(db: Db, dive: dict, ticket: dict) -> None:
     p = dive.get("action_payload") or {}
     if not dive.get("prod_validation_ok") or not dive.get("prod_validation_id"):
         raise RuntimeError("there is no passed validation to deploy: run the production check again")
+    if (dive.get("prod_rollback_branch") or "").startswith("storage:"):
+        who = (p.get("by") or "").lower()
+        db.update(dive["id"], {"stage": "prod_deploy", "progress": "Production: deploying the validated package"})
+        r = prod_deploy_login(db, dive, ticket)
+        if r["status"] != "Succeeded":
+            text = "Production deploy failed. Salesforce left production as it was.\n\n" + \
+                   "\n".join(f"- {x}" for x in (r["problems"] + r["test_failures"])[:60])
+            db.event(dive, "production", "system", text[:20000], {"step": "deploy", "ok": False, "login": "saved"})
+            db.update(dive["id"], {"stage": "prod_approval"})
+            raise RuntimeError(text[:1500] + "\nRetry, run the production check again, or send the fix back.")
+        text = (f"Deployed to production by {who or 'the approver'} with the saved login, deploy id {r['id']}.\n"
+                "If it must be undone, Roll back redeploys the copy read from production before the deploy.")
+        db.event(dive, "production", "system", text, {"step": "deploy", "ok": True, "login": "saved", "deploy_id": r["id"]})
+        pr_comment(dive, f"### Deployed to production\n\n{text}")
+        db.update(dive["id"], {"stage": "developer", "pending_action": None, "progress": None, "error": None,
+                               "prod_deployed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                               "prod_deployed_by": who or None})
+        return
     token = prod_token()
     owner, repo = github_repo(dive["prod_repo_url"])
     base = dive.get("prod_repo_branch") or github("GET", f"/repos/{owner}/{repo}", token=token)["default_branch"]
@@ -1284,6 +1321,20 @@ def prod_deploy_step(db: Db, dive: dict, ticket: dict) -> None:
 def prod_rollback_step(db: Db, dive: dict, ticket: dict) -> None:
     """Deploy the copy read from production before the deploy. Components new in the release have no
     earlier version: they are listed for removal by hand."""
+    if (dive.get("prod_rollback_branch") or "").startswith("storage:"):
+        db.update(dive["id"], {"progress": "Production: rolling back to the copy read before the deploy"})
+        r, new = prod_rollback_login(db, dive, ticket)
+        good = r["status"] == "Succeeded"
+        text = (f"Rollback {'done' if good else 'FAILED'} with the saved login."
+                + (f"\nNew in the release, remove by hand if needed: {', '.join(new)}" if new else "")
+                + ("\n" + "\n".join(f"- {x}" for x in (r["problems"] + r["test_failures"])[:60]) if not good else ""))
+        db.event(dive, "production", "system", text[:20000], {"step": "rollback", "ok": good, "login": "saved", "new": new})
+        pr_comment(dive, f"### Production rollback\n\n{text}")
+        if not good:
+            raise RuntimeError(text[:1500])
+        db.update(dive["id"], {"pending_action": None, "progress": None, "error": None,
+                               "prod_rolled_back_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+        return
     token = prod_token()
     owner, repo = github_repo(dive["prod_repo_url"])
     base = dive.get("prod_repo_branch") or github("GET", f"/repos/{owner}/{repo}", token=token)["default_branch"]
@@ -1306,6 +1357,273 @@ def prod_rollback_step(db: Db, dive: dict, ticket: dict) -> None:
         raise RuntimeError(text[:1500])
     db.update(dive["id"], {"pending_action": None, "progress": None, "error": None,
                            "prod_rolled_back_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+
+
+# --- production with a saved login (accounts with no production repo) ---------------------------
+
+SF_PROJECT = {"packageDirectories": [{"path": "force-app", "default": True}], "sourceApiVersion": "62.0"}
+
+
+def xml_esc(v: str) -> str:
+    return v.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+
+class SfProd:
+    """A Salesforce CLI session on the client's production org, from the account's saved production
+    login, in a throwaway home folder that is deleted afterwards (nothing of the login stays on disk)."""
+
+    def __init__(self, db: Db, account: str):
+        login = db.prod_login(account)
+        if not login:
+            raise RuntimeError(f"no production login is saved for {account}: add it on the account page")
+        self.login = login
+        self.home = Path(tempfile.mkdtemp(prefix="sfprod-"))
+
+    def __enter__(self) -> "SfProd":
+        try:
+            self._login()
+            org = self.run(["data", "query", "--query", "SELECT IsSandbox, Name FROM Organization"])
+            rec = ((org.get("result") or {}).get("records") or [{}])[0]
+            if rec.get("IsSandbox") is not False:
+                raise RuntimeError("the saved production login logs in to a sandbox, not production: nothing done")
+            self.org_name = rec.get("Name") or ""
+        except Exception:
+            self.close()
+            raise
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def close(self) -> None:
+        shutil.rmtree(self.home, ignore_errors=True)
+
+    def _env(self, extra: dict | None = None) -> dict:
+        return {**os.environ, "HOME": str(self.home), "SF_DISABLE_TELEMETRY": "true", "SF_AUTOUPDATE_DISABLE": "true",
+                "SF_USE_GENERIC_UNIX_KEYCHAIN": "true", **(extra or {})}
+
+    def _login(self) -> None:
+        l, secret = self.login, self.login.get("secret") or {}
+        if l.get("auth") == "jwt":
+            key = self.home / "server.key"
+            key.write_text(secret.get("private_key") or "")
+            key.chmod(0o600)
+            done = subprocess.run(["sf", "org", "login", "jwt", "--client-id", secret.get("client_id") or "",
+                                   "--jwt-key-file", str(key), "--username", l["username"], "--instance-url",
+                                   l["login_url"], "--alias", "prod", "--json"],
+                                  capture_output=True, text=True, env=self._env())
+            key.unlink(missing_ok=True)
+            if done.returncode != 0:
+                raise RuntimeError(f"production login (JWT) failed: {self._message(done.stdout or done.stderr)}")
+            return
+        body = (f'<?xml version="1.0" encoding="utf-8"?><env:Envelope xmlns:env="http://schemas.xmlsoap.org/soap/envelope/">'
+                f'<env:Body><n1:login xmlns:n1="urn:partner.soap.sforce.com"><n1:username>{xml_esc(l["username"])}</n1:username>'
+                f'<n1:password>{xml_esc((secret.get("password") or "") + (secret.get("token") or ""))}</n1:password>'
+                f'</n1:login></env:Body></env:Envelope>')
+        req = urllib.request.Request(f"{l['login_url'].rstrip('/')}/services/Soap/u/62.0", method="POST", data=body.encode(),
+                                     headers={"Content-Type": "text/xml; charset=UTF-8", "SOAPAction": "login"})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                xml = r.read().decode()
+        except urllib.error.HTTPError as e:
+            xml = e.read().decode(errors="replace")
+        fault = re.search(r"<faultstring>(.*?)</faultstring>", xml, re.S)
+        sid = re.search(r"<sessionId>(.*?)</sessionId>", xml)
+        server = re.search(r"<serverUrl>(.*?)</serverUrl>", xml)
+        if fault or not sid or not server:
+            raise RuntimeError(f"production login failed: {fault.group(1) if fault else 'no session'}")
+        inst = re.match(r"https://[^/]+", server.group(1)).group(0)
+        done = subprocess.run(["sf", "org", "login", "access-token", "--instance-url", inst, "--alias", "prod",
+                               "--no-prompt", "--json"], capture_output=True, text=True,
+                              env=self._env({"SF_ACCESS_TOKEN": sid.group(1)}))
+        if done.returncode != 0:
+            raise RuntimeError(f"production login failed: {self._message(done.stdout or done.stderr)}")
+
+    @staticmethod
+    def _message(out: str) -> str:
+        try:
+            return json.loads(out).get("message") or out[-300:]
+        except ValueError:
+            return out[-300:]
+
+    def run(self, args: list[str], cwd: Path | None = None, check: bool = True) -> dict:
+        done = subprocess.run(["sf", *args, "--target-org", "prod", "--json"], capture_output=True, text=True,
+                              cwd=cwd, env=self._env())
+        try:
+            out = json.loads(done.stdout or "{}")
+        except ValueError:
+            out = {"status": done.returncode, "message": (done.stdout + done.stderr)[-500:]}
+        if check and done.returncode != 0 and not out.get("result"):
+            raise RuntimeError(f"sf {' '.join(args[:3])}: {out.get('message') or done.stderr[-300:]}")
+        return out
+
+
+def sf_result(out: dict) -> dict:
+    """A Salesforce CLI deploy result, in the same shape as the production repo Action's report."""
+    res = out.get("result") or {}
+    d = res.get("details") or {}
+    fails = d.get("componentFailures") or []
+    fails = fails if isinstance(fails, list) else [fails]
+    tr = d.get("runTestResult") or {}
+    tfails = tr.get("failures") or []
+    tfails = tfails if isinstance(tfails, list) else [tfails]
+    cov = tr.get("codeCoverage") or []
+    cov = cov if isinstance(cov, list) else [cov]
+    coverage = []
+    for c in cov:
+        total, miss = int(c.get("numLocations") or 0), int(c.get("numLocationsNotCovered") or 0)
+        if total:
+            coverage.append(f"{c.get('name')} {round((total - miss) / total * 100)}%")
+    problems = []
+    for f in fails:
+        line = f" (line {f.get('lineNumber')})" if f.get("lineNumber") else ""
+        problems.append(f"{f.get('fileName') or f.get('fullName')}{line}: {f.get('problem')}")
+    if not res.get("status") and out.get("message"):
+        problems.append(out["message"])
+    return {"status": res.get("status"), "id": res.get("id"), "problems": problems,
+            "test_failures": [f"{t.get('name')}.{t.get('methodName')}: {t.get('message')}" for t in tfails],
+            "coverage": coverage, "tests_run": int(tr["numTestsRun"]) if tr.get("numTestsRun") is not None else None,
+            "tests_failed": int(tr.get("numFailures") or 0) if tr.get("numTestsRun") is not None else None}
+
+
+def checkout(owner: str, repo: str, sha: str, into: Path) -> Path:
+    """One commit of the sandbox repo, into a folder."""
+    token = push_token()
+    if into.exists():
+        shutil.rmtree(into)
+    into.mkdir(parents=True)
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    for cmd in (["git", "init", "-q"], ["git", "remote", "add", "origin", f"https://x-access-token:{token}@github.com/{owner}/{repo}.git"],
+                ["git", "fetch", "-q", "--depth", "1", "origin", sha], ["git", "checkout", "-q", "FETCH_HEAD"]):
+        done = subprocess.run(cmd, cwd=into, capture_output=True, text=True, env=env)
+        if done.returncode != 0:
+            raise RuntimeError(f"could not fetch {owner}/{repo} at {sha[:10]}: {done.stderr.replace(token, '***')[-300:]}")
+    if not (into / "sfdx-project.json").exists():
+        (into / "sfdx-project.json").write_text(json.dumps(SF_PROJECT))
+    return into
+
+
+def prod_check_login(db: Db, dive: dict, ticket: dict) -> None:
+    """The production check with the account's saved login: read the listed components from production
+    (drift against what the fix was built on, and the rollback copy kept as a private file on the
+    ticket), then validate the release in production with tests. Nothing changes in production."""
+    files, removed = release_files(db, dive)
+    s_owner, s_repo, s_number = pr_parts(dive)
+    spr = github("GET", f"/repos/{s_owner}/{s_repo}/pulls/{s_number}")
+    if not spr.get("merged") or not spr.get("merge_commit_sha"):
+        raise RuntimeError(f"the sandbox pull request is not merged yet: {spr.get('html_url')}")
+    merged = spr["merge_commit_sha"]
+    before_sha = github("GET", f"/repos/{s_owner}/{s_repo}/commits/{merged}")["parents"][0]["sha"]
+    work = CODE_DIR / dive["id"] / "prod"
+    db.update(dive["id"], {"stage": "prod_check", "progress": "Production: logging in with the saved production login"})
+    after = checkout(s_owner, s_repo, merged, work / "after")
+    before = checkout(s_owner, s_repo, before_sha, work / "before")
+    existing = [f for f in files if (before / f).exists()]
+    new = [f for f in files if not (before / f).exists()]
+    classes = [Path(f).stem for f in files if f.endswith(".cls")]
+    tests = [c for c in classes if re.search(r"test", c, re.I)]
+    apex = any(f.endswith((".cls", ".trigger")) for f in files)
+    with SfProd(db, ticket.get("account") or "") as sf:
+        db.update(dive["id"], {"progress": f"Production ({sf.org_name}): reading the listed components"})
+        drift, got = [], set()
+        if existing:
+            args = ["project", "retrieve", "start", "--ignore-conflicts", "--wait", "30"]
+            for f in existing:
+                args += ["--source-dir", f]
+            out = sf.run(args, cwd=before, check=False)
+            if not out.get("result"):
+                raise RuntimeError(f"could not read the listed components from production: {out.get('message')}")
+            for f in ((out.get("result") or {}).get("files") or []):
+                if f.get("state") not in ("Failed",) and f.get("filePath"):
+                    got.add(os.path.relpath(f["filePath"], before) if os.path.isabs(f["filePath"]) else f["filePath"])
+            changed = set(git(before, "-c", "core.quotepath=off", "diff", "--name-only", "--", *existing).splitlines())
+            for f in existing:
+                if f in changed:
+                    drift.append({"path": f, "why": "differs"})
+                elif not any(g == f or g.startswith(f.rsplit("/", 1)[0] + "/" + Path(f).name.split(".")[0]) for g in got):
+                    drift.append({"path": f, "why": "not in production"})
+        # The rollback copy: the production version of each listed component, as read just now.
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            z.write(before / "sfdx-project.json", "sfdx-project.json")
+            for f in existing:
+                if not any(d["path"] == f and d["why"] == "not in production" for d in drift):
+                    z.write(before / f, f)
+        tag = f"{dive['id'][:8]}-{int(time.time())}"
+        copy_path = f"{ticket['id']}/adlc-rollback-{tag}.zip"
+        db.upload(copy_path, buf.getvalue())
+        db.update(dive["id"], {"progress": f"Production ({sf.org_name}): validating with tests (nothing changes)"})
+        args = ["project", "deploy", "validate", "--wait", "80"]
+        for f in files:
+            args += ["--source-dir", f]
+        if tests:
+            args += ["--test-level", "RunSpecifiedTests"] + [x for t in tests for x in ("--tests", t)]
+        elif apex:
+            args += ["--test-level", "RunLocalTests"]
+        r = sf_result(sf.run(args, cwd=after, check=False))
+        org = sf.org_name
+    shutil.rmtree(work, ignore_errors=True)
+    valid = r["status"] == "Succeeded" and bool(r["id"])
+    new_all = new + [d["path"] for d in drift if d["why"] == "not in production"]
+    body = [f"Production check on {org} with the saved login: validation {'passed' if valid else 'FAILED'}"
+            + (f", tests {r['tests_run'] - (r['tests_failed'] or 0)}/{r['tests_run']} passed" if r["tests_run"] is not None else "")]
+    body.append("Drift: none" if not drift else "Drift (production differs from what the fix was built on):\n"
+                + "\n".join(f"- {d['path']}: {d['why']}" for d in drift))
+    if new_all:
+        body.append("New in production with this release (a rollback cannot restore them): " + ", ".join(new_all))
+    if removed:
+        body.append("Deleted by the fix (not deployed; remove by hand in production): " + ", ".join(removed))
+    if r["problems"] or r["test_failures"]:
+        body.append("Problems:\n" + "\n".join(f"- {p}" for p in (r["problems"] + r["test_failures"])[:60]))
+    if r["coverage"]:
+        body.append("Coverage: " + ", ".join(r["coverage"]))
+    text = "\n\n".join(body)
+    db.event(dive, "production", "system", text[:20000], {
+        "step": "check", "ok": valid, "login": "saved", "validation_id": r["id"] if valid else None, "drift": drift,
+        "new": new_all, "removed": removed, "tests_run": r["tests_run"], "tests_failed": r["tests_failed"],
+        "coverage": r["coverage"], "problems": r["problems"], "test_failures": r["test_failures"],
+        "rollback": {"file": copy_path}})
+    pr_comment(dive, f"### Production check\n\n{text[:20000]}")
+    db.update(dive["id"], {
+        "stage": "prod_approval", "pending_action": None, "progress": None, "error": None,
+        "prod_validation_id": r["id"] if valid else None, "prod_validation_ok": valid, "prod_drift": drift,
+        "prod_rollback_branch": f"storage:{copy_path}",
+        "prod_checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+
+
+def prod_deploy_login(db: Db, dive: dict, ticket: dict) -> dict:
+    proj = Path(tempfile.mkdtemp(prefix="sfproj-"))
+    (proj / "sfdx-project.json").write_text(json.dumps(SF_PROJECT))
+    try:
+        with SfProd(db, ticket.get("account") or "") as sf:
+            return sf_result(sf.run(["project", "deploy", "quick", "--job-id", dive["prod_validation_id"], "--wait", "80"],
+                                    cwd=proj, check=False))
+    finally:
+        shutil.rmtree(proj, ignore_errors=True)
+
+
+def prod_rollback_login(db: Db, dive: dict, ticket: dict) -> tuple[dict, list[str]]:
+    copy = (dive.get("prod_rollback_branch") or "").removeprefix("storage:")
+    proj = Path(tempfile.mkdtemp(prefix="sfroll-"))
+    try:
+        with zipfile.ZipFile(io.BytesIO(db.download(copy))) as z:
+            for n in z.namelist():
+                if n.startswith("/") or ".." in n:
+                    raise RuntimeError(f"unexpected path in the rollback copy: {n}")
+            z.extractall(proj)
+        files, _ = release_files(db, dive)
+        present = [f for f in files if (proj / f).exists()]
+        if not present:
+            raise RuntimeError("the rollback copy holds none of the released components (they are all new)")
+        args = ["project", "deploy", "start", "--wait", "80"]
+        for f in present:
+            args += ["--source-dir", f]
+        if any(f.endswith((".cls", ".trigger")) for f in present):
+            args += ["--test-level", "RunLocalTests"]
+        with SfProd(db, ticket.get("account") or "") as sf:
+            return sf_result(sf.run(args, cwd=proj, check=False)), [f for f in files if f not in present]
+    finally:
+        shutil.rmtree(proj, ignore_errors=True)
 
 
 def deploy_list(files: list[str]) -> str:

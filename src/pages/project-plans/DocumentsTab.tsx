@@ -3,13 +3,13 @@
  * recordings. Files live in the private 'delivery-documents' bucket and open
  * through a short-lived signed link. A linked SharePoint folder lists its files
  * here too (source 'sharepoint', opened in SharePoint). Every document's text
- * is pulled out for the AI (migration 037). Frozen SOW PDFs are what the
- * scope classifier reads.
+ * is pulled out for the AI (migration 037). Frozen SOW PDFs and
+ * the scope list are the signed scope.
  */
 import { useMemo, useRef, useState } from 'react';
 import { FileText, FileSpreadsheet, FileImage, FileVideo, Presentation, Link2, Download, Trash2, Upload, Loader2, Lock, Search, Sparkles, MessageSquare, Copy, FolderSync } from 'lucide-react';
+import { ScopeCard } from './ScopeCard';
 import { DocDrawer, GenerateDialog, CopyDocsDialog } from './DocTools';
-import { SharePointPanel } from './SharePointPanel';
 import { Card, Button, EmptyState } from '../../components/ui';
 import { useDeliveryStore } from '../../store/useDeliveryStore';
 import { alertError, toast } from '../../lib/planToast';
@@ -42,7 +42,8 @@ function DocIcon({ d }: { d: DeliveryDocument }) {
   return <FileText size={16} className={cls} />;
 }
 
-export function DocumentsTab({ projectId, canEdit }: { projectId: string; canEdit: boolean }) {
+export function DocumentsTab({ projectId, canEdit, onOpenAdmin }: { projectId: string; canEdit: boolean; onOpenAdmin: () => void }) {
+  const project = useDeliveryStore((s) => s.projects.find((p) => p.id === projectId));
   const all = useDeliveryStore((s) => s.documents);
   const docs = useMemo(() => all.filter((d) => d.projectId === projectId), [all, projectId]);
   const [type, setType] = useState('all');
@@ -67,7 +68,20 @@ export function DocumentsTab({ projectId, canEdit }: { projectId: string; canEdi
 
   return (
     <div className="space-y-4">
-      <SharePointPanel projectId={projectId} canEdit={canEdit} />
+      {(project?.spFolderUrl || canEdit) && (
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-muted">
+          <FolderSync size={14} className="text-primary shrink-0" />
+          {project?.spFolderUrl ? (
+            <>
+              <span>SharePoint folder</span>
+              <a href={project.spFolderUrl} target="_blank" rel="noreferrer" className="font-semibold text-ink hover:text-primary hover:underline">{project.spFolderName ?? 'Open'}</a>
+            </>
+          ) : <span>No SharePoint folder linked yet.</span>}
+          <button type="button" onClick={onOpenAdmin} className="font-semibold text-primary hover:underline">{project?.spFolderUrl ? 'Manage in Admin' : 'Link it in Admin'}</button>
+          {project?.spSyncError && <span className="text-rose">{project.spSyncError}</span>}
+        </div>
+      )}
+      {project && <ScopeCard project={project} canEdit={canEdit} />}
       {canEdit && <AddDocuments projectId={projectId} />}
       {canEdit && (
         <div className="flex flex-wrap gap-2">
@@ -88,7 +102,7 @@ export function DocumentsTab({ projectId, canEdit }: { projectId: string; canEdi
 
       <Card flush>
         {docs.length === 0 ? (
-          <EmptyState icon={<FileText size={32} />} title="No documents yet" description="Link the project’s SharePoint folder above, or upload the signed SOW, requirements, designs and status reports, so the whole team — and the AI — works from the same files." />
+          <EmptyState icon={<FileText size={32} />} title="No documents yet" description="Link the project’s SharePoint folder on the Admin tab, or upload the signed SOW, requirements, designs and status reports, so the whole team — and the AI — works from the same files." />
         ) : (
           <>
             <div className="flex flex-wrap items-center gap-2 px-5 py-3 border-b border-line/60">
@@ -137,7 +151,7 @@ export function DocumentsTab({ projectId, canEdit }: { projectId: string; canEdi
           </>
         )}
       </Card>
-      <p className="text-xs text-muted">Mark the signed SOW <strong>Frozen</strong> (as a PDF) — the scope check on the Requests tab reads it when judging client requests. <Sparkles size={11} className="inline text-primary/70" /> marks files the AI reads when it generates documents.</p>
+      <p className="text-xs text-muted">Mark the signed SOW <strong>Frozen</strong> (as a PDF) so it counts as the signed scope. <Sparkles size={11} className="inline text-primary/70" /> marks files the AI reads when it generates documents.</p>
     </div>
   );
 }

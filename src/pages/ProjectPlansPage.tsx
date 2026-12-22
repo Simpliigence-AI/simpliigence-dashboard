@@ -236,10 +236,9 @@ function Portfolio({ projects, summaries, accounts, partner = false }: { project
     ['High / critical issues', String(sum('criticalIssues')), `${sum('openIssues')} open in total`, sum('criticalIssues') > 0],
     ['Suggested issues', String(sum('suggested')), 'From email, Teams, Slack, status reports'],
     ['Check-ins this week', `${done}/${active.length}`, overdue ? `${overdue} overdue` : 'Due Fridays', overdue > 0],
-    ['CRs awaiting sign-off', String(sum('pendingCrs'))],
   ];
   return (
-    <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
+    <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-5 gap-3">
       {tiles.map(([label, value, sub, bad]) => (
         <div key={label} className="rounded-xl border border-line/70 bg-surface px-4 py-3">
           <div className="text-[11px] font-semibold uppercase tracking-wide text-muted">{label}</div>

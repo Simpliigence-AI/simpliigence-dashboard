@@ -1,5 +1,6 @@
 /**
- * Admin — who the PM and BA are on this project, and each one's connections.
+ * Admin — who the PM and BA are on this project, each one's connections, and
+ * the project's SharePoint folder (its files list under Documents).
  *
  * A person connects their own Outlook and their own notetaker; nobody can do
  * it for them. Connections belong to the person, so connecting once covers
@@ -18,6 +19,7 @@ import {
   type ProjectMember, type MemberRole, type Connection, type NotetakerProvider,
 } from '../../lib/projectAdmin';
 import type { DeliveryProject } from '../../types/delivery';
+import { SharePointPanel } from './SharePointPanel';
 
 const ROLE_LABEL: Record<MemberRole, string> = { pm: 'Project manager', ba: 'Business analyst' };
 const PROVIDER_LABEL: Record<NotetakerProvider, string> = { granola: 'Granola', read_ai: 'Read AI' };
@@ -70,6 +72,8 @@ export function AdminTab({ project, canEdit, onMembers }: { project: DeliveryPro
           </div>
         </Card>
       )}
+
+      <SharePointPanel projectId={project.id} canEdit={canEdit} />
 
       <Card flush>
         <div className="flex flex-wrap items-center gap-3 px-5 py-3 border-b border-line/60">

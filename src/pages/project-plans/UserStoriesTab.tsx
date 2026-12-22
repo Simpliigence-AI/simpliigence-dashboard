@@ -8,6 +8,7 @@
  * the PM types. Each story links to a heatmap feature and the SOW scope item it
  * covers, and has an on-demand solution design.
  *
+ * Generating can end with the Azure DevOps check, which creates the ticked stories there.
  * Stories marked Ready are pushed to the project's Azure DevOps area (one way); once
  * pushed, the story shows its ADO state and opens the live ADO item.
  */
@@ -82,7 +83,7 @@ export function UserStoriesTab({ projectId, canEdit, onOpenAdo }: { projectId: s
   const [statusF, setStatusF] = useState('all');
   const [adoFor, setAdoFor] = useState<string | null>(null);
   const [pushIds, setPushIds] = useState<string[] | null>(null);
-  const { link: adoLink } = useAdoLink(projectId);
+  const { link: adoLink, reload: reloadAdo } = useAdoLink(projectId);
   const adoMapped = !!adoLink?.areaPath;
 
   const loadSets = useCallback(async (select?: string) => {
@@ -142,25 +143,28 @@ export function UserStoriesTab({ projectId, canEdit, onOpenAdo }: { projectId: s
   };
 
   const ready = stories.filter((s) => s.status === 'ready');
+  const unsent = stories.filter((s) => s.status === 'draft' || s.status === 'ready');
   const drafts = shown.filter((s) => s.status === 'draft');
+  /** Draft → Ready; stories in any other status are left alone. */
+  const setReady = async (ids: string[]) => {
+    for (let i = 0; i < ids.length; i += 100) {
+      const { data, error } = await supabase.from('delivery_user_stories').update({ status: 'ready' }).in('id', ids.slice(i, i + 100)).eq('status', 'draft').select('id');
+      if (error) throw error;
+      const done = new Set((data ?? []).map((r) => r.id as string));
+      setStories((xs) => xs.map((s) => (done.has(s.id) ? { ...s, status: 'ready' } : s)));
+    }
+  };
   const markReady = async (list: Story[]) => {
-    const ids = list.map((s) => s.id);
-    if (!window.confirm(`Mark ${ids.length} draft ${ids.length === 1 ? 'story' : 'stories'} as Ready? Nothing is sent to Azure DevOps until you push.`)) return;
+    if (!window.confirm(`Mark ${list.length} draft ${list.length === 1 ? 'story' : 'stories'} as Ready? Nothing is sent to Azure DevOps until you push.`)) return;
     setBusy('ready');
-    try {
-      for (let i = 0; i < ids.length; i += 100) {
-        const { data, error } = await supabase.from('delivery_user_stories').update({ status: 'ready' }).in('id', ids.slice(i, i + 100)).eq('status', 'draft').select('id');
-        if (error) throw error;
-        const done = new Set((data ?? []).map((r) => r.id as string));
-        setStories((xs) => xs.map((s) => (done.has(s.id) ? { ...s, status: 'ready' } : s)));
-      }
-    } catch (e) { alertError(e); } finally { setBusy(null); }
+    try { await setReady(list.map((s) => s.id)); } catch (e) { alertError(e); } finally { setBusy(null); }
   };
   const pushToAdo = async (ids: string[]) => {
     if (!view || !ids.length) return;
     setPushIds(null);
     setBusy('push');
     try {
+      await setReady(ids);
       const r = await adoCall<PushResult>('push', { planId: projectId, storyIds: ids });
       const bad = r.results.find((x) => x.error);
       if (bad) toast(`${r.pushed} pushed, ${r.failed} failed. ${bad.key}: ${bad.error}`, 'error');
@@ -216,7 +220,15 @@ export function UserStoriesTab({ projectId, canEdit, onOpenAdo }: { projectId: s
   if (loading) return <div className="flex items-center justify-center gap-2 py-16 text-sm text-muted"><Loader2 size={16} className="animate-spin" /> Loading user stories…</div>;
 
   const dialog = <GenerateDialog projectId={projectId} mode={genMode} current={sets.find((s) => s.state === 'current') ?? null}
-    onClose={() => setGenMode(null)} onDone={async (setId) => { setGenMode(null); await loadSets(setId); }} />;
+    onClose={() => setGenMode(null)} adoArea={adoLink?.areaPath ?? null}
+    onDone={async (setId, toAdo) => {
+      setGenMode(null);
+      await loadSets(setId);
+      if (!toAdo) return;
+      const { data, error } = await supabase.from('delivery_user_stories').select('id').eq('set_id', setId).in('status', ['draft', 'ready']).order('order_index');
+      if (error) throw error;
+      if (data?.length) setPushIds(data.map((x) => x.id as string));
+    }} />;
 
   if (!sets.length) {
     return (
@@ -249,7 +261,7 @@ export function UserStoriesTab({ projectId, canEdit, onOpenAdo }: { projectId: s
         <div className="ml-auto flex flex-wrap gap-2">
           {editable && adoLink && (adoMapped
             ? <Button size="sm" disabled={!!busy || !ready.length} title={ready.length ? `Into ${adoLink.areaPath}` : 'Mark stories Ready first'} onClick={() => setPushIds(ready.map((s) => s.id))}>{busy === 'push' ? <Loader2 size={14} className="animate-spin" /> : <Upload size={14} />} {ready.length ? `Push ${ready.length} Ready to ADO` : 'Push to ADO'}</Button>
-            : <Button size="sm" variant="secondary" onClick={onOpenAdo}><Upload size={14} /> Map to Azure DevOps</Button>)}
+            : <Button size="sm" variant="secondary" onClick={() => (unsent.length ? setPushIds(unsent.map((s) => s.id)) : onOpenAdo())}><Upload size={14} /> Add to Azure DevOps</Button>)}
           {canEdit && isCurrent && <Button size="sm" variant="secondary" onClick={() => setGenMode('refine')}><Wand2 size={14} /> Refine with more context</Button>}
           {canEdit && isCurrent && <Button size="sm" variant="secondary" onClick={() => setGenMode('generate')}><RefreshCw size={14} /> Regenerate from documents</Button>}
           {canEdit && !isCurrent && <Button size="sm" variant="secondary" disabled={!!busy} onClick={restore}>{busy === 'restore' ? <Loader2 size={14} className="animate-spin" /> : <RotateCcw size={14} />} Restore this version</Button>}
@@ -359,7 +371,7 @@ export function UserStoriesTab({ projectId, canEdit, onOpenAdo }: { projectId: s
       })}
 
       {dialog}
-      {pushIds && <PushToAdoDrawer planId={projectId} areaPath={adoLink?.areaPath ?? ''} storyIds={pushIds} onClose={() => setPushIds(null)} onPush={pushToAdo} />}
+      {pushIds && <PushToAdoDrawer planId={projectId} team={adoLink?.team ?? null} areaPath={adoLink?.areaPath ?? null} storyIds={pushIds} onMapped={reloadAdo} onClose={() => setPushIds(null)} onPush={pushToAdo} />}
       {adoFor && <AdoItemDrawer planId={projectId} storyId={adoFor} onClose={() => setAdoFor(null)} onLoaded={adoLoaded(adoFor)} />}
       <DesignDrawer story={stories.find((s) => s.id === designFor) ?? null} canEdit={canEdit} onClose={() => setDesignFor(null)}
         onSaved={(st) => setStories((xs) => xs.map((x) => (x.id === st.id ? st : x)))} />
@@ -456,13 +468,14 @@ function Field({ label, value }: { label: string; value: string }) {
   return <div><div className="text-[11px] font-semibold uppercase tracking-wide text-muted">{label}</div><div className="mt-0.5 text-ink whitespace-pre-wrap">{value}</div></div>;
 }
 
-function GenerateDialog({ projectId, mode, current, onClose, onDone }: {
-  projectId: string; mode: 'generate' | 'refine' | null; current: StorySet | null; onClose: () => void; onDone: (setId: string) => Promise<void>;
+function GenerateDialog({ projectId, mode, current, adoArea, onClose, onDone }: {
+  projectId: string; mode: 'generate' | 'refine' | null; current: StorySet | null; adoArea: string | null; onClose: () => void; onDone: (setId: string, toAdo: boolean) => Promise<void>;
 }) {
   const allDocs = useDeliveryStore((s) => s.documents);
   const docs = useMemo(() => allDocs.filter((d) => d.projectId === projectId && d.textStatus === 'ok' && d.generator !== 'story_set'), [allDocs, projectId]);
   const [pick, setPick] = useState<Record<string, boolean>>({});
   const [context, setContext] = useState('');
+  const [toAdo, setToAdo] = useState(true);
   const [busy, setBusy] = useState(false);
   const [elapsed, setElapsed] = useState(0);
   const [step, setStep] = useState('');
@@ -517,7 +530,7 @@ function GenerateDialog({ projectId, mode, current, onClose, onDone }: {
       });
       toast(`${saved.count} stories in ${plan.epics.length} epics — v${(current?.version ?? 0) + 1}${current ? `; v${current.version} archived` : ''}`, 'ok');
       setContext('');
-      await onDone(saved.setId);
+      await onDone(saved.setId, toAdo);
     } catch (e) { alertError(e); } finally { setBusy(false); setStep(''); }
   };
 
@@ -557,6 +570,12 @@ function GenerateDialog({ projectId, mode, current, onClose, onDone }: {
             </ul>
           )}
         </div>
+        <label className="flex items-start gap-2">
+          <input type="checkbox" className="mt-1" disabled={busy} checked={toAdo} onChange={(e) => setToAdo(e.target.checked)} />
+          <span className="text-ink">Create the stories in Azure DevOps
+            <span className="block text-xs text-muted">When they’re written, you {adoArea ? 'check the list and confirm' : 'pick the board, check the list and confirm'}.{adoArea ? ` They go to ${adoArea}.` : ''}</span>
+          </span>
+        </label>
         {busy && (
           <div className="flex items-center gap-2 rounded-lg bg-surface-2/60 px-3 py-2 text-muted">
             <Loader2 size={14} className="animate-spin" /> {step || 'Working…'} {elapsed}s · usually 2–4 minutes; keep this panel open

@@ -302,18 +302,18 @@ async function pushOne(s: Row, plan: Row, project: string, epics: Map<string, nu
   }
 }
 
-/** The Ready stories a push covers. */
-async function readyStories(plan: Row, storyIds: string[] | null): Promise<{ stories: Row[]; ready: Row[] }> {
+/** The Ready stories a push covers. `drafts` also takes the named Draft ones, for the check before they are marked Ready. */
+async function readyStories(plan: Row, storyIds: string[] | null, drafts = false): Promise<{ stories: Row[]; ready: Row[] }> {
   if (!plan.ado_area_path) throw new UserError('This project isn’t mapped to Azure DevOps yet. Pick its team and area path on the Azure DevOps tab first.');
   const stories = await currentStories(plan.id);
-  const ready = stories.filter((s) => s.status === 'ready' && (!storyIds || storyIds.includes(s.id)));
+  const ready = stories.filter((s) => (storyIds ? storyIds.includes(s.id) : true) && (s.status === 'ready' || (drafts && !!storyIds && s.status === 'draft')));
   if (!ready.length) throw new UserError('No stories are marked Ready.');
   return { stories, ready };
 }
 
 /** Read only: what a push would do, for the person to check first. Epics are never created. */
 async function pushPreview(plan: Row, storyIds: string[] | null) {
-  const { stories, ready } = await readyStories(plan, storyIds);
+  const { stories, ready } = await readyStories(plan, storyIds, true);
   const project = plan.ado_project || DEFAULT_PROJECT;
   const q = `SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = '${wiqlQuote(project)}' AND [System.WorkItemType] = 'User Story' AND [System.State] <> 'Removed' AND [System.AreaPath] UNDER '${wiqlQuote(plan.ado_area_path)}' ORDER BY [System.Id]`;
   const [epics, w] = await Promise.all([

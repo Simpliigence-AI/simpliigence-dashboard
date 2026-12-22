@@ -1,27 +1,30 @@
 /**
- * Check before a push: what will be created or updated in Azure DevOps, which stories look
+ * Check before a push. Asks for the board if the project has none, then shows what will be created or updated in Azure DevOps, which stories look
  * like ones already on the board (left out unless ticked), and which epics the board lacks.
  */
 import { useEffect, useState } from 'react';
 import { AlertTriangle, ExternalLink, Loader2, Upload } from 'lucide-react';
 import { Badge, Button, Drawer } from '../../components/ui';
 import { adoCall, adoTone, type PushPreview, type PushPreviewStory } from '../../lib/ado';
+import { LinkEditor } from './AdoTab';
 
 const count = (n: number) => `${n} ${n === 1 ? 'story' : 'stories'}`;
 
-export function PushToAdoDrawer({ planId, areaPath, storyIds, onClose, onPush }: {
-  planId: string; areaPath: string; storyIds: string[]; onClose: () => void; onPush: (ids: string[]) => void;
+export function PushToAdoDrawer({ planId, team, areaPath, storyIds, onClose, onMapped, onPush }: {
+  planId: string; team: string | null; areaPath: string | null; storyIds: string[]; onClose: () => void; onMapped: () => Promise<void>; onPush: (ids: string[]) => void;
 }) {
   const [preview, setPreview] = useState<PushPreview | null>(null);
+  const [changing, setChanging] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [picked, setPicked] = useState<Record<string, boolean>>({});
   useEffect(() => {
+    if (!areaPath) return;
     let live = true;
     adoCall<PushPreview>('push-preview', { planId, storyIds })
       .then((r) => { if (live) { setPreview(r); setPicked(Object.fromEntries(r.stories.map((s) => [s.id, !s.matches.length]))); } })
       .catch((e) => { if (live) setError((e as Error).message); });
     return () => { live = false; };
-  }, [planId, storyIds]);
+  }, [planId, areaPath, storyIds]);
 
   const all = preview?.stories ?? [];
   const chosen = all.filter((s) => picked[s.id]);
@@ -47,10 +50,23 @@ export function PushToAdoDrawer({ planId, areaPath, storyIds, onClose, onPush }:
     </li>
   );
 
+  if (!areaPath || changing) {
+    return (
+      <Drawer open onClose={onClose} title="Which Azure DevOps board?" width="max-w-2xl">
+        <div className="space-y-4 text-sm">
+          <p className="text-muted">
+            {areaPath ? <>Currently <b className="text-ink">{areaPath}</b>. Stories already pushed stay where they are.</> : `This project has no board yet. Pick the one for its ${count(storyIds.length)}; the Cockpit remembers it for this project. Your stories are saved, so you can close this and come back.`}
+          </p>
+          <LinkEditor planId={planId} team={team} area={areaPath} onCancel={areaPath ? () => setChanging(false) : onClose}
+            onSaved={async () => { setPreview(null); setError(null); await onMapped(); setChanging(false); }} />
+        </div>
+      </Drawer>
+    );
+  }
   return (
     <Drawer open onClose={onClose} title="Push to Azure DevOps" width="max-w-2xl">
       <div className="space-y-5 text-sm">
-        <p className="text-muted">Into <b className="text-ink">{areaPath}</b>. The board is shared with the team, and items can’t be deleted from the Cockpit.</p>
+        <p className="text-muted">Into <b className="text-ink">{areaPath}</b> (<button type="button" className="font-semibold text-primary" onClick={() => setChanging(true)}>change board</button>). The board is shared with the team, and items can’t be deleted from the Cockpit.</p>
         {error && <p className="text-rose">{error}</p>}
         {!preview && !error && <div className="flex items-center gap-2 text-muted"><Loader2 size={14} className="animate-spin" /> Checking the board for similar stories and epics…</div>}
         {similar.length > 0 && (

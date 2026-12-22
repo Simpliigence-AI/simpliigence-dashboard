@@ -211,12 +211,16 @@ def setup_customer(customer: str, consent: dict | None) -> str:
     return version
 
 
-def ensure_application(app: str, customer: str, workspace: Path, consent: dict | None) -> None:
+def ensure_application(app: str, customer: str, workspace: Path, consent: dict | None,
+                       support: bool = False) -> None:
+    """The engine application for one deep dive. A support ticket keeps the engine's questions
+    within the ticket (readiness and investigation) until the reviewer's context widens them."""
     config = ADLC_HOME / "adlc.toml"
     if f'id = "{app}"' not in config.read_text():
+        within = 'questions = "within_item"\n' if support else ""
         with config.open("a") as f:
             f.write(f'\n[[application]]\nid = "{app}"\ncustomer = "{customer}"\npack = "salesforce"\n'
-                    f'workspace = "{workspace}"\nbase_ref = "main"\n\n[application.ado]\n'
+                    f'workspace = "{workspace}"\nbase_ref = "main"\n{within}\n[application.ado]\n'
                     f'project = "Concierge"\narea_path = "Concierge"\n')
     version = setup_customer(customer, consent)
     adlc("policy", "activate", "--application", app, "--policy-id", "baseline",
@@ -886,7 +890,7 @@ def handle(db: Db, dive: dict) -> None:
                        "ref": "Managed-services agreement (no separate consent recorded)",
                        "basis": "managed_services_agreement"}
         workspace = code_check(db, dive)
-        ensure_application(app_id(dive), customer, workspace, consent)
+        ensure_application(app_id(dive), customer, workspace, consent, support=is_support(dive))
         # No word search index: the engine keeps a client's code text only in a hosted, encrypted
         # store, and an incident is judged as written. Impact and the investigation read the code
         # from its commit.

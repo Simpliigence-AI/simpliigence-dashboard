@@ -53,6 +53,9 @@ const SUPPORT_WHERE: Record<string, string> = {
   sandbox_deploy: 'Fix approved. Deploying it to the sandbox org.',
   testing: 'Fix deployed to sandbox. Waiting for the developer to confirm it there.',
   release_review: 'Tested. Waiting for the release evidence and approval.',
+  prod_check: 'Release approved. Checking production and validating.',
+  prod_approval: 'Validated in production. Waiting for the deploy approval.',
+  prod_deploy: 'Deploying to production.',
 };
 
 /** Where a client ticket on the support flow stands, from its Deep Dive from code. */

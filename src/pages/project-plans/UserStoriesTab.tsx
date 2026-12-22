@@ -160,22 +160,28 @@ export function UserStoriesTab({ projectId, canEdit, onOpenAdo }: { projectId: s
     setBusy('ready');
     try { await setReady(list.map((s) => s.id)); } catch (e) { alertError(e); } finally { setBusy(null); }
   };
-  const pushToAdo = async (ids: string[], createEpics: string[]) => {
-    if (!view || !ids.length) return;
-    setPushIds(null);
+  /** Returns the error, for the open panel to show; the panel closes only when everything was pushed. */
+  const pushToAdo = async (ids: string[], createEpics: string[]): Promise<string | null> => {
+    if (!view) return 'Reload the page and try again.';
+    let failed: string | null = null;
     setPushError(null);
     setBusy('push');
     try {
       await setReady(ids);
       const r = await adoCall<PushResult>('push', { planId: projectId, storyIds: ids, createEpics });
       const bad = r.results.find((x) => x.error);
-      if (bad) setPushError(`${r.pushed} pushed to Azure DevOps, ${r.failed} failed. ${bad.key}: ${bad.error}`);
-      else toast(`${r.epicsCreated ? `${r.epicsCreated} epics, ` : ''}${r.created} stories created, ${r.updated} updated in ADO${r.left ? `; ${r.left} left, push again` : ''}`, 'ok');
-    } catch (e) { setPushError(`Push to Azure DevOps failed. ${(e as Error).message}`); } finally {
+      if (bad) failed = `${r.pushed} pushed to Azure DevOps, ${r.failed} failed. ${bad.key}: ${bad.error}`;
+      else {
+        setPushIds(null);
+        toast(`${r.epicsCreated ? `${r.epicsCreated} epics, ` : ''}${r.created} stories created, ${r.updated} updated in ADO${r.left ? `; ${r.left} left, push again` : ''}`, 'ok');
+      }
+    } catch (e) { failed = `Push to Azure DevOps failed. ${(e as Error).message}`; } finally {
       const { data, error } = await supabase.from('delivery_user_stories').select('*').eq('set_id', view.id).order('order_index');
       if (error) alertError(error); else setStories((data ?? []).map(toStory));
       setBusy(null);
     }
+    setPushError(failed);
+    return failed;
   };
   const adoLoaded = (id: string) => (i: AdoItem) => setStories((xs) => xs.map((s) => (s.id === id ? { ...s, adoState: i.state, adoSprint: i.sprint } : s)));
 

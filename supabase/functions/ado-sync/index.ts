@@ -15,7 +15,8 @@
  *   options                     → teams + area paths, for the link dropdowns
  *   sync   { planId }           → mirror one plan
  *   cron                        → every linked plan, from pg_cron (X-Cron-Secret)
- *   push   { planId, storyIds?, dryRun? } → create / update the plan's Ready stories in ADO.
+ *   push   { planId, storyIds?, createEpics?, dryRun? } → create / update the plan's Ready stories in ADO.
+ *                                 createEpics names the epics the person agreed to add to the board
  *                                 dryRun asks ADO to validate only; nothing is saved anywhere
  *   push-preview { planId, storyIds? } → what a push would do: create or update, board stories that
  *                                 look the same, and whether the epic exists. Writes nothing
@@ -243,12 +244,36 @@ async function writeItem(url: string, method: string, ops: Row[]): Promise<Row> 
   }
 }
 
+const epicKey = (name: unknown) => String(name ?? '').trim().toLowerCase();
+
 /** Existing ADO epics under the plan's area, by lower-case title. */
 async function epicIds(plan: Row, project: string): Promise<Map<string, number>> {
   const q = `SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = '${wiqlQuote(project)}' AND [System.WorkItemType] = 'Epic' AND [System.State] <> 'Removed' AND [System.AreaPath] UNDER '${wiqlQuote(plan.ado_area_path)}'`;
   const w = await ado(`${ADO}/${p(project)}/_apis/wit/wiql?api-version=7.1`, { method: 'POST', body: JSON.stringify({ query: q }) });
   const items = await batch(project, ((w.workItems ?? []) as Row[]).map((x) => x.id as number), ['System.Id', 'System.Title']);
-  return new Map(items.map((i) => [String(i.fields['System.Title'] ?? '').trim().toLowerCase(), i.id as number]));
+  return new Map(items.map((i) => [epicKey(i.fields['System.Title']), i.id as number]));
+}
+
+/** Adds the named epics the board lacks to `epics`. Stops at the first failure, before any story is created. */
+async function addEpics(plan: Row, project: string, names: string[], stories: Row[], epics: Map<string, number>): Promise<number> {
+  const agreed = new Set(names.map(epicKey));
+  // Only epics that a new story needs; an update never changes a story's parent.
+  const missing = new Map<string, string>();
+  for (const s of stories) { const k = epicKey(s.epic); if (k && !s.ado_id && agreed.has(k) && !epics.has(k)) missing.set(k, String(s.epic).trim()); }
+  if (!missing.size) return 0;
+  const { data: set } = await svc.from('delivery_story_sets').select('review').eq('id', stories[0].set_id).maybeSingle();
+  const about = new Map(((set?.review?.epics ?? []) as Row[]).map((e) => [epicKey(e.name), String(e.description ?? '')]));
+  for (const [k, name] of missing) {
+    const link = `${APP_URL}/project-plans/${plan.id}?tab=stories`;
+    const item = await writeItem(`${ADO}/${p(project)}/_apis/wit/workitems/$Epic?api-version=7.1`, 'POST', [
+      { op: 'add', path: '/fields/System.Title', value: name.slice(0, 255) },
+      { op: 'add', path: '/fields/System.Description', value: `${about.get(k) ? `<p>${esc(about.get(k))}</p>` : ''}<p><a href="${esc(link)}">User stories in Delivery Cockpit</a></p>` },
+      { op: 'add', path: '/fields/System.AreaPath', value: plan.ado_area_path },
+      { op: 'add', path: '/fields/System.Tags', value: 'Delivery Cockpit' },
+    ]);
+    epics.set(k, item.id as number);
+  }
+  return missing.size;
 }
 
 async function pushOne(s: Row, plan: Row, project: string, epics: Map<string, number>, actor: string | null, dryRun: boolean): Promise<Row> {
@@ -272,7 +297,7 @@ async function pushOne(s: Row, plan: Row, project: string, epics: Map<string, nu
     } else {
       const tags = ['Delivery Cockpit', s.epic ? String(s.epic).replace(/[;,]/g, ' ').trim() : ''].filter(Boolean).join('; ');
       ops.push({ op: 'add', path: '/fields/System.AreaPath', value: plan.ado_area_path }, { op: 'add', path: '/fields/System.Tags', value: tags });
-      const parent = epics.get(String(s.epic ?? '').trim().toLowerCase());
+      const parent = epics.get(epicKey(s.epic));
       if (parent) ops.push({ op: 'add', path: '/relations/-', value: { rel: 'System.LinkTypes.Hierarchy-Reverse', url: `${ADO}/_apis/wit/workItems/${parent}` } });
       item = await writeItem(`${ADO}/${p(project)}/_apis/wit/workitems/$${p('User Story')}?${q}`, 'POST', ops);
       if (!dryRun) created = item.id as number;
@@ -311,7 +336,7 @@ async function readyStories(plan: Row, storyIds: string[] | null, drafts = false
   return { stories, ready };
 }
 
-/** Read only: what a push would do, for the person to check first. Epics are never created. */
+/** Read only: what a push would do, for the person to check first. */
 async function pushPreview(plan: Row, storyIds: string[] | null) {
   const { stories, ready } = await readyStories(plan, storyIds, true);
   const project = plan.ado_project || DEFAULT_PROJECT;
@@ -326,27 +351,28 @@ async function pushPreview(plan: Row, storyIds: string[] | null) {
   const items = await batch(project, ids, ['System.Id', 'System.Title', 'System.Description', 'System.State']);
   const board = indexBoard(items.map((i) => ({ id: i.id, title: i.fields['System.Title'] ?? '', description: i.fields['System.Description'], state: i.fields['System.State'] ?? '' })));
   return {
-    boardStories: items.length, unreadable: board.unreadable,
+    canCreateEpics: true, boardStories: items.length, unreadable: board.unreadable,
     stories: ready.map((s) => ({
       id: s.id, key: s.story_key, title: s.title, epic: s.epic ?? null, adoId: s.ado_id ?? null,
-      epicFound: epics.has(String(s.epic ?? '').trim().toLowerCase()),
+      epicFound: epics.has(epicKey(s.epic)),
       matches: s.ado_id ? [] : findMatches({ title: s.title, want: s.want }, board).map((m) => ({ id: m.id, title: m.title, state: m.state, url: itemUrl(project, m.id) })),
     })),
   };
 }
 
-async function push(plan: Row, storyIds: string[] | null, actor: string | null, dryRun: boolean) {
+async function push(plan: Row, storyIds: string[] | null, actor: string | null, dryRun: boolean, createEpics: string[]) {
   const { ready: all } = await readyStories(plan, storyIds);
   const project = plan.ado_project || DEFAULT_PROJECT;
   const todo = all.slice(0, MAX_PUSH);
   const epics = await epicIds(plan, project);
+  const epicsCreated = dryRun ? 0 : await addEpics(plan, project, createEpics, todo, epics);
   const results: Row[] = new Array(todo.length);
   let next = 0;
   const worker = async () => { while (next < todo.length) { const k = next++; results[k] = await pushOne(todo[k], plan, project, epics, actor, dryRun); } };
   await Promise.all(Array.from({ length: Math.min(4, todo.length) }, worker));
   if (!dryRun && results.some((r) => r.ok)) { try { await syncPlan(plan); } catch { /* the hourly run catches up */ } }
   return {
-    dryRun, pushed: results.filter((r) => r.ok).length, created: results.filter((r) => r.ok && r.mode === 'create').length,
+    dryRun, epicsCreated, pushed: results.filter((r) => r.ok).length, created: results.filter((r) => r.ok && r.mode === 'create').length,
     updated: results.filter((r) => r.ok && r.mode === 'update').length, failed: results.filter((r) => r.error).length, left: all.length - todo.length, results,
   };
 }
@@ -517,7 +543,7 @@ Deno.serve(async (req: Request) => {
         needEdit();
         const plan = await planFor();
         const ids = Array.isArray(b.storyIds) ? b.storyIds.map(String) : null;
-        return reply({ ok: true, ...(await push(plan, ids, email, b.dryRun === true)) });
+        return reply({ ok: true, ...(await push(plan, ids, email, b.dryRun === true, Array.isArray(b.createEpics) ? b.createEpics.map(String) : [])) });
       }
       case 'push-preview': {
         needEdit();

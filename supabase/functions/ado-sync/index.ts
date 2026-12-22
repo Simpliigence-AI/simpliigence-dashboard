@@ -17,6 +17,8 @@
  *   cron                        → every linked plan, from pg_cron (X-Cron-Secret)
  *   push   { planId, storyIds?, dryRun? } → create / update the plan's Ready stories in ADO.
  *                                 dryRun asks ADO to validate only; nothing is saved anywhere
+ *   push-preview { planId, storyIds? } → what a push would do: create or update, board stories that
+ *                                 look the same, and whether the epic exists. Writes nothing
  *   story-status { planId }     → refresh the ADO state of the plan's pushed stories
  *   item   { planId, storyId | id } → one work item, live
  *   wiki   { planId, path? }    → wiki page tree, or one page's markdown when path is a page
@@ -30,6 +32,7 @@
 
 // @ts-expect-error Deno npm specifier
 import { createClient } from 'npm:@supabase/supabase-js@2';
+import { findMatches, indexBoard } from './match.ts';
 
 // @ts-expect-error Deno runtime
 const env = (name: string) => Deno.env.get(name);
@@ -299,11 +302,42 @@ async function pushOne(s: Row, plan: Row, project: string, epics: Map<string, nu
   }
 }
 
-async function push(plan: Row, storyIds: string[] | null, actor: string | null, dryRun: boolean) {
+/** The Ready stories a push covers. `drafts` also takes the named Draft ones, for the check before they are marked Ready. */
+async function readyStories(plan: Row, storyIds: string[] | null, drafts = false): Promise<{ stories: Row[]; ready: Row[] }> {
   if (!plan.ado_area_path) throw new UserError('This project isn’t mapped to Azure DevOps yet. Pick its team and area path on the Azure DevOps tab first.');
+  const stories = await currentStories(plan.id);
+  const ready = stories.filter((s) => (storyIds ? storyIds.includes(s.id) : true) && (s.status === 'ready' || (drafts && !!storyIds && s.status === 'draft')));
+  if (!ready.length) throw new UserError('No stories are marked Ready.');
+  return { stories, ready };
+}
+
+/** Read only: what a push would do, for the person to check first. Epics are never created. */
+async function pushPreview(plan: Row, storyIds: string[] | null) {
+  const { stories, ready } = await readyStories(plan, storyIds, true);
   const project = plan.ado_project || DEFAULT_PROJECT;
-  const all = (await currentStories(plan.id)).filter((s) => s.status === 'ready' && (!storyIds || storyIds.includes(s.id)));
-  if (!all.length) throw new UserError('No stories are marked Ready.');
+  const q = `SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = '${wiqlQuote(project)}' AND [System.WorkItemType] = 'User Story' AND [System.State] <> 'Removed' AND [System.AreaPath] UNDER '${wiqlQuote(plan.ado_area_path)}' ORDER BY [System.Id]`;
+  const [epics, w] = await Promise.all([
+    epicIds(plan, project),
+    ado(`${ADO}/${p(project)}/_apis/wit/wiql?api-version=7.1`, { method: 'POST', body: JSON.stringify({ query: q }) }),
+  ]);
+  // Items already linked to a story in this version are that story, not a duplicate of another.
+  const linked = new Set(stories.map((s) => s.ado_id).filter(Boolean));
+  const ids = ((w.workItems ?? []) as Row[]).map((x) => x.id as number).filter((id) => !linked.has(id));
+  const items = await batch(project, ids, ['System.Id', 'System.Title', 'System.Description', 'System.State']);
+  const board = indexBoard(items.map((i) => ({ id: i.id, title: i.fields['System.Title'] ?? '', description: i.fields['System.Description'], state: i.fields['System.State'] ?? '' })));
+  return {
+    boardStories: items.length, unreadable: board.unreadable,
+    stories: ready.map((s) => ({
+      id: s.id, key: s.story_key, title: s.title, epic: s.epic ?? null, adoId: s.ado_id ?? null,
+      epicFound: epics.has(String(s.epic ?? '').trim().toLowerCase()),
+      matches: s.ado_id ? [] : findMatches({ title: s.title, want: s.want }, board).map((m) => ({ id: m.id, title: m.title, state: m.state, url: itemUrl(project, m.id) })),
+    })),
+  };
+}
+
+async function push(plan: Row, storyIds: string[] | null, actor: string | null, dryRun: boolean) {
+  const { ready: all } = await readyStories(plan, storyIds);
+  const project = plan.ado_project || DEFAULT_PROJECT;
   const todo = all.slice(0, MAX_PUSH);
   const epics = await epicIds(plan, project);
   const results: Row[] = new Array(todo.length);
@@ -484,6 +518,11 @@ Deno.serve(async (req: Request) => {
         const plan = await planFor();
         const ids = Array.isArray(b.storyIds) ? b.storyIds.map(String) : null;
         return reply({ ok: true, ...(await push(plan, ids, email, b.dryRun === true)) });
+      }
+      case 'push-preview': {
+        needEdit();
+        const ids = Array.isArray(b.storyIds) ? b.storyIds.map(String) : null;
+        return reply({ ok: true, ...(await pushPreview(await planFor(), ids)) });
       }
       case 'story-status': {
         const plan = await planFor();

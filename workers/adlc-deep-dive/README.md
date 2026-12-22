@@ -16,7 +16,7 @@ Background worker, Docker, this folder. A disk at `/data` keeps the engine's sta
 | `ANTHROPIC_API_KEY` | model key (secret) |
 | `ADLC_ENGINE_TOKEN` | read-only token for `Simpliigence/adlc-accelerator` (secret) |
 | `ADLC_ENGINE_REF` | engine branch or tag, default `main` |
-| `CODE_REPO_TOKEN` | optional, read-only token for private client repositories |
+| `CODE_REPO_TOKEN` | read-only token for the client repositories (production and sandbox). If unset, reads fall back to `SANDBOX_PUSH_TOKEN`, which reaches only the sandbox repos |
 | `SANDBOX_PUSH_TOKEN` | support tickets: push the fix branch and open its pull request on the sandbox repo (contents and pull requests: write) |
 
 ## Rules the worker keeps

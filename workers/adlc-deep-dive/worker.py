@@ -303,14 +303,16 @@ def sfdx_root(folder: Path) -> Path:
 
 
 def fetch_repo(url: str, branch: str | None, into: Path) -> Path:
-    token = os.environ.get("CODE_REPO_TOKEN", "")
+    # Reading: CODE_REPO_TOKEN, else the sandbox push token (which can read the sandbox repos).
+    token = os.environ.get("CODE_REPO_TOKEN") or os.environ.get("SANDBOX_PUSH_TOKEN") or ""
     auth = url
     if token and url.startswith("https://github.com/"):
         auth = url.replace("https://", f"https://x-access-token:{token}@", 1)
     cmd = ["git", "clone", "--depth", "1"] + (["--branch", branch] if branch else []) + [auth, str(into)]
     done = subprocess.run(cmd, capture_output=True, text=True, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
     if done.returncode != 0:
-        raise RuntimeError(f"could not fetch {url}: {done.stderr.strip().replace(token or '#', '***')[-300:]}")
+        hint = ("" if token else " (no CODE_REPO_TOKEN on the worker: set it to a token that can read this repo)")
+        raise RuntimeError(f"could not fetch {url}{hint}: {done.stderr.strip().replace(token or '#', '***')[-300:]}")
     return into
 
 

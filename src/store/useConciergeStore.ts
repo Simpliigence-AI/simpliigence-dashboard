@@ -151,7 +151,7 @@ interface ConciergeState {
    *  ticket-attachments bucket, then a `ticket_attachments` row. The ticket
    *  must already exist (the row's FK points at it). Needs migration 045 for
    *  the bucket's INSERT policy, without which every upload 403s. */
-  uploadAttachment: (ticketId: string, file: File) => Promise<{ ok: boolean; message?: string }>;
+  uploadAttachment: (ticketId: string, file: File) => Promise<{ ok: boolean; message?: string; id?: string }>;
   checkGraphSubscription: () => Promise<{ ok: boolean; configured: boolean; message?: string }>;
   setupGraphSubscription: (mailbox?: string) => Promise<{ ok: boolean; message?: string }>;
   renewGraphSubscription: (id: string) => Promise<{ ok: boolean; message?: string }>;
@@ -436,7 +436,7 @@ export const useConciergeStore = create<ConciergeState>((set, get) => ({
       return { ok: false, message: `Could not record ${file.name}: ${rowErr.message}` };
     }
     await get().loadAttachments(ticketId);
-    return { ok: true };
+    return { ok: true, id: attId };
   },
 
   checkGraphSubscription: async () => {

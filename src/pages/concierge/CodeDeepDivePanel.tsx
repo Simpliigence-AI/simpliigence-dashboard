@@ -5,7 +5,7 @@ import { markdownToHtml, proseClass } from '../../lib/markdown';
 import { Button } from '../../components/ui/Button';
 import { Input, Select, Textarea } from '../../components/ui/Input';
 import { useAuthStore } from '../../store/useAuthStore';
-import type { ConciergeAttachment } from '../../store/useConciergeStore';
+import { useConciergeStore, type ConciergeAttachment } from '../../store/useConciergeStore';
 import { ReadinessReview } from './ReadinessReview';
 import { parseReadinessText, type ReadinessData } from './readinessReport';
 import {
@@ -78,6 +78,7 @@ interface Dive {
   release_blocked?: boolean | null;
   sandbox_deploy_commit?: string | null;
   sandbox_deploy_url?: string | null;
+  evidence_gaps?: boolean | null;
   version: number;
   created_by: string | null;
   created_at: string;
@@ -147,7 +148,7 @@ const KIND: Record<string, string> = {
   impact: 'Impact', investigation: 'Investigation', design: 'Design', report: 'Report', error: 'Error',
   imported_analysis: 'Existing analysis used', info_request: 'Information request',
   build: 'Fix built', review: 'Independent review', pull_request: 'Pull request',
-  test_plan: 'Test plan', test_result: 'Test results', release: 'Release package', sandbox_deploy: 'Sandbox deploy',
+  test_plan: 'Test plan', test_result: 'Test results', release: 'Release package', sandbox_deploy: 'Sandbox deploy', evidence_check: 'AI check of the test evidence',
 };
 const ORG_KIND: Record<string, string> = { code_check: 'Org analysis started', investigation: 'Org analysis', gate: 'Gate (cockpit only)' };
 const fmt = (iso: string) => new Date(iso).toLocaleString();
@@ -396,6 +397,9 @@ export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachm
 
           {!running && !dive.error && dive.stage === 'testing' && (
             <TestingCard key={`${dive.id}:${dive.version}:${latest('test_plan')?.id ?? ''}`} busy={busy}
+              ticketId={ticketId} me={me} reviewer={dive.architect_email} gaps={!!dive.evidence_gaps}
+              check={dive.evidence_gaps ? latest('evidence_check') : undefined}
+              onAccept={(note) => call('code_dive_accept_evidence', { p_dive_id: dive.id, p_note: note })}
               deployed={dive.sandbox_deploy_commit ? { commit: dive.sandbox_deploy_commit, url: dive.sandbox_deploy_url ?? null } : null}
               plan={latest('test_plan')?.body_md ?? ''}
               scenarios={((latest('test_plan')?.data as { scenarios?: Scenario[] } | undefined)?.scenarios) ?? []}
@@ -783,16 +787,47 @@ type TestResult = 'pass' | 'fail' | 'blocked' | 'waived';
 
 /** Support ticket: the engine's test plan for the reviewed fix. Whoever ran it on the sandbox records
  * each scenario; anything but a pass needs a note. A failure sends the fix back to be rebuilt. */
-function TestingCard({ busy, deployed, plan, scenarios, onRecord }: {
-  busy: boolean; deployed: { commit: string; url: string | null } | null; plan: string; scenarios: Scenario[];
-  onRecord: (results: { scenario: string; result: TestResult; note: string }[]) => Promise<boolean>;
+interface EvidenceCheck { scenario: string; verdict: 'supported' | 'weak' | 'missing'; reason: string }
+interface ScenarioRow { result: TestResult | ''; note: string; files: { id: string; name: string }[] }
+
+/** Support ticket: the developer confirms the fix on the sandbox. Each scenario's result comes with its
+ * evidence (what was seen, screenshots or files). When all passed or were waived, the AI checks the
+ * evidence against the test plan and the ticket; gaps come back here, for more evidence or for the
+ * reviewer to accept with a reason. A failure sends the fix back to be built again. */
+function TestingCard({ busy, ticketId, me, reviewer, gaps, check, deployed, plan, scenarios, onRecord, onAccept }: {
+  busy: boolean; ticketId: string; me: string; reviewer: string | null; gaps: boolean; check?: DiveEvent;
+  deployed: { commit: string; url: string | null } | null; plan: string; scenarios: Scenario[];
+  onRecord: (results: { scenario: string; result: TestResult; note: string; attachments: string[] }[]) => Promise<boolean>;
+  onAccept: (note: string) => Promise<boolean>;
 }) {
-  const [rows, setRows] = useState<Record<string, { result: TestResult | ''; note: string }>>({});
-  const [showPlan, setShowPlan] = useState(true);
-  const set = (id: string, patch: Partial<{ result: TestResult | ''; note: string }>) =>
-    setRows((r) => ({ ...r, [id]: { result: r[id]?.result ?? '', note: r[id]?.note ?? '', ...patch } }));
-  const chosen = scenarios.filter((sc) => rows[sc.id]?.result);
-  const missingNote = chosen.some((sc) => rows[sc.id]?.result !== 'pass' && !rows[sc.id]?.note.trim());
+  const uploadAttachment = useConciergeStore((s) => s.uploadAttachment);
+  const checks = ((check?.data as { checks?: EvidenceCheck[] } | undefined)?.checks) ?? [];
+  const verdict = (id: string) => checks.find((c) => c.scenario === id);
+  const [rows, setRows] = useState<Record<string, ScenarioRow>>({});
+  const [showPlan, setShowPlan] = useState(!gaps);
+  const [uploading, setUploading] = useState<string | null>(null);
+  const [upError, setUpError] = useState<string | null>(null);
+  const [acceptNote, setAcceptNote] = useState('');
+  const isReviewer = !!reviewer && reviewer.toLowerCase() === me;
+  const row = (id: string): ScenarioRow => rows[id] ?? { result: '', note: '', files: [] };
+  const set = (id: string, patch: Partial<ScenarioRow>) => setRows((r) => ({ ...r, [id]: { ...row(id), ...patch } }));
+  const addFiles = async (id: string, list: FileList | null) => {
+    if (!list?.length) return;
+    setUploading(id); setUpError(null);
+    const added: { id: string; name: string }[] = [];
+    for (const f of Array.from(list)) {
+      const res = await uploadAttachment(ticketId, f);
+      if (res.ok && res.id) added.push({ id: res.id, name: f.name });
+      else setUpError(res.message ?? `Upload failed for ${f.name}`);
+    }
+    setRows((r) => { const cur = r[id] ?? { result: '', note: '', files: [] }; return { ...r, [id]: { ...cur, files: [...cur.files, ...added] } }; });
+    setUploading(null);
+  };
+  const chosen = scenarios.filter((sc) => row(sc.id).result);
+  const missingEvidence = chosen.some((sc) => {
+    const r = row(sc.id);
+    return r.result === 'pass' ? !r.note.trim() && r.files.length === 0 : !r.note.trim();
+  });
   return (
     <div className="rounded border border-violet-300 bg-surface p-3">
       <div className="text-sm font-semibold text-ink">Confirm the fix on the sandbox</div>
@@ -805,33 +840,77 @@ function TestingCard({ busy, deployed, plan, scenarios, onRecord }: {
         <p className="mt-1 text-xs text-amber-900">Deploy the pull request to the sandbox org before you test.</p>
       )}
       <p className="mt-1 text-[11px] text-muted">
-        Run each scenario on the sandbox org and record what happened. This is the developer's confirmation that the fix works there.
-        A failure sends the fix back to be built again. When every scenario has passed or been waived, the pull request is merged
-        and the release package for production is prepared.
+        Run each scenario on the sandbox org and record what happened, with the evidence: what you saw, and screenshots or files.
+        When every scenario has passed or been waived, the AI checks the evidence against the test plan and the ticket. Gaps come
+        back here. With none, the pull request is merged and the release package for production is prepared. A failure sends the fix
+        back to be built again. The notes, screenshots and small text files are sent to the AI model for this check, so leave out
+        client data the evidence does not need.
       </p>
+      {gaps && (
+        <div className="mt-2 rounded border border-amber-300 bg-amber-50 p-2 text-xs text-amber-900">
+          <div className="font-semibold">The AI check found gaps in the evidence</div>
+          <p className="mt-0.5">Add evidence for the scenarios marked below and record them again, or the reviewer accepts the gaps with a reason.</p>
+          {isReviewer && (
+            <div className="mt-2 space-y-1.5">
+              <Textarea rows={2} value={acceptNote} onChange={(e) => setAcceptNote(e.target.value)} placeholder="Why the evidence is enough" />
+              <Button size="sm" variant="secondary" disabled={busy || !acceptNote.trim()} onClick={() => void onAccept(acceptNote)}>
+                <Check size={12} /> Accept the gaps and go on to the release
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
       <button type="button" className="mt-2 flex items-center gap-1 text-xs font-medium text-violet-900" onClick={() => setShowPlan((v) => !v)}>
         {showPlan ? <ChevronUp size={12} /> : <ChevronDown size={12} />} The test plan (steps and what to expect)
       </button>
       {showPlan && <pre className="mt-1 max-h-96 overflow-auto whitespace-pre-wrap rounded bg-surface-2 p-2 text-[11px] text-ink">{plan}</pre>}
+      {upError && <div className="mt-2 text-xs text-red-700">{upError}</div>}
       <div className="mt-3 space-y-2">
-        {scenarios.map((sc) => (
-          <div key={sc.id} className="grid grid-cols-[minmax(0,1fr)_130px] gap-2 rounded border border-line p-2">
-            <div className="text-sm text-ink"><span className="font-medium">{sc.id}</span> {sc.title}
-              <span className="ml-1 text-[11px] text-muted">({sc.kind}, {sc.priority})</span></div>
-            <Select value={rows[sc.id]?.result ?? ''} onChange={(e) => set(sc.id, { result: e.target.value as TestResult | '' })}
-              options={[{ value: '', label: 'Not run yet' }, { value: 'pass', label: 'Pass' }, { value: 'fail', label: 'Fail' },
-                { value: 'blocked', label: 'Blocked' }, { value: 'waived', label: 'Waived' }]} />
-            {rows[sc.id]?.result && rows[sc.id]?.result !== 'pass' && (
-              <Input className="col-span-2" value={rows[sc.id]?.note ?? ''} onChange={(e) => set(sc.id, { note: e.target.value })}
-                placeholder={rows[sc.id]?.result === 'waived' ? 'Why it is not run' : 'What you saw'} />
-            )}
-          </div>
-        ))}
+        {scenarios.map((sc) => {
+          const v = verdict(sc.id);
+          const r = row(sc.id);
+          return (
+            <div key={sc.id} className="grid grid-cols-[minmax(0,1fr)_130px] gap-2 rounded border border-line p-2">
+              <div className="text-sm text-ink"><span className="font-medium">{sc.id}</span> {sc.title}
+                <span className="ml-1 text-[11px] text-muted">({sc.kind}, {sc.priority})</span>
+                {v && (
+                  <div className={`mt-1 text-[11px] ${v.verdict === 'supported' ? 'text-emerald-800' : 'text-amber-900'}`}>
+                    AI check: <span className="font-semibold">{v.verdict}</span>. {v.reason}
+                  </div>
+                )}
+              </div>
+              <Select value={r.result} onChange={(e) => set(sc.id, { result: e.target.value as TestResult | '' })}
+                options={[{ value: '', label: 'Not run yet' }, { value: 'pass', label: 'Pass' }, { value: 'fail', label: 'Fail' },
+                  { value: 'blocked', label: 'Blocked' }, { value: 'waived', label: 'Waived' }]} />
+              {r.result && (
+                <div className="col-span-2 space-y-1.5">
+                  <Input value={r.note} onChange={(e) => set(sc.id, { note: e.target.value })}
+                    placeholder={r.result === 'waived' ? 'Why it is not run' : 'What you saw (the record, the values, the outcome)'} />
+                  <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                    <label className="cursor-pointer rounded border border-line px-2 py-0.5 font-medium text-violet-900 hover:bg-surface-2">
+                      {uploading === sc.id ? 'Uploading…' : 'Add screenshot or file'}
+                      <input type="file" multiple className="hidden" disabled={uploading !== null}
+                        onChange={(e) => { void addFiles(sc.id, e.target.files); e.target.value = ''; }} />
+                    </label>
+                    {r.files.map((f) => (
+                      <span key={f.id} className="inline-flex items-center gap-1 rounded bg-surface-2 px-1.5 py-0.5 text-ink">
+                        {f.name}
+                        <button type="button" className="text-muted" onClick={() => set(sc.id, { files: r.files.filter((x) => x.id !== f.id) })}><X size={10} /></button>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })}
       </div>
-      <Button size="sm" className="mt-2" disabled={busy || !chosen.length || missingNote}
-        onClick={() => void onRecord(chosen.map((sc) => ({ scenario: sc.id, result: rows[sc.id].result as TestResult, note: rows[sc.id].note })))}>
+      <Button size="sm" className="mt-2" disabled={busy || uploading !== null || !chosen.length || missingEvidence}
+        onClick={() => void onRecord(chosen.map((sc) => ({ scenario: sc.id, result: row(sc.id).result as TestResult,
+          note: row(sc.id).note, attachments: row(sc.id).files.map((f) => f.id) })))}>
         <Check size={12} /> Record {chosen.length} result{chosen.length === 1 ? '' : 's'}
       </Button>
+      {missingEvidence && <div className="mt-1 text-[11px] text-muted">Each result needs evidence: what you saw, or a screenshot or file for a pass.</div>}
     </div>
   );
 }

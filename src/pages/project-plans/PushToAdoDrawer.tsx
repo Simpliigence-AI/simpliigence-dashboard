@@ -1,0 +1,90 @@
+/**
+ * Check before a push: what will be created or updated in Azure DevOps, which stories look
+ * like ones already on the board (left out unless ticked), and which epics the board lacks.
+ */
+import { useEffect, useState } from 'react';
+import { AlertTriangle, ExternalLink, Loader2, Upload } from 'lucide-react';
+import { Badge, Button, Drawer } from '../../components/ui';
+import { adoCall, adoTone, type PushPreview, type PushPreviewStory } from '../../lib/ado';
+
+const count = (n: number) => `${n} ${n === 1 ? 'story' : 'stories'}`;
+
+export function PushToAdoDrawer({ planId, areaPath, storyIds, onClose, onPush }: {
+  planId: string; areaPath: string; storyIds: string[]; onClose: () => void; onPush: (ids: string[]) => void;
+}) {
+  const [preview, setPreview] = useState<PushPreview | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [picked, setPicked] = useState<Record<string, boolean>>({});
+  useEffect(() => {
+    let live = true;
+    adoCall<PushPreview>('push-preview', { planId, storyIds })
+      .then((r) => { if (live) { setPreview(r); setPicked(Object.fromEntries(r.stories.map((s) => [s.id, !s.matches.length]))); } })
+      .catch((e) => { if (live) setError((e as Error).message); });
+    return () => { live = false; };
+  }, [planId, storyIds]);
+
+  const all = preview?.stories ?? [];
+  const chosen = all.filter((s) => picked[s.id]);
+  const updates = chosen.filter((s) => s.adoId).length;
+  const similar = all.filter((s) => s.matches.length);
+  const rest = all.filter((s) => !s.matches.length);
+  // Parents are set only when a story is created.
+  const noEpic = new Map<string, number>();
+  for (const s of chosen) if (!s.adoId && !s.epicFound) noEpic.set(s.epic ?? 'No epic', (noEpic.get(s.epic ?? 'No epic') ?? 0) + 1);
+
+  const row = (s: PushPreviewStory) => (
+    <li key={s.id} className="px-3 py-2">
+      <label className="flex items-start gap-2">
+        <input type="checkbox" className="mt-1" checked={!!picked[s.id]} onChange={(e) => setPicked((x) => ({ ...x, [s.id]: e.target.checked }))} />
+        <span className="min-w-0 flex-1 text-ink"><span className="mr-1.5 font-mono text-xs text-muted">{s.key}</span>{s.title}</span>
+        <Badge variant={s.adoId ? 'info' : 'neutral'}>{s.adoId ? `Updates ${s.adoId}` : 'New'}</Badge>
+      </label>
+      {s.matches.map((m) => (
+        <a key={m.id} href={m.url} target="_blank" rel="noopener noreferrer" className="ml-6 mt-1 flex items-center gap-2 text-xs text-muted hover:text-primary">
+          <ExternalLink size={12} className="shrink-0" /><span className="min-w-0 flex-1 break-words">{m.id} {m.title}</span><Badge variant={adoTone(m.state)}>{m.state}</Badge>
+        </a>
+      ))}
+    </li>
+  );
+
+  return (
+    <Drawer open onClose={onClose} title="Push to Azure DevOps" width="max-w-2xl">
+      <div className="space-y-5 text-sm">
+        <p className="text-muted">Into <b className="text-ink">{areaPath}</b>. The board is shared with the team, and items can’t be deleted from the Cockpit.</p>
+        {error && <p className="text-rose">{error}</p>}
+        {!preview && !error && <div className="flex items-center gap-2 text-muted"><Loader2 size={14} className="animate-spin" /> Checking the board for similar stories and epics…</div>}
+        {similar.length > 0 && (
+          <section>
+            <h3 className="flex items-center gap-1.5 font-bold text-ink"><AlertTriangle size={14} className="text-gold" /> {count(similar.length)} may already be on the board</h3>
+            <p className="mt-0.5 text-xs text-muted">Left out unless you tick them. Ticking one creates a second item.</p>
+            <ul className="mt-2 divide-y divide-line/50 rounded-lg border border-line">{similar.map(row)}</ul>
+          </section>
+        )}
+        {noEpic.size > 0 && (
+          <section>
+            <h3 className="flex items-center gap-1.5 font-bold text-ink"><AlertTriangle size={14} className="text-gold" /> Epics not on the board</h3>
+            <p className="mt-0.5 text-xs text-muted">These stories are created without a parent. To file them under an epic, add it in ADO with exactly this name, then reopen this check.</p>
+            <ul className="mt-2 list-disc space-y-1 pl-5 text-ink">{[...noEpic].map(([e, n]) => <li key={e}>{e} <span className="text-muted">({count(n)})</span></li>)}</ul>
+          </section>
+        )}
+        {rest.length > 0 && (
+          <section>
+            <h3 className="font-bold text-ink">{similar.length ? 'Other stories' : 'Stories'}</h3>
+            <ul className="mt-2 divide-y divide-line/50 rounded-lg border border-line">{rest.map(row)}</ul>
+          </section>
+        )}
+        {preview && (
+          <p className="text-xs text-muted">
+            Compared with {count(preview.boardStories)} on the board by title and “I want” text; different wording can be missed.
+            {preview.unreadable > 0 ? ` ${count(preview.unreadable)} there could not be compared (the title is only an ID).` : ''}
+            {updates > 0 ? ` Updating replaces the title, description, acceptance criteria, points and priority of ${updates === 1 ? 'an existing item' : `${updates} existing items`}.` : ''}
+          </p>
+        )}
+        <div className="flex justify-end gap-2">
+          <Button variant="ghost" onClick={onClose}>Cancel</Button>
+          <Button disabled={!chosen.length} onClick={() => onPush(chosen.map((s) => s.id))}><Upload size={14} /> Push {count(chosen.length)}</Button>
+        </div>
+      </div>
+    </Drawer>
+  );
+}

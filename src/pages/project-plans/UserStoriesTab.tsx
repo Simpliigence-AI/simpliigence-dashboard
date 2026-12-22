@@ -7,11 +7,14 @@
  * viewed or restored. "Refine" revises the current version with extra context
  * the PM types. Each story links to a heatmap feature and the SOW scope item it
  * covers, and has an on-demand solution design.
+ *
+ * Stories marked Ready are pushed to the project's Azure DevOps area (one way); once
+ * pushed, the story shows its ADO state and opens the live ADO item.
  */
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   BookOpen, Sparkles, Loader2, ChevronDown, ChevronRight, Search, Wand2, FileOutput, History, RotateCcw,
-  AlertTriangle, HelpCircle, GitCompare, ListX, LayoutGrid, Copy, RefreshCw,
+  AlertTriangle, HelpCircle, GitCompare, ListX, LayoutGrid, Copy, RefreshCw, Upload,
 } from 'lucide-react';
 import { Card, Button, EmptyState, Drawer, Badge } from '../../components/ui';
 import { supabase } from '../../lib/supabase';
@@ -20,9 +23,11 @@ import { alertError, toast } from '../../lib/planToast';
 import { fmtDate } from '../../lib/deliveryPlan';
 import { markdownToHtml, proseClass } from '../../lib/markdown';
 import { runAiJob } from '../../lib/userStories';
+import { adoCall, adoTone, useAdoLink, type AdoItem, type PushResult } from '../../lib/ado';
+import { AdoItemDrawer, AdoItemPanel } from './AdoItemPanel';
 
 type Priority = 'must' | 'should' | 'could' | 'wont';
-type StoryStatus = 'draft' | 'ready' | 'in_progress' | 'done';
+type StoryStatus = 'draft' | 'ready' | 'pushed' | 'in_progress' | 'done';
 
 interface StorySet {
   id: string; version: number; state: 'current' | 'archived'; context: string | null;
@@ -35,6 +40,7 @@ interface Story {
   description: string | null; acceptanceCriteria: string[]; priority: Priority | null; storyPoints: number | null; sfNotes: string | null;
   dependencies: string | null; sources: string[]; sowRef: string | null; featureId: string | null; status: StoryStatus;
   solutionDesign: string | null; designAt: string | null; designBy: string | null;
+  adoId: number | null; adoState: string | null; adoSprint: string | null; adoPushedAt: string | null; adoPushedBy: string | null; adoPushError: string | null;
 }
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -47,15 +53,16 @@ const toStory = (r: any): Story => ({
   description: r.description, acceptanceCriteria: Array.isArray(r.acceptance_criteria) ? r.acceptance_criteria : [], priority: r.priority,
   storyPoints: r.story_points, sfNotes: r.sf_notes, dependencies: r.dependencies, sources: Array.isArray(r.sources) ? r.sources : [],
   sowRef: r.sow_ref, featureId: r.feature_id, status: r.status, solutionDesign: r.solution_design, designAt: r.design_at, designBy: r.design_by,
+  adoId: r.ado_id, adoState: r.ado_state, adoSprint: r.ado_sprint, adoPushedAt: r.ado_pushed_at, adoPushedBy: r.ado_pushed_by, adoPushError: r.ado_push_error,
 });
 /* eslint-enable @typescript-eslint/no-explicit-any */
 
 const PRIORITY: Record<Priority, { label: string; v: 'danger' | 'warning' | 'info' | 'neutral' }> = {
   must: { label: 'Must', v: 'danger' }, should: { label: 'Should', v: 'warning' }, could: { label: 'Could', v: 'info' }, wont: { label: 'Won’t', v: 'neutral' },
 };
-const STATUS: Record<StoryStatus, string> = { draft: 'Draft', ready: 'Ready', in_progress: 'In progress', done: 'Done' };
+const STATUS: Record<StoryStatus, string> = { draft: 'Draft', ready: 'Ready', pushed: 'Pushed to ADO', in_progress: 'In progress', done: 'Done' };
 
-export function UserStoriesTab({ projectId, canEdit }: { projectId: string; canEdit: boolean }) {
+export function UserStoriesTab({ projectId, canEdit, onOpenAdo }: { projectId: string; canEdit: boolean; onOpenAdo: () => void }) {
   const project = useDeliveryStore((s) => s.projects.find((p) => p.id === projectId));
   const features = useDeliveryStore((s) => s.features).filter((f) => f.projectId === projectId);
   const [sets, setSets] = useState<StorySet[]>([]);
@@ -71,6 +78,10 @@ export function UserStoriesTab({ projectId, canEdit }: { projectId: string; canE
   const [open, setOpen] = useState<Record<string, boolean>>({});
   const [showReview, setShowReview] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
+  const [statusF, setStatusF] = useState('all');
+  const [adoFor, setAdoFor] = useState<string | null>(null);
+  const { link: adoLink } = useAdoLink(projectId);
+  const adoMapped = !!adoLink?.areaPath;
 
   const loadSets = useCallback(async (select?: string) => {
     const { data, error } = await supabase.from('delivery_story_sets').select('*').eq('project_id', projectId).order('version', { ascending: false });
@@ -81,13 +92,27 @@ export function UserStoriesTab({ projectId, canEdit }: { projectId: string; canE
   }, [projectId]);
   useEffect(() => { setLoading(true); loadSets().catch(alertError).finally(() => setLoading(false)); }, [loadSets]);
 
+  const viewCurrent = sets.some((s) => s.id === viewId && s.state === 'current');
   useEffect(() => {
     if (!viewId) { setStories([]); return; }
     let live = true;
-    supabase.from('delivery_user_stories').select('*').eq('set_id', viewId).order('order_index')
-      .then(({ data, error }) => { if (!live) return; if (error) alertError(error); setStories((data ?? []).map(toStory)); });
+    const read = async () => {
+      const { data, error } = await supabase.from('delivery_user_stories').select('*').eq('set_id', viewId).order('order_index');
+      if (error) throw error;
+      return (data ?? []).map(toStory);
+    };
+    (async () => {
+      const list = await read();
+      if (!live) return;
+      setStories(list);
+      // Show the stored ADO state at once, then the live one.
+      if (!viewCurrent || !adoMapped || !list.some((s) => s.adoId)) return;
+      await adoCall('story-status', { planId: projectId });
+      const fresh = new Map((await read()).map((s) => [s.id, s]));
+      if (live) setStories((xs) => xs.map((x) => { const f = fresh.get(x.id); return f ? { ...x, adoState: f.adoState, adoSprint: f.adoSprint } : x; }));
+    })().catch((e) => { if (live) alertError(e); });
     return () => { live = false; };
-  }, [viewId]);
+  }, [viewId, viewCurrent, adoMapped, projectId]);
 
   const view = sets.find((s) => s.id === viewId) ?? null;
   const isCurrent = view?.state === 'current';
@@ -97,6 +122,7 @@ export function UserStoriesTab({ projectId, canEdit }: { projectId: string; canE
     (epicF === 'all' || (s.epic ?? 'Other') === epicF) &&
     (featF === 'all' || (featF === 'none' ? !s.featureId : s.featureId === featF)) &&
     (prioF === 'all' || s.priority === prioF) &&
+    (statusF === 'all' || s.status === statusF) &&
     (!q.trim() || `${s.key} ${s.title} ${s.want ?? ''} ${s.description ?? ''}`.toLowerCase().includes(q.trim().toLowerCase())));
 
   // SOW coverage: in-scope items that no story references by number or text.
@@ -112,6 +138,28 @@ export function UserStoriesTab({ projectId, canEdit }: { projectId: string; canE
     const { error } = await supabase.from('delivery_user_stories').update(patch).eq('id', id);
     if (error) { setStories(before); alertError(error); }
   };
+
+  const ready = stories.filter((s) => s.status === 'ready');
+  const pushToAdo = async (ids?: string[]) => {
+    if (!view) return;
+    const list = ids ? ready.filter((s) => ids.includes(s.id)) : ready;
+    if (!list.length) return;
+    const upd = list.filter((s) => s.adoId).length;
+    const what = `${list.length} ${list.length === 1 ? 'story' : 'stories'}`;
+    if (!window.confirm(`Push ${what} to ${adoLink?.areaPath} in Azure DevOps?${upd ? ` ${upd} already ${upd === 1 ? 'has an ADO item' : 'have ADO items'}: the title, description, acceptance criteria, points and priority there will be replaced.` : ''}`)) return;
+    setBusy('push');
+    try {
+      const r = await adoCall<PushResult>('push', { planId: projectId, storyIds: list.map((s) => s.id) });
+      const bad = r.results.find((x) => x.error);
+      if (bad) toast(`${r.pushed} pushed, ${r.failed} failed. ${bad.key}: ${bad.error}`, 'error');
+      else toast(`${r.created} created, ${r.updated} updated in ADO${r.left ? `; ${r.left} left, push again` : ''}`, 'ok');
+    } catch (e) { alertError(e); } finally {
+      const { data, error } = await supabase.from('delivery_user_stories').select('*').eq('set_id', view.id).order('order_index');
+      if (error) alertError(error); else setStories((data ?? []).map(toStory));
+      setBusy(null);
+    }
+  };
+  const adoLoaded = (id: string) => (i: AdoItem) => setStories((xs) => xs.map((s) => (s.id === id ? { ...s, adoState: i.state, adoSprint: i.sprint } : s)));
 
   const addEpicToHeatmap = async (epic: string, description?: string) => {
     if (!view) return;
@@ -187,7 +235,10 @@ export function UserStoriesTab({ projectId, canEdit }: { projectId: string; canE
         </label>
         {view && <span className="text-xs text-muted">{view.review.mode === 'refine' ? 'Refined' : 'Generated'}{view.createdBy ? ` by ${view.createdBy}` : ''} from {view.sources.length} document{view.sources.length === 1 ? '' : 's'}</span>}
         <div className="ml-auto flex flex-wrap gap-2">
-          {canEdit && isCurrent && <Button size="sm" onClick={() => setGenMode('refine')}><Wand2 size={14} /> Refine with more context</Button>}
+          {editable && adoLink && (adoMapped
+            ? <Button size="sm" disabled={!!busy || !ready.length} title={ready.length ? `Into ${adoLink.areaPath}` : 'Mark stories Ready first'} onClick={() => pushToAdo()}>{busy === 'push' ? <Loader2 size={14} className="animate-spin" /> : <Upload size={14} />} {ready.length ? `Push ${ready.length} Ready to ADO` : 'Push to ADO'}</Button>
+            : <Button size="sm" variant="secondary" onClick={onOpenAdo}><Upload size={14} /> Map to Azure DevOps</Button>)}
+          {canEdit && isCurrent && <Button size="sm" variant="secondary" onClick={() => setGenMode('refine')}><Wand2 size={14} /> Refine with more context</Button>}
           {canEdit && isCurrent && <Button size="sm" variant="secondary" onClick={() => setGenMode('generate')}><RefreshCw size={14} /> Regenerate from documents</Button>}
           {canEdit && !isCurrent && <Button size="sm" variant="secondary" disabled={!!busy} onClick={restore}>{busy === 'restore' ? <Loader2 size={14} className="animate-spin" /> : <RotateCcw size={14} />} Restore this version</Button>}
           {canEdit && <Button size="sm" variant="ghost" disabled={!!busy} onClick={exportDoc}>{busy === 'export' ? <Loader2 size={14} className="animate-spin" /> : <FileOutput size={14} />} Save to Documents</Button>}
@@ -259,6 +310,9 @@ export function UserStoriesTab({ projectId, canEdit }: { projectId: string; canE
         <select value={prioF} onChange={(e) => setPrioF(e.target.value)} className="rounded-lg border border-line bg-surface px-2 py-1.5 text-sm">
           <option value="all">All priorities</option>{(Object.keys(PRIORITY) as Priority[]).map((p) => <option key={p} value={p}>{PRIORITY[p].label}</option>)}
         </select>
+        <select value={statusF} onChange={(e) => setStatusF(e.target.value)} aria-label="Status" className="rounded-lg border border-line bg-surface px-2 py-1.5 text-sm">
+          <option value="all">All statuses</option>{(Object.keys(STATUS) as StoryStatus[]).map((k) => <option key={k} value={k}>{STATUS[k]}</option>)}
+        </select>
         <span className="text-xs text-muted">{shown.length} shown</span>
       </div>
 
@@ -275,7 +329,8 @@ export function UserStoriesTab({ projectId, canEdit }: { projectId: string; canE
               {rows.map((s) => (
                 <StoryRow key={s.id} s={s} open={!!open[s.id]} onToggle={() => setOpen((o) => ({ ...o, [s.id]: !o[s.id] }))}
                   features={features} editable={editable} canDesign={canEdit}
-                  onPatch={patchStory} onDesign={() => setDesignFor(s.id)} />
+                  onPatch={patchStory} onDesign={() => setDesignFor(s.id)}
+                  canPush={editable && adoMapped && !busy} onPush={() => pushToAdo([s.id])} onAdo={() => setAdoFor(s.id)} onAdoLoaded={adoLoaded(s.id)} />
               ))}
             </ul>
           </Card>
@@ -283,6 +338,7 @@ export function UserStoriesTab({ projectId, canEdit }: { projectId: string; canE
       })}
 
       {dialog}
+      {adoFor && <AdoItemDrawer planId={projectId} storyId={adoFor} onClose={() => setAdoFor(null)} onLoaded={adoLoaded(adoFor)} />}
       <DesignDrawer story={stories.find((s) => s.id === designFor) ?? null} canEdit={canEdit} onClose={() => setDesignFor(null)}
         onSaved={(st) => setStories((xs) => xs.map((x) => (x.id === st.id ? st : x)))} />
     </div>
@@ -308,9 +364,10 @@ function ReviewList({ icon, title, items, empty = 'None found.' }: { icon: React
   );
 }
 
-function StoryRow({ s, open, onToggle, features, editable, canDesign, onPatch, onDesign }: {
+function StoryRow({ s, open, onToggle, features, editable, canDesign, onPatch, onDesign, canPush, onPush, onAdo, onAdoLoaded }: {
   s: Story; open: boolean; onToggle: () => void; features: { id: string; name: string }[]; editable: boolean; canDesign: boolean;
   onPatch: (id: string, patch: Record<string, unknown>, local: Partial<Story>) => Promise<void>; onDesign: () => void;
+  canPush: boolean; onPush: () => void; onAdo: () => void; onAdoLoaded: (i: AdoItem) => void;
 }) {
   const p = s.priority ? PRIORITY[s.priority] : null;
   const sel = 'rounded-md border border-line bg-surface px-2 py-1 text-xs disabled:opacity-70';
@@ -322,6 +379,14 @@ function StoryRow({ s, open, onToggle, features, editable, canDesign, onPatch, o
           <span className="shrink-0 font-mono text-xs text-muted">{s.key}</span>
           <span className="font-semibold text-ink truncate">{s.title}</span>
         </button>
+        {s.adoId && (
+          <button onClick={onAdo} title={`Azure DevOps item ${s.adoId}${s.adoSprint ? `, ${s.adoSprint}` : ', no sprint'}. Click for details.`} className="shrink-0 rounded-md hover:opacity-80">
+            <Badge variant={adoTone(s.adoState)}>ADO: {s.adoState ?? s.adoId}</Badge>
+          </button>
+        )}
+        {s.status === 'ready' && canPush && (
+          <button onClick={onPush} className="shrink-0 inline-flex items-center gap-1 rounded-md bg-surface px-2.5 py-1 text-xs font-semibold text-primary ring-1 ring-inset ring-line hover:bg-surface-2"><Upload size={12} /> Push to ADO</button>
+        )}
         {p && <Badge variant={p.v}>{p.label}</Badge>}
         {s.storyPoints != null && <span className="shrink-0 text-xs text-muted tabular-nums w-12 text-right">{s.storyPoints} pts</span>}
         <select value={s.featureId ?? ''} disabled={!editable} title="Heatmap feature" className={`${sel} w-44`}
@@ -329,17 +394,18 @@ function StoryRow({ s, open, onToggle, features, editable, canDesign, onPatch, o
           <option value="">— no heatmap feature —</option>
           {features.map((f) => <option key={f.id} value={f.id}>{f.name}</option>)}
         </select>
-        <select value={s.status} disabled={!editable} className={`${sel} w-28`}
+        <select value={s.status} disabled={!editable || s.status === 'pushed'} title={s.status === 'pushed' ? 'Tracked in Azure DevOps' : undefined} aria-label="Status" className={`${sel} w-32`}
           onChange={(e) => onPatch(s.id, { status: e.target.value }, { status: e.target.value as StoryStatus })}>
-          {(Object.keys(STATUS) as StoryStatus[]).map((k) => <option key={k} value={k}>{STATUS[k]}</option>)}
+          {(Object.keys(STATUS) as StoryStatus[]).map((k) => <option key={k} value={k} disabled={k === 'pushed' && !s.adoId}>{STATUS[k]}</option>)}
         </select>
         <button onClick={onDesign} disabled={!s.solutionDesign && !canDesign}
           className={`shrink-0 inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold ring-1 ring-inset disabled:opacity-40 ${s.solutionDesign ? 'bg-green/15 text-green ring-green/30' : 'bg-surface text-primary ring-line hover:bg-surface-2'}`}>
           <Sparkles size={12} /> {s.solutionDesign ? 'View design' : 'Create design'}
         </button>
       </div>
+      {s.adoPushError && <div className="px-12 pb-2 text-xs text-rose">Push failed: {s.adoPushError}</div>}
       {open && (
-        <div className="px-12 pb-4 space-y-3 text-sm">
+        <div className="px-5 md:px-12 pb-4 space-y-3 text-sm">
           <p className="text-ink"><span className="text-muted">As a</span> <b>{s.role ?? 'user'}</b>, <span className="text-muted">I want</span> {s.want} <span className="text-muted">so that</span> {s.soThat}.</p>
           {s.description && <p className="text-ink">{s.description}</p>}
           <div>
@@ -350,6 +416,14 @@ function StoryRow({ s, open, onToggle, features, editable, canDesign, onPatch, o
           {s.dependencies && <Field label="Dependencies" value={s.dependencies} />}
           {s.sowRef && <Field label="SOW scope item" value={s.sowRef} />}
           {s.sources.length > 0 && <Field label="Sources" value={s.sources.join(' · ')} />}
+          {s.adoId && (
+            <div className="rounded-lg border border-line px-4 py-3">
+              <div className="mb-2 flex flex-wrap items-center gap-x-2 text-sm font-bold text-ink">In Azure DevOps
+                {s.adoPushedAt && <span className="text-xs font-normal text-muted">pushed {fmtDate(s.adoPushedAt.slice(0, 10))}{s.adoPushedBy ? ` by ${s.adoPushedBy}` : ''}</span>}
+              </div>
+              <AdoItemPanel planId={s.projectId} storyId={s.id} onLoaded={onAdoLoaded} />
+            </div>
+          )}
         </div>
       )}
     </li>
@@ -433,6 +507,7 @@ function GenerateDialog({ projectId, mode, current, onClose, onDone }: {
             ? 'Claude revises the current version with the context below: it keeps story IDs that continue, rewrites what changes, and adds or drops stories. Solution designs carry over for stories that don’t change.'
             : 'Claude reviews every selected document for gaps and conflicts, breaks the scope into epics mapped to the heatmap, and writes detailed stories with acceptance criteria and Salesforce notes.'}
           {current ? ` The current version (v${current.version}) is archived and stays viewable.` : ''}
+          {!refine && current ? ' Stories already in ADO keep their ADO item only if the new title is the same; use Refine to keep them linked.' : ''}
         </p>
         <label className="block text-xs font-semibold text-ink">{refine ? 'More context' : 'Extra context (optional)'}
           <textarea value={context} onChange={(e) => setContext(e.target.value)} rows={refine ? 7 : 4}

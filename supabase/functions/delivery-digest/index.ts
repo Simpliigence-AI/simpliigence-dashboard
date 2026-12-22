@@ -2,10 +2,8 @@
  * Supabase Edge Function: delivery-digest
  *
  * The reminders Governance sent, by email through Microsoft Graph:
- *   • Daily, to each PM, only when something needs them: change requests
- *     waiting on approval longer than digest_cr_stale_days, out-of-scope
- *     client requests nobody has acted on, late tasks, open high/critical
- *     issues, and (Thu/Fri) this week's check-in not yet submitted.
+ *   • Daily, to each PM, only when something needs them: late tasks, open
+ *     high/critical issues, and (Thu/Fri) this week's check-in not yet submitted.
  *   • Mondays, a portfolio digest to portfolio_digest_to (delivery_settings).
  *
  * Driven by pg_cron (job 'delivery-digest', 12:30 UTC daily) with the
@@ -48,7 +46,6 @@ const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body)
 type Row = Record<string, any>;
 const esc = (s: unknown) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]!));
 const today = () => new Date().toISOString().slice(0, 10);
-const daysAgo = (iso: string) => Math.floor((Date.now() - new Date(iso).getTime()) / 864e5);
 function fridayOfWeek(d = new Date()): string {
   const x = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
   x.setUTCDate(x.getUTCDate() + ((5 - x.getUTCDay() + 7) % 7));
@@ -120,18 +117,15 @@ Deno.serve(async (req: Request) => {
     const { data: settingsRows } = await db.from('delivery_settings').select('key, value');
     const S = Object.fromEntries((settingsRows ?? []).map((r: Row) => [r.key, r.value]));
     if (body.fromCron && S.digest_enabled !== 'true') return reply({ ok: true, skipped: 'digest_enabled is off' });
-    const staleDays = parseInt(S.digest_cr_stale_days ?? '3', 10) || 3;
     const monday = new Date().getUTCDay() === 1;
     const mode = body.mode ?? 'auto';
     const doDaily = mode === 'auto' || mode === 'daily';
     const doPortfolio = mode === 'portfolio' || (mode === 'auto' && monday);
 
-    const [p, t, i, q, c, k, u, x] = await Promise.all([
+    const [p, t, i, k, u, x] = await Promise.all([
       db.from('delivery_projects').select('id, name, pm, checkin_owner, status, current_end, planned_end, health').eq('status', 'active'),
       db.from('delivery_tasks').select('project_id, name, end_date, percent, status'),
       db.from('delivery_issues').select('project_id, description, criticality, state, owner, due_date').eq('state', 'open'),
-      db.from('delivery_requests').select('project_id, text, verdict, state, impact_hours, received_at').in('state', ['open', 'awaiting-clarification']),
-      db.from('delivery_change_requests').select('project_id, title, state, created_at, approvers, impact_hours').eq('state', 'pending'),
       db.from('delivery_checkins').select('project_id, week_ending, status').eq('week_ending', fridayOfWeek()),
       db.from('authorized_users').select('email, full_name, active'),
       db.from('extracted_issues').select('project_id').eq('state', 'suggested').not('project_id', 'is', null),
@@ -142,7 +136,7 @@ Deno.serve(async (req: Request) => {
       for (const r of rows ?? []) { const a = m.get(r.project_id); if (a) a.push(r); else m.set(r.project_id, [r]); }
       return m;
     };
-    const tasks = by(t.data), issues = by(i.data), reqs = by(q.data), crs = by(c.data), chk = by(k.data), sugg = by(x.data);
+    const tasks = by(t.data), issues = by(i.data), chk = by(k.data), sugg = by(x.data);
     const people = ((u.data ?? []) as Row[]).filter((x) => x.active !== false && x.full_name);
     const emailFor = (name: string | null): string | null => {
       if (!name) return null;
@@ -155,18 +149,7 @@ Deno.serve(async (req: Request) => {
     const late = (r: Row) => r.status !== 'done' && (r.percent ?? 0) < 100 && r.end_date && r.end_date < today();
     const weekday = new Date().getUTCDay();
     const perProject = projects.map((prj) => {
-      const lines: Record<string, string[]> = { crs: [], scope: [], late: [], issues: [], suggested: [], checkin: [] };
-      for (const cr of crs.get(prj.id) ?? []) {
-        const age = daysAgo(cr.created_at);
-        if (age >= staleDays) {
-          const waiting = (cr.approvers ?? []).filter((a: Row) => (a.state ?? 'pending') === 'pending').map((a: Row) => `${a.role}${a.who && a.who !== 'TBD' ? ` (${a.who})` : ''}`);
-          lines.crs.push(`<b>${esc(cr.title)}</b> — pending ${age} days${waiting.length ? `, waiting on ${esc(waiting.join(', '))}` : ''}`);
-        }
-      }
-      for (const r of reqs.get(prj.id) ?? []) {
-        if (r.verdict === 'red' && r.state === 'open') lines.scope.push(`Out of scope, no action yet (${daysAgo(r.received_at)} days): ${esc(String(r.text).slice(0, 140))}${r.impact_hours ? ` — est. ${r.impact_hours} hrs` : ''}`);
-        else if (r.verdict === 'amber' && daysAgo(r.received_at) >= staleDays) lines.scope.push(`Awaiting clarification ${daysAgo(r.received_at)} days: ${esc(String(r.text).slice(0, 140))}`);
-      }
+      const lines: Record<string, string[]> = { late: [], issues: [], suggested: [], checkin: [] };
       const lateTasks = (tasks.get(prj.id) ?? []).filter(late).sort((a, b) => a.end_date.localeCompare(b.end_date));
       if (lateTasks.length) lines.late.push(`${lateTasks.length} late task${lateTasks.length === 1 ? '' : 's'}: ${lateTasks.slice(0, 5).map((x) => `${esc(x.name)} (due ${x.end_date})`).join('; ')}${lateTasks.length > 5 ? '…' : ''}`);
       for (const iss of (issues.get(prj.id) ?? []).filter((x) => x.criticality === 'high' || x.criticality === 'critical')) {
@@ -200,8 +183,6 @@ Deno.serve(async (req: Request) => {
           to,
           subject: `Project Plans: ${count} item${count === 1 ? '' : 's'} need you today`,
           html: wrap('What needs you today', `Your active projects with something waiting. Nothing listed means nothing is waiting.`, [
-            sec('crs', `Change requests waiting over ${staleDays} days`),
-            sec('scope', 'Client requests outside scope'),
             sec('issues', 'High and critical issues'),
             sec('late', 'Late tasks'),
             sec('suggested', 'Suggested issues to review'),
@@ -213,16 +194,13 @@ Deno.serve(async (req: Request) => {
 
     if (doPortfolio && S.portfolio_digest_to) {
       const rows = perProject.map((x) => {
-        const openRed = (reqs.get(x.prj.id) ?? []).filter((r) => r.verdict === 'red' && r.state === 'open');
-        const hrs = openRed.reduce((n, r) => n + (r.impact_hours ?? 0), 0);
-        const pend = (crs.get(x.prj.id) ?? []).length;
         const lt = (tasks.get(x.prj.id) ?? []).filter(late).length;
         const hi = (issues.get(x.prj.id) ?? []).filter((r) => r.criticality === 'high' || r.criticality === 'critical').length;
-        const flag = x.prj.health ?? (lt > 3 || hi > 0 || openRed.length ? 'amber' : 'green');
+        const flag = x.prj.health ?? (lt > 3 || hi > 0 ? 'amber' : 'green');
         return { project: x.prj, lines: [
           `Health ${esc(flag)} · PM ${esc(x.prj.pm ?? '—')} · ends ${esc(x.prj.current_end ?? x.prj.planned_end ?? '—')}`,
-          `${lt} late tasks · ${hi} high/critical issues · ${pend} CRs pending · ${openRed.length} out-of-scope requests open${hrs ? ` (${hrs} hrs unbilled)` : ''}`,
-        ], score: lt + hi * 3 + openRed.length * 2 + pend };
+          `${lt} late tasks · ${hi} high/critical issues`,
+        ], score: lt + hi * 3 };
       }).sort((a, b) => b.score - a.score);
       for (const to of String(S.portfolio_digest_to).split(/[,;\s]+/).filter(Boolean)) {
         emails.push({

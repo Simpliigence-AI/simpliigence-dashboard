@@ -54,16 +54,13 @@ export function DigestPanel({ onClose }: { onClose: () => void }) {
       {!settings ? <div className="flex items-center gap-2 text-sm text-muted"><Loader2 size={14} className="animate-spin" /> Loading…</div> : (
         <div className="space-y-5">
           <p className="text-sm text-muted">
-            Every morning (08:30 New York / 18:00 India) each PM gets one email listing what needs them: change requests waiting on sign-off, out-of-scope client requests nobody has acted on, high/critical issues, late tasks, and on Thursday/Friday a missing check-in. PMs with nothing waiting get nothing. On Mondays the portfolio summary goes to the addresses below.
+            Every morning (08:30 New York / 18:00 India) each PM gets one email listing what needs them: high/critical issues, late tasks, and on Thursday/Friday a missing check-in. PMs with nothing waiting get nothing. On Mondays the portfolio summary goes to the addresses below.
           </p>
           <label className="flex items-center gap-2 text-sm font-semibold text-ink">
             <input type="checkbox" checked={settings.digest_enabled === 'true'} onChange={(e) => save('digest_enabled', e.target.checked ? 'true' : 'false').catch(alertError)} />
             Send the digests automatically
           </label>
           <div className="grid gap-4 md:grid-cols-2">
-            <Field label="Flag change requests pending longer than (days)">
-              <input type="number" min={1} defaultValue={settings.digest_cr_stale_days ?? '3'} onBlur={(e) => save('digest_cr_stale_days', String(Math.max(1, Number(e.target.value) || 3))).catch(alertError)} className={inputClass} />
-            </Field>
             <Field label="Monday portfolio digest to" hint="Comma-separated.">
               <input defaultValue={settings.portfolio_digest_to ?? ''} onBlur={(e) => save('portfolio_digest_to', e.target.value.trim()).catch(alertError)} className={inputClass} />
             </Field>

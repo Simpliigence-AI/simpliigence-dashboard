@@ -3,11 +3,12 @@
  * recordings. Files live in the private 'delivery-documents' bucket and open
  * through a short-lived signed link. A linked SharePoint folder lists its files
  * here too (source 'sharepoint', opened in SharePoint). Every document's text
- * is pulled out for the AI (migration 037). Frozen SOW PDFs are what the
- * scope classifier reads.
+ * is pulled out for the AI (migration 037). Frozen SOW PDFs and
+ * the scope list are the signed scope.
  */
 import { useMemo, useRef, useState } from 'react';
 import { FileText, FileSpreadsheet, FileImage, FileVideo, Presentation, Link2, Download, Trash2, Upload, Loader2, Lock, Search, Sparkles, MessageSquare, Copy, FolderSync } from 'lucide-react';
+import { ScopeCard } from './ScopeCard';
 import { DocDrawer, GenerateDialog, CopyDocsDialog } from './DocTools';
 import { Card, Button, EmptyState } from '../../components/ui';
 import { useDeliveryStore } from '../../store/useDeliveryStore';
@@ -80,6 +81,7 @@ export function DocumentsTab({ projectId, canEdit, onOpenAdmin }: { projectId: s
           {project?.spSyncError && <span className="text-rose">{project.spSyncError}</span>}
         </div>
       )}
+      {project && <ScopeCard project={project} canEdit={canEdit} />}
       {canEdit && <AddDocuments projectId={projectId} />}
       {canEdit && (
         <div className="flex flex-wrap gap-2">
@@ -149,7 +151,7 @@ export function DocumentsTab({ projectId, canEdit, onOpenAdmin }: { projectId: s
           </>
         )}
       </Card>
-      <p className="text-xs text-muted">Mark the signed SOW <strong>Frozen</strong> (as a PDF) — the scope check on the Requests tab reads it when judging client requests. <Sparkles size={11} className="inline text-primary/70" /> marks files the AI reads when it generates documents.</p>
+      <p className="text-xs text-muted">Mark the signed SOW <strong>Frozen</strong> (as a PDF) so it counts as the signed scope. <Sparkles size={11} className="inline text-primary/70" /> marks files the AI reads when it generates documents.</p>
     </div>
   );
 }

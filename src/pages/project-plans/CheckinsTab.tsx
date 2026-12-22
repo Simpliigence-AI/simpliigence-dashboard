@@ -264,7 +264,7 @@ function AiDraftButton({ checkinId, projectId, hasText }: { checkinId: string; p
           toast('Draft written — review before submitting', 'ok');
         } catch (e) { alertError(e); } finally { setBusy(false); }
       }}>{busy ? <Loader2 size={14} className="animate-spin" /> : <Sparkles size={14} />} Draft with AI</Button>
-      <span className="text-xs text-muted">Written from this week’s plan changes, issues, client requests and change requests.</span>
+      <span className="text-xs text-muted">Written from this week’s plan changes and issues.</span>
     </div>
   );
 }

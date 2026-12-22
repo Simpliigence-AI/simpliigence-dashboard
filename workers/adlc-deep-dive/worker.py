@@ -145,6 +145,17 @@ class Db:
         return self._call("GET", "/rest/v1/tickets?select=id,ticket_number,subject,description,account"
                           f"&id=eq.{urllib.parse.quote(ticket_id)}")[0]
 
+    def account_tickets(self, account: str, exclude: str) -> list[dict]:
+        """The same client account's other tickets, newest first (open and closed). Never another account's."""
+        return self._call("GET", "/rest/v1/tickets?select=id,ticket_number,subject,description,status,resolution"
+                          f"&account=eq.{urllib.parse.quote(account)}&id=neq.{urllib.parse.quote(exclude)}"
+                          "&order=created_at.desc&limit=400")
+
+    def notes_for(self, ticket_ids: list[str]) -> list[dict]:
+        ids = ",".join(urllib.parse.quote(f'"{i}"') for i in ticket_ids)
+        return self._call("GET", "/rest/v1/ticket_messages?select=ticket_id,from_name,from_email,body_text,received_at"
+                          f"&ticket_id=in.({ids})&direction=eq.internal_note&order=received_at")
+
     def attachment(self, attachment_id: str) -> tuple[str, bytes]:
         row = self._call("GET", "/rest/v1/ticket_attachments?select=file_name,storage_path"
                          f"&id=eq.{urllib.parse.quote(attachment_id)}")[0]
@@ -273,7 +284,62 @@ def notes_text(notes: list[dict]) -> str:
     return "\n\n".join(out)
 
 
-def write_story(dive: dict, ticket: dict, contexts: list[dict], notes: list[dict] | None = None) -> str:
+STOP_WORDS = set("""about after again also been before being could does from have into just more need needs only other
+over please same should some such than that their them then there these they this those under very want were what when
+where which while will with would your client ticket issue request update change changes""".split())
+MAX_EARLIER, MAX_EARLIER_CHARS = 5, 9000
+
+
+def words(text: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z0-9_]{4,}", (text or "").lower()) if w not in STOP_WORDS}
+
+
+def earlier_tickets(db: "Db", ticket: dict) -> str:
+    """Up to five of the same account's earlier tickets (open or closed) most like this one, with their
+    resolution and internal notes, so the AI uses what the team already knows before it asks.
+    Only the same account: one client's tickets never reach another client's analysis."""
+    account = (ticket.get("account") or "").strip()
+    if not account:
+        return ""
+    subj, body = words(ticket.get("subject") or ""), words(ticket.get("description") or "")
+    if not subj and not body:
+        return ""
+    scored = []
+    for t in db.account_tickets(account, ticket["id"]):
+        ts, tb = words(t.get("subject") or ""), words(t.get("description") or "")
+        score = 3 * len(subj & ts) + len(subj & tb) + len(body & ts) + 0.5 * len(body & tb)
+        if score >= 3:
+            scored.append((score, t))
+    top = [t for _, t in sorted(scored, key=lambda x: -x[0])[:MAX_EARLIER]]
+    if not top:
+        return ""
+    notes: dict[str, list[dict]] = {}
+    for n in db.notes_for([t["id"] for t in top]):
+        notes.setdefault(n["ticket_id"], []).append(n)
+    parts = []
+    for t in top:
+        block = (f"Ticket #{t.get('ticket_number')} ({t.get('status') or 'unknown status'}): {t.get('subject') or ''}\n"
+                 f"{(t.get('description') or '').strip()[:1200]}")
+        if (t.get("resolution") or "").strip():
+            block += f"\nResolution: {t['resolution'].strip()[:800]}"
+        text = notes_text(notes.get(t["id"]) or [])
+        if text:
+            block += f"\nInternal notes:\n{text[-1200:]}"
+        parts.append(block)
+    return "\n\n".join(parts)[:MAX_EARLIER_CHARS]
+
+
+SUPPORT_GUIDE = (
+    "This is a support ticket from {account}, a Salesforce managed-services client of Simpliigence "
+    "(\"{account}\" is the client's name, not a place or a business unit). Support tickets carry no written "
+    "acceptance criteria and are not user stories: judge whether the request says enough to act on and to check "
+    "that it was done, and ask only for what is missing for that. The ticket may ask for work with no code change "
+    "(a data load, a configuration or a user change). Before asking a question, look at the client's earlier "
+    "tickets below: when one answers it, use that and name the ticket number, so the reviewer can check it.")
+
+
+def write_story(dive: dict, ticket: dict, contexts: list[dict], notes: list[dict] | None = None,
+                db: "Db | None" = None) -> str:
     """The incident as the engine reads it. The BA's context is part of the requirement (it comes
     before the BA's approval), so it goes into the description. The architect / tech lead's
     context comes after that approval and must not change what was approved, so it goes into an
@@ -291,6 +357,12 @@ def write_story(dive: dict, ticket: dict, contexts: list[dict], notes: list[dict
     parts += [f"Context added by {c['actor']} (BA):\n{c['body_md']}" for c in kept if c["role"] == "ba"]
     arch = [f"{c['actor']}: {c['body_md']}" for c in kept if c["role"] == "architect"]
     ext = f"{story_id(ticket)}-{dive['id'][:8]}"
+    earlier = ""
+    if db is not None and is_support(dive):
+        try:
+            earlier = earlier_tickets(db, ticket)
+        except Exception as e:  # earlier tickets help; they never stop the step
+            log(f"{dive['id'][:8]}: could not read earlier tickets: {e}")
     path = story_path(dive, ticket)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({
@@ -298,7 +370,10 @@ def write_story(dive: dict, ticket: dict, contexts: list[dict], notes: list[dict
         "item_type": "Incident", "title": ticket.get("subject") or ext,
         "description": "\n\n".join(p for p in parts if p.strip()),
         "acceptance_criteria": "", "state": "New", "area_path": "Concierge",
-        "fields": {**({"Architect / tech lead context": "\n".join(arch)} if arch else {}),
+        "fields": {**({"How to read this ticket": SUPPORT_GUIDE.format(account=ticket.get("account") or "the client")}
+                      if is_support(dive) else {"Client account": ticket.get("account") or ""}),
+                   **({"Earlier tickets from the same client": earlier} if earlier else {}),
+                   **({"Architect / tech lead context": "\n".join(arch)} if arch else {}),
                    # Internal notes: how the team steers the AI. A field (like the reviewer's context)
                    # so the engine's change guard does not count it as a new requirement.
                    **({"Internal notes from the team": notes_text(notes)} if notes and notes_text(notes) else {})}},
@@ -509,7 +584,7 @@ def backfill_reports(db: Db) -> None:
 
 def readiness_step(db: Db, dive: dict, ticket: dict, run_id: str | None, rerun_note: str | None = None):
     contexts = [e for e in db.events(dive["id"]) if e["kind"] == "context" and e.get("role") in ("ba", "architect")]
-    ext = write_story(dive, ticket, contexts, db.notes(ticket["id"]))
+    ext = write_story(dive, ticket, contexts, db.notes(ticket["id"]), db=db)
     ensure_persona(customer_of(ticket.get("account")), dive["ba_email"], "ba")
     common = ["--fixtures", str(ADLC_HOME / "fixtures"), "--no-brain", "--no-comments", "--no-wiki",
               "--user", dive["ba_email"]]
@@ -625,7 +700,7 @@ def design_step(db: Db, dive: dict, ticket: dict, rerun_note: str | None = None)
     run, fx = dive["adlc_run_id"], str(ADLC_HOME / "fixtures")
     if rerun_note is not None:
         contexts = [e for e in db.events(dive["id"]) if e["kind"] == "context" and e.get("role") in ("ba", "architect")]
-        write_story(dive, ticket, contexts, db.notes(ticket["id"]))
+        write_story(dive, ticket, contexts, db.notes(ticket["id"]), db=db)
         g = last_gate(db, dive)
         adlc("gate", run, "--reject", "--rationale", rerun_note, "--expected-version", g["version"],
              "--request", g["request"], "--evidence", g["evidence"], "--application", app_id(dive),
@@ -923,7 +998,7 @@ def build_step(db: Db, dive: dict, ticket: dict, note: str | None = None, realig
         # goes back to implementation.
         contexts = [e for e in db.events(dive["id"]) if e["kind"] == "context" and e.get("role") in ("ba", "architect")]
         contexts.append({"role": "architect", "actor": reviewer, "body_md": f"Fix review: {note}", "data": {}})
-        write_story(dive, ticket, contexts, db.notes(ticket["id"]))
+        write_story(dive, ticket, contexts, db.notes(ticket["id"]), db=db)
         if not sent_back:
             adlc("run", "send-back", run, "--to", "implementation", "--reason", note,
                  "--expected-version", run_version(run), "--customer", customer, "--user", reviewer)
@@ -1283,7 +1358,7 @@ def handle(db: Db, dive: dict) -> None:
                                    "progress": None, "error": None})
     elif action == "answer_info":
         contexts = [e for e in db.events(dive["id"]) if e["kind"] == "context" and e.get("role") in ("ba", "architect")]
-        write_story(dive, ticket, contexts, db.notes(ticket["id"]))
+        write_story(dive, ticket, contexts, db.notes(ticket["id"]), db=db)
         # The impact is done (the engine has moved on to design): the investigation reads the
         # code again with the reviewer's answer in the ticket.
         investigate_step(db, dive, ticket)
@@ -1295,7 +1370,7 @@ def handle(db: Db, dive: dict) -> None:
         # The design shown came from a saved analysis; the engine has no design gate to reject.
         # Run the normal analysis from the scope, with the architect's context in the incident.
         contexts = [e for e in db.events(dive["id"]) if e["kind"] == "context" and e.get("role") in ("ba", "architect")]
-        write_story(dive, ticket, contexts, db.notes(ticket["id"]))
+        write_story(dive, ticket, contexts, db.notes(ticket["id"]), db=db)
         analyse_step(db, dive, ticket)
     elif action == "rerun_design":
         design_step(db, dive, ticket, f"Context added: {note}")

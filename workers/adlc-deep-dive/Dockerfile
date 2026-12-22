@@ -9,6 +9,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends git ca-certific
     && npm install -g @anthropic-ai/claude-code && npm cache clean --force
 WORKDIR /app
 COPY worker.py entrypoint.sh ./
+COPY github ./github
 RUN chmod +x entrypoint.sh
 ENV PYTHONUNBUFFERED=1 ADLC_HOME=/data/adlc CODE_DIR=/data/code
 CMD ["/app/entrypoint.sh"]

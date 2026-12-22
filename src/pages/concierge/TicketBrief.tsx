@@ -50,7 +50,8 @@ const SUPPORT_WHERE: Record<string, string> = {
   drift_blocked: 'Sandbox differs from production. Realign it before the fix.',
   build: 'AI is building the fix on a sandbox branch.',
   fix_review: 'Fix is in a sandbox pull request. Waiting for fix review.',
-  testing: 'Fix approved. Testing on sandbox.',
+  sandbox_deploy: 'Fix approved. Deploying it to the sandbox org.',
+  testing: 'Fix deployed to sandbox. Waiting for the developer to confirm it there.',
   release_review: 'Tested. Waiting for the release evidence and approval.',
 };
 

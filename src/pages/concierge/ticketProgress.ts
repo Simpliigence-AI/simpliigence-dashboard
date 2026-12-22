@@ -157,8 +157,8 @@ export function useTicketProgress(ticketId: string): TicketProgress {
   return p;
 }
 
-const AFTER_ANALYZE = ['architect_gate', 'drift_blocked', 'build', 'fix_review', 'testing', 'release_review', 'developer'];
-const AFTER_REVIEW = ['drift_blocked', 'build', 'fix_review', 'testing', 'release_review', 'developer'];
+const AFTER_ANALYZE = ['architect_gate', 'drift_blocked', 'build', 'fix_review', 'sandbox_deploy', 'testing', 'release_review', 'developer'];
+const AFTER_REVIEW = ['drift_blocked', 'build', 'fix_review', 'sandbox_deploy', 'testing', 'release_review', 'developer'];
 
 function doneMap(p: TicketProgress, ticketStatus: string, kind: GuideKind): Partial<Record<StageKey, boolean>> {
   const close = isTicketClosed(ticketStatus);
@@ -247,7 +247,7 @@ export function nextStep(p: TicketProgress, ticketStatus: string, kind: GuideKin
 }
 
 
-const WORKER_STAGES = ['code_check', 'readiness', 'scope', 'analysis', 'build'];
+const WORKER_STAGES = ['code_check', 'readiness', 'scope', 'analysis', 'build', 'sandbox_deploy'];
 
 /** Next step on a client ticket: the support flow in the Deep Dive from code panel. */
 function nextClientStep(p: TicketProgress, ticketStatus: string): NextStep | null {
@@ -258,13 +258,14 @@ function nextClientStep(p: TicketProgress, ticketStatus: string): NextStep | nul
 
   const stage = d.stage;
   const where: StageKey = ['architect_gate'].includes(stage) ? 'review'
-    : ['drift_blocked', 'build', 'fix_review'].includes(stage) ? 'fix'
+    : ['drift_blocked', 'build', 'fix_review', 'sandbox_deploy'].includes(stage) ? 'fix'
     : ['testing', 'release_review'].includes(stage) ? 'release'
     : stage === 'developer' ? 'close' : 'analyze';
 
   if (d.error && !d.pendingAction) return { stage: where, title: 'The last AI step failed', detail: 'The error is shown on the panel. Fix the cause (a repo setting or a missing token, for example), then retry the step.', button: 'Retry', section: sec };
   if (d.pendingAction || WORKER_STAGES.includes(stage)) {
     const what = stage === 'build' || d.pendingAction === 'build_fix' ? 'The AI is building the fix on a sandbox branch and reviewing it'
+      : stage === 'sandbox_deploy' || d.pendingAction === 'apply_fix_review' ? 'The fix is being deployed to the sandbox org'
       : stage === 'testing' || d.pendingAction === 'record_tests' ? 'The AI is updating the test plan'
       : stage === 'release_review' ? 'The AI is updating the release package'
       : 'The AI is analysing the ticket against the repos';
@@ -276,7 +277,7 @@ function nextClientStep(p: TicketProgress, ticketStatus: string): NextStep | nul
     case 'architect_gate': return { stage: 'review', title: 'Design review', detail: 'Read the impact, the investigation and the proposed fix. Approve it, or add a note and rerun if the approach is not the one you want.', button: 'Approve', section: sec };
     case 'drift_blocked': return { stage: 'fix', title: 'Realign sandbox with production', detail: 'Sandbox differs from production, so the fix waits. Push production to the sandbox repo and deploy it to the sandbox org, then say what you did.', button: 'Sandbox is realigned: build the fix', section: sec };
     case 'fix_review': return { stage: 'fix', title: 'Fix review', detail: 'The fix is on a sandbox branch with a pull request, and the independent review has read it. Approve it, or send it back with what must change.', button: 'Approve the fix', section: sec };
-    case 'testing': return { stage: 'release', title: 'Test the fix on sandbox', detail: 'Merge the pull request and deploy it to the sandbox org (the nightly backup overwrites it otherwise). Run the test plan and record a result for each scenario. A failure rebuilds the fix.', button: 'Record results', section: sec };
+    case 'testing': return { stage: 'release', title: 'Test the fix on sandbox', detail: 'The fix is deployed to the sandbox org. Run the test plan there and record a result for each scenario: that is the developer\'s confirmation. A failure rebuilds the fix; when all pass, the pull request is merged.', button: 'Record results', section: sec };
     case 'release_review':
       if (d.releaseBlocked !== false) return { stage: 'release', title: 'Record the release evidence', detail: 'Add the check-only deploy, Apex test and coverage results from your pipeline. The release can be approved once nothing is missing.', button: 'Record evidence', section: sec };
       return { stage: 'release', title: 'Approve the release', detail: 'The release package lists the components to deploy from sandbox to production, with the evidence for this exact commit. Approve it, or send it back.', button: 'Approve this release', section: sec };

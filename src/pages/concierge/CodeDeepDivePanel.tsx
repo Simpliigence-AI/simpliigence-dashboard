@@ -29,7 +29,7 @@ import { announceIncidentProgress, notifyDive, runOrgAnalysisWithSavedLogin, use
  * saved login (the ADLC engine needs code, so it is not used).
  */
 
-type Stage = 'code_check' | 'readiness' | 'ba_gate' | 'scope' | 'analysis' | 'info_request' | 'architect_gate' | 'drift_blocked' | 'build' | 'fix_review' | 'testing' | 'release_review' | 'developer' | 'rejected' | 'error';
+type Stage = 'code_check' | 'readiness' | 'ba_gate' | 'scope' | 'analysis' | 'info_request' | 'architect_gate' | 'drift_blocked' | 'build' | 'fix_review' | 'sandbox_deploy' | 'testing' | 'release_review' | 'developer' | 'rejected' | 'error';
 
 interface Dive {
   id: string;
@@ -76,6 +76,8 @@ interface Dive {
   test_plan_number?: number | null;
   release_digest?: string | null;
   release_blocked?: boolean | null;
+  sandbox_deploy_commit?: string | null;
+  sandbox_deploy_url?: string | null;
   version: number;
   created_by: string | null;
   created_at: string;
@@ -134,7 +136,8 @@ const SUPPORT_STEPS: { stage: Stage[]; label: string }[] = [
   { stage: ['architect_gate'], label: 'Design review' },
   { stage: ['drift_blocked', 'build'], label: 'Fix on sandbox' },
   { stage: ['fix_review'], label: 'Fix review' },
-  { stage: ['testing'], label: 'Testing' },
+  { stage: ['sandbox_deploy'], label: 'Sandbox deploy' },
+  { stage: ['testing'], label: 'Developer confirms on sandbox' },
   { stage: ['release_review'], label: 'Release approval' },
   { stage: ['developer'], label: 'Ready to deploy' },
 ];
@@ -144,7 +147,7 @@ const KIND: Record<string, string> = {
   impact: 'Impact', investigation: 'Investigation', design: 'Design', report: 'Report', error: 'Error',
   imported_analysis: 'Existing analysis used', info_request: 'Information request',
   build: 'Fix built', review: 'Independent review', pull_request: 'Pull request',
-  test_plan: 'Test plan', test_result: 'Test results', release: 'Release package',
+  test_plan: 'Test plan', test_result: 'Test results', release: 'Release package', sandbox_deploy: 'Sandbox deploy',
 };
 const ORG_KIND: Record<string, string> = { code_check: 'Org analysis started', investigation: 'Org analysis', gate: 'Gate (cockpit only)' };
 const fmt = (iso: string) => new Date(iso).toLocaleString();
@@ -321,6 +324,9 @@ export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachm
                 onClick={() => void (isOrg ? orgRerun(null, '', false) : call('code_dive_retry', { p_dive_id: dive.id }))}>
                 {busy ? <Loader2 size={12} className="animate-spin" /> : <RotateCcw size={12} />} {isOrg ? 'Run the org analysis again' : 'Retry'}
               </Button>
+              {dive.stage === 'sandbox_deploy' && (dive.architect_email ?? '').toLowerCase() === me && (
+                <ResendFix busy={busy} onSend={(note) => call('code_dive_resend_fix', { p_dive_id: dive.id, p_note: note })} />
+              )}
             </div>
           )}
 
@@ -390,6 +396,7 @@ export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachm
 
           {!running && !dive.error && dive.stage === 'testing' && (
             <TestingCard key={`${dive.id}:${dive.version}:${latest('test_plan')?.id ?? ''}`} busy={busy}
+              deployed={dive.sandbox_deploy_commit ? { commit: dive.sandbox_deploy_commit, url: dive.sandbox_deploy_url ?? null } : null}
               plan={latest('test_plan')?.body_md ?? ''}
               scenarios={((latest('test_plan')?.data as { scenarios?: Scenario[] } | undefined)?.scenarios) ?? []}
               onRecord={(results) => call('code_dive_record_tests', { p_dive_id: dive.id, p_results: results })} />
@@ -759,13 +766,25 @@ function InfoRequestCard({ diveId, owner, me, busy, questions, investigation, on
   );
 }
 
+/** The sandbox deploy failed for a reason in the fix itself: send it back to be built again. */
+function ResendFix({ busy, onSend }: { busy: boolean; onSend: (note: string) => Promise<boolean> }) {
+  const [note, setNote] = useState('');
+  return (
+    <div className="mt-3 space-y-1.5 border-t border-red-200 pt-2">
+      <div className="text-xs font-medium">Or send the fix back to be built again</div>
+      <Textarea rows={2} value={note} onChange={(e) => setNote(e.target.value)} placeholder="What must change (the deploy error, for example)" />
+      <Button size="sm" variant="ghost" disabled={busy || !note.trim()} onClick={() => void onSend(note)}><X size={12} /> Send the fix back</Button>
+    </div>
+  );
+}
+
 interface Scenario { id: string; kind: string; priority: string; title: string }
 type TestResult = 'pass' | 'fail' | 'blocked' | 'waived';
 
 /** Support ticket: the engine's test plan for the reviewed fix. Whoever ran it on the sandbox records
  * each scenario; anything but a pass needs a note. A failure sends the fix back to be rebuilt. */
-function TestingCard({ busy, plan, scenarios, onRecord }: {
-  busy: boolean; plan: string; scenarios: Scenario[];
+function TestingCard({ busy, deployed, plan, scenarios, onRecord }: {
+  busy: boolean; deployed: { commit: string; url: string | null } | null; plan: string; scenarios: Scenario[];
   onRecord: (results: { scenario: string; result: TestResult; note: string }[]) => Promise<boolean>;
 }) {
   const [rows, setRows] = useState<Record<string, { result: TestResult | ''; note: string }>>({});
@@ -776,10 +795,19 @@ function TestingCard({ busy, plan, scenarios, onRecord }: {
   const missingNote = chosen.some((sc) => rows[sc.id]?.result !== 'pass' && !rows[sc.id]?.note.trim());
   return (
     <div className="rounded border border-violet-300 bg-surface p-3">
-      <div className="text-sm font-semibold text-ink">Test the fix on the sandbox</div>
+      <div className="text-sm font-semibold text-ink">Confirm the fix on the sandbox</div>
+      {deployed ? (
+        <p className="mt-1 text-xs text-emerald-900">
+          Deployed to the sandbox org from commit {deployed.commit.slice(0, 10)}
+          {deployed.url && <> (<a className="underline" href={deployed.url} target="_blank" rel="noreferrer">deploy run</a>)</>}.
+        </p>
+      ) : (
+        <p className="mt-1 text-xs text-amber-900">Deploy the pull request to the sandbox org before you test.</p>
+      )}
       <p className="mt-1 text-[11px] text-muted">
-        Run each scenario on the sandbox org with the fix deployed, and record what happened. A failure sends the fix back to be built again.
-        When every scenario has passed or been waived, the release package for production is prepared.
+        Run each scenario on the sandbox org and record what happened. This is the developer's confirmation that the fix works there.
+        A failure sends the fix back to be built again. When every scenario has passed or been waived, the pull request is merged
+        and the release package for production is prepared.
       </p>
       <button type="button" className="mt-2 flex items-center gap-1 text-xs font-medium text-violet-900" onClick={() => setShowPlan((v) => !v)}>
         {showPlan ? <ChevronUp size={12} /> : <ChevronDown size={12} />} The test plan (steps and what to expect)

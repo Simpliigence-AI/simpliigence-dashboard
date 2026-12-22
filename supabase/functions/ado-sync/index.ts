@@ -76,7 +76,11 @@ async function ado(url: string, init: RequestInit = {}): Promise<Row> {
   });
   const text = await r.text();
   if (r.status === 401 || r.status === 203) throw new UserError('Azure DevOps rejected the token (expired, revoked, missing a permission, or not for this organization). Check the ADO_PAT secret.', 401);
-  if (r.status === 403) throw new UserError(`The Azure DevOps token lacks a permission for this: ${text.slice(0, 200)}`, 403);
+  if (r.status === 403) {
+    let msg = text.slice(0, 200);
+    try { msg = (JSON.parse(text) as Row).message ?? msg; } catch { /* keep the raw text */ }
+    throw new UserError(`Azure DevOps refused this: ${msg}`, 403);
+  }
   if (!r.ok) {
     let msg = text.slice(0, 300);
     try { msg = (JSON.parse(text) as Row).message ?? msg; } catch { /* keep the raw text */ }
@@ -235,11 +239,21 @@ function storyFields(s: Row, plan: Row): Row {
   return out;
 }
 
+/** ADO's "not allowed to create tags": the token's owner can edit work items but not add a new tag. */
+const NO_NEW_TAGS = 'TF401289';
+const isTagOp = (o: Row) => o.path === '/fields/System.Tags';
+
 async function writeItem(url: string, method: string, ops: Row[]): Promise<Row> {
   try {
     return await ado(url, { method, body: JSON.stringify(ops), headers: { 'Content-Type': 'application/json-patch+json' } });
   } catch (e) {
-    if (e instanceof UserError && (e.status === 401 || e.status === 403)) throw new UserError(NO_WRITE, 403);
+    // A token without the write scope gets 401. A 403 is about the person or the item, so its own message stands.
+    if (e instanceof UserError && e.status === 401) throw new UserError(NO_WRITE, 403);
+    // Tags are only a label: file the item without them rather than not at all.
+    if (e instanceof UserError && e.message.includes(NO_NEW_TAGS) && ops.some(isTagOp)) {
+      console.warn('[ado-sync] pushed without tags:', e.message);
+      return await writeItem(url, method, ops.filter((o) => !isTagOp(o)));
+    }
     throw e;
   }
 }

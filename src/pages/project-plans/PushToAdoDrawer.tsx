@@ -14,9 +14,11 @@ const count = (n: number) => `${n} ${n === 1 ? 'story' : 'stories'}`;
 const NO_EPIC = 'No epic';
 
 export function PushToAdoDrawer({ planId, team, areaPath, storyIds, onClose, onMapped, onPush }: {
-  planId: string; team: string | null; areaPath: string | null; storyIds: string[]; onClose: () => void; onMapped: () => Promise<void>; onPush: (ids: string[], createEpics: string[]) => void;
+  planId: string; team: string | null; areaPath: string | null; storyIds: string[]; onClose: () => void; onMapped: () => Promise<void>; onPush: (ids: string[], createEpics: string[]) => Promise<string | null>;
 }) {
   const [preview, setPreview] = useState<PushPreview | null>(null);
+  const [pushing, setPushing] = useState(false);
+  const [failed, setFailed] = useState<string | null>(null);
   const [addEpics, setAddEpics] = useState(true);
   const [changing, setChanging] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -41,6 +43,13 @@ export function PushToAdoDrawer({ planId, team, areaPath, storyIds, onClose, onM
 
   const newEpics = [...noEpic.keys()].filter((e) => e !== NO_EPIC);
   const creating = addEpics && preview?.canCreateEpics ? newEpics : [];
+
+  const push = async () => {
+    setPushing(true); setFailed(null);
+    const err = await onPush(chosen.map((s) => s.id), creating);
+    // On success the panel is already closed.
+    if (err) { setFailed(err); setPushing(false); }
+  };
 
   const row = (s: PushPreviewStory) => (
     <li key={s.id} className="px-3 py-2">
@@ -71,7 +80,7 @@ export function PushToAdoDrawer({ planId, team, areaPath, storyIds, onClose, onM
     );
   }
   return (
-    <Drawer open onClose={onClose} title="Push to Azure DevOps" width="max-w-2xl">
+    <Drawer open onClose={pushing ? () => undefined : onClose} title="Push to Azure DevOps" width="max-w-2xl">
       <div className="space-y-5 text-sm">
         <p className="text-muted">Into <b className="text-ink">{areaPath}</b> (<button type="button" className="font-semibold text-primary" onClick={() => setChanging(true)}>change board</button>). The board is shared with the team, and items can’t be deleted from the Cockpit.</p>
         {error && <p className="text-rose">{error}</p>}
@@ -110,9 +119,10 @@ export function PushToAdoDrawer({ planId, team, areaPath, storyIds, onClose, onM
             {updates > 0 ? ` Updating replaces the title, description, acceptance criteria, points and priority of ${updates === 1 ? 'an existing item' : `${updates} existing items`}.` : ''}
           </p>
         )}
+        {failed && <div role="alert" className="break-words rounded-lg border border-rose/40 bg-rose/10 px-3 py-2 text-ink">{failed}</div>}
         <div className="flex justify-end gap-2">
-          <Button variant="ghost" onClick={onClose}>Cancel</Button>
-          <Button disabled={!chosen.length} onClick={() => onPush(chosen.map((s) => s.id), creating)}><Upload size={14} /> Push {count(chosen.length)}{creating.length ? ` and ${creating.length} ${creating.length === 1 ? 'epic' : 'epics'}` : ''}</Button>
+          <Button variant="ghost" disabled={pushing} onClick={onClose}>{failed ? 'Close' : 'Cancel'}</Button>
+          <Button disabled={!chosen.length || pushing} onClick={push}>{pushing ? <Loader2 size={14} className="animate-spin" /> : <Upload size={14} />} {pushing ? 'Pushing' : failed ? 'Try again:' : 'Push'} {count(chosen.length)}{creating.length ? ` and ${creating.length} ${creating.length === 1 ? 'epic' : 'epics'}` : ''}</Button>
         </div>
       </div>
     </Drawer>

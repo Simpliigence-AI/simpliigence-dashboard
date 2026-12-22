@@ -131,6 +131,15 @@ class Db:
                           f"dd_consent_ref&name=ilike.{urllib.parse.quote(name)}")
         return rows[0] if rows else None
 
+    def notes(self, ticket_id: str) -> list[dict]:
+        """The ticket's internal notes, oldest first: how the team steers the AI. Never the client's."""
+        return self._call("GET", "/rest/v1/ticket_messages?select=from_name,from_email,body_text,received_at"
+                          f"&ticket_id=eq.{urllib.parse.quote(ticket_id)}&direction=eq.internal_note"
+                          "&order=received_at")
+
+    def add_requests(self, rows: list[dict]) -> None:
+        self._call("POST", "/rest/v1/ticket_ai_requests", rows, {"Prefer": "return=minimal"})
+
     def ticket(self, ticket_id: str) -> dict:
         return self._call("GET", "/rest/v1/tickets?select=id,ticket_number,subject,description,account"
                           f"&id=eq.{urllib.parse.quote(ticket_id)}")[0]
@@ -243,7 +252,22 @@ def story_path(dive: dict, ticket: dict) -> Path:
     return ADLC_HOME / "fixtures" / customer_of(ticket.get("account")) / f"{story_id(ticket)}-{dive['id'][:8]}.json"
 
 
-def write_story(dive: dict, ticket: dict, contexts: list[dict]) -> str:
+MAX_NOTES_CHARS = 8000
+
+
+def notes_text(notes: list[dict]) -> str:
+    """The ticket's internal notes as the engine reads them, newest kept when they are long."""
+    lines = [f"{(n.get('from_name') or n.get('from_email') or 'team')} ({str(n.get('received_at') or '')[:10]}): "
+             f"{(n.get('body_text') or '').strip()}" for n in notes if (n.get("body_text") or "").strip()]
+    out: list[str] = []
+    for line in reversed(lines):
+        if sum(len(x) for x in out) + len(line) > MAX_NOTES_CHARS:
+            break
+        out.insert(0, line)
+    return "\n\n".join(out)
+
+
+def write_story(dive: dict, ticket: dict, contexts: list[dict], notes: list[dict] | None = None) -> str:
     """The incident as the engine reads it. The BA's context is part of the requirement (it comes
     before the BA's approval), so it goes into the description. The architect / tech lead's
     context comes after that approval and must not change what was approved, so it goes into an
@@ -252,6 +276,8 @@ def write_story(dive: dict, ticket: dict, contexts: list[dict]) -> str:
     for c in contexts:
         if (c.get("data") or {}).get("skip") or (c.get("data") or {}).get("realigned"):
             continue
+        if (c.get("data") or {}).get("note_id"):
+            continue  # saved as an internal note: it comes in with the notes below
         if c.get("data", {}).get("replace"):
             kept = [k for k in kept if k["role"] != c["role"]]
         kept.append(c)
@@ -266,7 +292,11 @@ def write_story(dive: dict, ticket: dict, contexts: list[dict]) -> str:
         "item_type": "Incident", "title": ticket.get("subject") or ext,
         "description": "\n\n".join(p for p in parts if p.strip()),
         "acceptance_criteria": "", "state": "New", "area_path": "Concierge",
-        "fields": {"Architect / tech lead context": "\n".join(arch)} if arch else {}}, indent=2))
+        "fields": {**({"Architect / tech lead context": "\n".join(arch)} if arch else {}),
+                   # Internal notes: how the team steers the AI. A field (like the reviewer's context)
+                   # so the engine's change guard does not count it as a new requirement.
+                   **({"Internal notes from the team": notes_text(notes)} if notes and notes_text(notes) else {})}},
+        indent=2))
     return ext
 
 
@@ -473,7 +503,7 @@ def backfill_reports(db: Db) -> None:
 
 def readiness_step(db: Db, dive: dict, ticket: dict, run_id: str | None, rerun_note: str | None = None):
     contexts = [e for e in db.events(dive["id"]) if e["kind"] == "context" and e.get("role") in ("ba", "architect")]
-    ext = write_story(dive, ticket, contexts)
+    ext = write_story(dive, ticket, contexts, db.notes(ticket["id"]))
     ensure_persona(customer_of(ticket.get("account")), dive["ba_email"], "ba")
     common = ["--fixtures", str(ADLC_HOME / "fixtures"), "--no-brain", "--no-comments", "--no-wiki",
               "--user", dive["ba_email"]]
@@ -536,6 +566,21 @@ def open_questions(investigation: str) -> list[str]:
     return [q[2:].strip() for q in m.group(1).splitlines() if q.startswith("- ")] if m else []
 
 
+def info_requests(investigation: str) -> list[dict]:
+    """The engine's information requests (kind, question, why, SOQL), one JSON object per line."""
+    m = re.search(r"^Information requests \(one JSON object per line\):\n((?:\{.*\}\n?)+)", investigation or "", re.M)
+    out: list[dict] = []
+    for line in (m.group(1).splitlines() if m else []):
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(r, dict) and r.get("question") and r.get("kind") in ("data", "question", "file"):
+            out.append({"kind": r["kind"], "question": str(r["question"])[:300], "why": str(r.get("why") or "")[:300],
+                        "soql": str(r.get("soql") or "")[:1000] if r["kind"] == "data" else ""})
+    return out
+
+
 def analyse_step(db: Db, dive: dict, ticket: dict) -> None:
     ensure_persona(customer_of(ticket.get("account")), dive["architect_email"], "architect,qa")
     run, app, fx = dive["adlc_run_id"], app_id(dive), str(ADLC_HOME / "fixtures")
@@ -555,9 +600,15 @@ def investigate_step(db: Db, dive: dict, ticket: dict) -> None:
                      "--user", dive["architect_email"], check=False)
     db.event(dive, "investigation", "ai", out[:20000], {"seconds": round(took, 1)})
     questions = open_questions(out) if is_support(dive) else []
-    if questions:
-        # Support ticket: the reviewer answers (the analysis runs again) or skips, then the design.
-        db.event(dive, "info_request", "ai", "\n".join(f"- {q}" for q in questions), {"questions": questions})
+    requests = info_requests(out) if is_support(dive) else []
+    if questions or requests:
+        # Support ticket: each request is answered (saved as an internal note) or skipped on its own;
+        # when none is open the analysis runs again with the answers, or goes on to the design.
+        requests = requests or [{"kind": "question", "question": q, "why": "", "soql": ""} for q in questions]
+        db.add_requests([{**r, "dive_id": dive["id"], "ticket_id": dive["ticket_id"], "round": dive["version"],
+                          "status": "open"} for r in requests])
+        db.event(dive, "info_request", "ai", "\n".join(f"- {r['question']}" for r in requests),
+                 {"questions": [r["question"] for r in requests], "requests": requests})
         db.update(dive["id"], {"stage": "info_request", "pending_action": None, "progress": None,
                                "error": None, "cost_usd": spent(run)})
         return
@@ -568,7 +619,7 @@ def design_step(db: Db, dive: dict, ticket: dict, rerun_note: str | None = None)
     run, fx = dive["adlc_run_id"], str(ADLC_HOME / "fixtures")
     if rerun_note is not None:
         contexts = [e for e in db.events(dive["id"]) if e["kind"] == "context" and e.get("role") in ("ba", "architect")]
-        write_story(dive, ticket, contexts)
+        write_story(dive, ticket, contexts, db.notes(ticket["id"]))
         g = last_gate(db, dive)
         adlc("gate", run, "--reject", "--rationale", rerun_note, "--expected-version", g["version"],
              "--request", g["request"], "--evidence", g["evidence"], "--application", app_id(dive),
@@ -660,8 +711,40 @@ def push_fix(dive: dict, ticket: dict, patch: Path) -> dict:
                      "cockpit. Merge only after the fix review there. After merging, deploy to the sandbox "
                      "org, or the nightly backup overwrites the change.")})
         pr_url = pr["html_url"]
+    files = [f for f in git(work, "diff", "--name-only", "HEAD~1", "HEAD").splitlines() if f.strip()]
     shutil.rmtree(work, ignore_errors=True)
-    return {"fix_branch": branch, "fix_commit": commit, "fix_pr_url": pr_url}
+    return {"fix_branch": branch, "fix_commit": commit, "fix_pr_url": pr_url, "files": files}
+
+
+def pr_comment(dive: dict, body: str) -> None:
+    """A comment on the fix's pull request. Best effort: the ticket keeps the full record."""
+    url = dive.get("fix_pr_url") or ""
+    m = re.match(r"https://github\.com/([^/]+)/([^/]+)/pull/(\d+)", url)
+    if not m:
+        return
+    try:
+        github("POST", f"/repos/{m.group(1)}/{m.group(2)}/issues/{m.group(3)}/comments", {"body": body[:60000]})
+    except Exception as e:  # never fail the step for a comment
+        log(f"{dive['id'][:8]}: could not comment on {url}: {e}")
+
+
+def deploy_list(files: list[str]) -> str:
+    """The changed files, grouped as the components to deploy from sandbox to production."""
+    comps: dict[str, list[str]] = {}
+    for f in files:
+        parts = f.split("/")
+        i = parts.index("default") if "default" in parts else -1
+        kind = parts[i + 1] if 0 <= i < len(parts) - 1 else "other"
+        name = parts[i + 2] if 0 <= i < len(parts) - 2 else parts[-1]
+        name = re.sub(r"\.(cls|trigger|object|field|flow|js|html|css|xml)(-meta\.xml)?$", "", name)
+        name = re.sub(r"-meta$", "", name)
+        if kind == "objects" and len(parts) > i + 4:
+            name = f"{parts[i + 2]}.{re.sub(r'\..*$', '', parts[i + 4])}"
+            kind = f"objects/{parts[i + 3]}"
+        comps.setdefault(kind, [])
+        if name not in comps[kind]:
+            comps[kind].append(name)
+    return "\n".join(f"- **{k}**: {', '.join(v)}" for k, v in sorted(comps.items())) or "- (no files)"
 
 
 def build_step(db: Db, dive: dict, ticket: dict, note: str | None = None, realigned: bool = False,
@@ -689,7 +772,7 @@ def build_step(db: Db, dive: dict, ticket: dict, note: str | None = None, realig
         # goes back to implementation.
         contexts = [e for e in db.events(dive["id"]) if e["kind"] == "context" and e.get("role") in ("ba", "architect")]
         contexts.append({"role": "architect", "actor": reviewer, "body_md": f"Fix review: {note}", "data": {}})
-        write_story(dive, ticket, contexts)
+        write_story(dive, ticket, contexts, db.notes(ticket["id"]))
         if not sent_back:
             adlc("run", "send-back", run, "--to", "implementation", "--reason", note,
                  "--expected-version", run_version(run), "--customer", customer, "--user", reviewer)
@@ -702,13 +785,21 @@ def build_step(db: Db, dive: dict, ticket: dict, note: str | None = None, realig
     db.event(dive, "build", "ai", (out + "\n\n" + out2)[:20000], {"seconds": round(took, 1), "attempt": attempt})
     db.update(dive["id"], {"progress": "Pushing the fix branch to the sandbox repo"})
     pushed = push_fix(dive, ticket, Path(m.group(1).strip()))
+    files = pushed.pop("files", [])
     db.event(dive, "pull_request", "system",
              f"Fix pushed to {pushed['fix_branch']} ({pushed['fix_commit'][:10]}) on the sandbox repo: {pushed['fix_pr_url']}",
-             pushed)
+             {**pushed, "files": files})
     db.update(dive["id"], {**pushed, "progress": "Independent review: a separate agent reads the change"})
     out, took = adlc("reviewer", "review", run, "--code", "--customer", customer, "--user", reviewer)
     head = re.search(r"^Review (\d+) of implementation attempt \d+: (\w+)", out, re.M)
     db.event(dive, "review", "ai", out[:20000], {"seconds": round(took, 1)})
+    pr_comment({**dive, **pushed},
+               f"### Fix attempt {attempt} · commit {pushed['fix_commit'][:10]}\n\n"
+               f"**Components changed (deploy these from sandbox to production once released):**\n{deploy_list(files)}\n\n"
+               f"**Independent AI review (ADLC engine): {head.group(2) if head else 'see the ticket'}**\n\n"
+               f"```\n{out[:20000]}\n```\n\n"
+               "The reviewer decides in the Concierge cockpit (Fix review). Merge only after that, then deploy "
+               "to the sandbox org, or the nightly backup overwrites the change.")
     db.update(dive["id"], {"stage": "fix_review", "pending_action": None, "progress": None, "error": None,
                            "review_number": int(head.group(1)) if head else None,
                            "review_verdict": head.group(2).lower() if head else None,
@@ -808,6 +899,11 @@ def release_step(db: Db, dive: dict, ticket: dict) -> None:
     evidence = [{"id": m.group(2), "title": m.group(3), "status": m.group(1).lower(), "reference": m.group(4)}
                 for m in EVIDENCE.finditer(out)]
     blocked = "BLOCKED" in out or ask is None
+    if digest and digest.group(1) != dive.get("release_digest"):
+        pr_comment(dive, f"### Release package for production ({digest.group(1)[:19]})\n\n"
+                         "What to deploy from sandbox to production, the evidence it needs, risks and recovery, "
+                         "as the ADLC engine prepared it. The reviewer approves it in the Concierge cockpit.\n\n"
+                         f"```\n{out[:30000]}\n```")
     db.event(dive, "release", "ai", out[:30000], {
         "evidence": evidence, "blocked": blocked,
         "approve": {"digest": ask.group(1), "version": ask.group(2), "request": ask.group(3),
@@ -908,7 +1004,7 @@ def handle(db: Db, dive: dict) -> None:
                                    "progress": None, "error": None})
     elif action == "answer_info":
         contexts = [e for e in db.events(dive["id"]) if e["kind"] == "context" and e.get("role") in ("ba", "architect")]
-        write_story(dive, ticket, contexts)
+        write_story(dive, ticket, contexts, db.notes(ticket["id"]))
         # The impact is done (the engine has moved on to design): the investigation reads the
         # code again with the reviewer's answer in the ticket.
         investigate_step(db, dive, ticket)
@@ -920,7 +1016,7 @@ def handle(db: Db, dive: dict) -> None:
         # The design shown came from a saved analysis; the engine has no design gate to reject.
         # Run the normal analysis from the scope, with the architect's context in the incident.
         contexts = [e for e in db.events(dive["id"]) if e["kind"] == "context" and e.get("role") in ("ba", "architect")]
-        write_story(dive, ticket, contexts)
+        write_story(dive, ticket, contexts, db.notes(ticket["id"]))
         analyse_step(db, dive, ticket)
     elif action == "rerun_design":
         design_step(db, dive, ticket, f"Context added: {note}")

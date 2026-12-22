@@ -370,10 +370,11 @@ export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachm
           )}
 
           {!running && !dive.error && dive.stage === 'info_request' && (
-            <InfoRequestCard key={`${dive.id}:${dive.version}`} owner={dive.architect_email} me={me} busy={busy}
+            <InfoRequestCard key={`${dive.id}:${dive.version}`} diveId={dive.id} owner={dive.architect_email} me={me} busy={busy}
               questions={((latest('info_request')?.data as { questions?: string[] } | undefined)?.questions) ?? []}
               investigation={latest('investigation')?.body_md ?? ''}
-              onAnswer={(text, skip) => call('code_dive_answer_info', { p_dive_id: dive.id, p_text: text, p_skip: skip })} />
+              onAnswer={(text, skip) => call('code_dive_answer_info', { p_dive_id: dive.id, p_text: text, p_skip: skip })}
+              onAnswerOne={(id, text, skip) => call('code_dive_answer_request', { p_request_id: id, p_text: text, p_skip: skip })} />
           )}
 
           {!running && !dive.error && dive.stage === 'drift_blocked' && (
@@ -637,42 +638,123 @@ function readinessOf(ev?: DiveEvent): ReadinessData {
   return r ?? parseReadinessText(ev?.body_md ?? '');
 }
 
-/** Support ticket: the investigation left questions about this ticket. The reviewer answers (the
- * investigation runs again with the answer) or skips them (the design is drafted). */
-function InfoRequestCard({ owner, me, busy, questions, investigation, onAnswer }: {
-  owner: string | null; me: string; busy: boolean; questions: string[]; investigation: string;
+interface AiRequest {
+  id: string; round: number; kind: 'data' | 'question' | 'file'; question: string; why: string; soql: string;
+  status: 'open' | 'answered' | 'skipped'; answer: string | null; answered_by: string | null;
+}
+const REQUEST_KIND: Record<AiRequest['kind'], string> = { data: 'Data (SOQL)', question: 'Decision', file: 'File' };
+
+/** Support ticket: the investigation needs what the code cannot show. Each request (data with a
+ * read-only SOQL query to run in your own Salesforce session, a decision, or a file) is answered or
+ * skipped on its own, and every answer is saved as an internal note the AI reads. When none is open,
+ * the analysis runs again with the answers (or, all skipped, the design is drafted). A deep dive that
+ * raised plain questions before requests existed is answered in one go, as before. */
+function InfoRequestCard({ diveId, owner, me, busy, questions, investigation, onAnswer, onAnswerOne }: {
+  diveId: string; owner: string | null; me: string; busy: boolean; questions: string[]; investigation: string;
   onAnswer: (text: string, skip: boolean) => Promise<boolean>;
+  onAnswerOne: (id: string, text: string, skip: boolean) => Promise<boolean>;
 }) {
   const mine = !!owner && owner.toLowerCase() === me;
   const [text, setText] = useState('');
   const [showInvestigation, setShowInvestigation] = useState(false);
+  const [requests, setRequests] = useState<AiRequest[] | null>(null);
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [copied, setCopied] = useState<string | null>(null);
+
+  const loadRequests = useCallback(async () => {
+    const { data, error } = await supabase.from('ticket_ai_requests').select('*').eq('dive_id', diveId).order('created_at');
+    const rows = error ? [] : ((data ?? []) as AiRequest[]);
+    const round = Math.max(...rows.map((r) => r.round), -1);
+    setRequests(rows.filter((r) => r.round === round));
+  }, [diveId]);
+  useEffect(() => {
+    const t = window.setTimeout(() => void loadRequests(), 0);
+    return () => window.clearTimeout(t);
+  }, [loadRequests]);
+
+  const answerOne = async (id: string, skip: boolean) => {
+    if (await onAnswerOne(id, drafts[id] ?? '', skip)) await loadRequests();
+  };
+  const copy = async (id: string, soql: string) => {
+    try { await navigator.clipboard.writeText(soql); setCopied(id); window.setTimeout(() => setCopied(null), 1500); } catch { /* ignore */ }
+  };
+  const open = (requests ?? []).filter((r) => r.status === 'open').length;
+
   return (
     <div className="rounded border border-amber-300 bg-amber-50/60 p-3">
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-sm font-semibold text-ink">The AI needs more information</span>
+        {requests && requests.length > 0 && <span className="text-xs text-muted">{open} of {requests.length} open</span>}
         <span className="ml-auto text-xs text-muted">{mine ? 'Your answer' : `Waiting for ${owner ?? '—'} (reviewer)`}</span>
       </div>
-      <p className="mt-1 text-[11px] text-muted">
-        The investigation read the code and left these questions about this ticket. Answer them here (from what you know, or after asking the client),
-        and the investigation runs again with your answer. Or skip them, and the design is drafted with them open.
-      </p>
-      <ol className="mt-2 list-decimal space-y-1 pl-5 text-sm text-ink">
-        {questions.map((q) => <li key={q}>{q}</li>)}
-      </ol>
+      {requests && requests.length > 0 ? (
+        <>
+          <p className="mt-1 text-[11px] text-muted">
+            The code alone cannot answer these. Answer each one, or skip it. For data, run the SOQL in your own Salesforce session
+            and paste what it returns: the AI never runs it and never logs in. Every answer is saved as an internal note on the ticket.
+            When none is open, the analysis runs again with the answers.
+          </p>
+          <ol className="mt-2 space-y-2">
+            {requests.map((r, i) => (
+              <li key={r.id} className="rounded border border-line bg-surface p-2 text-sm">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-semibold text-muted">{i + 1}.</span>
+                  <span className="rounded bg-violet-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-violet-900">{REQUEST_KIND[r.kind]}</span>
+                  <span className="font-medium text-ink">{r.question}</span>
+                  {r.status !== 'open' && (
+                    <span className={`ml-auto rounded px-1.5 py-0.5 text-[10px] font-semibold ${r.status === 'answered' ? 'bg-emerald-100 text-emerald-900' : 'bg-surface-2 text-muted'}`}>
+                      {r.status === 'answered' ? 'Answered' : 'Skipped'}{r.answered_by ? ` by ${r.answered_by}` : ''}
+                    </span>
+                  )}
+                </div>
+                {r.why && <p className="mt-1 text-xs text-muted">Why: {r.why}</p>}
+                {r.soql && (
+                  <div className="mt-1 flex items-start gap-2">
+                    <pre className="min-w-0 flex-1 overflow-x-auto whitespace-pre-wrap rounded bg-surface-2 p-1.5 text-[11px] text-ink">{r.soql}</pre>
+                    <Button size="sm" variant="ghost" onClick={() => void copy(r.id, r.soql)}>{copied === r.id ? 'Copied' : 'Copy'}</Button>
+                  </div>
+                )}
+                {r.status !== 'open' && r.answer && <p className="mt-1 whitespace-pre-wrap text-xs text-ink/80">{r.answer}</p>}
+                {r.status === 'open' && mine && (
+                  <div className="mt-2 space-y-1.5">
+                    <Textarea rows={r.kind === 'data' ? 4 : 2} value={drafts[r.id] ?? ''}
+                      onChange={(e) => setDrafts((d) => ({ ...d, [r.id]: e.target.value }))}
+                      placeholder={r.kind === 'data' ? 'Paste what the query returned (or a summary of it).' : 'Your answer. To widen what the AI looks at, say so here.'} />
+                    <div className="flex flex-wrap gap-2">
+                      <Button size="sm" disabled={busy || !(drafts[r.id] ?? '').trim()} onClick={() => void answerOne(r.id, false)}><MessageSquarePlus size={12} /> Answer</Button>
+                      <Button size="sm" variant="ghost" disabled={busy} onClick={() => void answerOne(r.id, true)}><X size={12} /> Skip</Button>
+                    </div>
+                  </div>
+                )}
+              </li>
+            ))}
+          </ol>
+        </>
+      ) : (
+        <>
+          <p className="mt-1 text-[11px] text-muted">
+            The investigation read the code and left these questions about this ticket. Answer them here (from what you know, or after asking the client),
+            and the investigation runs again with your answer. Or skip them, and the design is drafted with them open. The answer is saved as an internal note.
+          </p>
+          <ol className="mt-2 list-decimal space-y-1 pl-5 text-sm text-ink">
+            {questions.map((q) => <li key={q}>{q}</li>)}
+          </ol>
+          {mine && requests !== null && (
+            <div className="mt-3 space-y-2">
+              <Textarea rows={4} value={text} onChange={(e) => setText(e.target.value)}
+                placeholder="Answer each question by its number. To widen what the AI looks at, say so here." />
+              <div className="flex flex-wrap gap-2">
+                <Button size="sm" disabled={busy || !text.trim()} onClick={() => void onAnswer(text, false)}><MessageSquarePlus size={12} /> Answer and rerun</Button>
+                <Button size="sm" variant="ghost" disabled={busy} onClick={() => void onAnswer(text, true)}><X size={12} /> Skip the questions</Button>
+              </div>
+            </div>
+          )}
+        </>
+      )}
       <button type="button" className="mt-2 flex items-center gap-1 text-xs font-medium text-violet-900" onClick={() => setShowInvestigation((v) => !v)}>
         {showInvestigation ? <ChevronUp size={12} /> : <ChevronDown size={12} />} What the investigation found
       </button>
       {showInvestigation && <pre className="mt-1 max-h-80 overflow-auto whitespace-pre-wrap rounded bg-surface p-2 text-[11px] text-ink">{investigation}</pre>}
-      {mine && (
-        <div className="mt-3 space-y-2">
-          <Textarea rows={4} value={text} onChange={(e) => setText(e.target.value)}
-            placeholder="Answer each question by its number. To widen what the AI looks at, say so here." />
-          <div className="flex flex-wrap gap-2">
-            <Button size="sm" disabled={busy || !text.trim()} onClick={() => void onAnswer(text, false)}><MessageSquarePlus size={12} /> Answer and rerun</Button>
-            <Button size="sm" variant="ghost" disabled={busy} onClick={() => void onAnswer(text, true)}><X size={12} /> Skip the questions</Button>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

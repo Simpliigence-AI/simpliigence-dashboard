@@ -1,0 +1,113 @@
+name: ADLC sandbox deploy
+
+# ---------------------------------------------------------------------------
+# Deploys a ticket's fix branch to the SANDBOX org, started by the ADLC deep
+# dive worker after the reviewer approves the fix in the Concierge cockpit.
+# It deploys only the files the fix changed, with the same JWT login the
+# nightly backup uses (SF_CONSUMER_KEY, SF_JWT_PRIVATE_KEY, SF_USERNAME,
+# SF_LOGIN_URL). Sandbox only: never add production secrets to this repo.
+#
+# The worker adds this file to the sandbox repo's default branch the first
+# time it deploys, and updates it when the worker's copy changes. It runs from
+# the default branch and checks out the fix commit it is given.
+# ---------------------------------------------------------------------------
+
+run-name: ADLC sandbox deploy ${{ inputs.dive }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      dive:
+        description: Deep dive reference (set by the worker)
+        required: true
+      ref:
+        description: The fix commit to deploy (set by the worker)
+        required: true
+      paths:
+        description: Changed source paths, one per line (set by the worker)
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: adlc-sandbox-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy the fix to the sandbox org
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout the fix commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install Salesforce CLI
+        run: npm install --global @salesforce/cli
+
+      - name: Check the paths
+        env:
+          PATHS: ${{ inputs.paths }}
+        run: |
+          : > deploy-paths.txt
+          while IFS= read -r p; do
+            p="$(printf '%s' "$p" | tr -d '\r')"
+            [ -z "$p" ] && continue
+            case "$p" in
+              *..*|/*) echo "refused path: $p"; exit 1 ;;
+            esac
+            [ -e "$p" ] || { echo "not in the branch: $p"; exit 1; }
+            printf '%s\n' "$p" >> deploy-paths.txt
+          done <<< "$PATHS"
+          [ -s deploy-paths.txt ] || { echo "nothing to deploy"; exit 1; }
+          cat deploy-paths.txt
+
+      - name: Write JWT private key
+        env:
+          SF_JWT_PRIVATE_KEY: ${{ secrets.SF_JWT_PRIVATE_KEY }}
+        run: |
+          umask 077
+          printf '%s' "$SF_JWT_PRIVATE_KEY" > server.key
+
+      - name: Log in to the sandbox (JWT)
+        env:
+          SF_CONSUMER_KEY: ${{ secrets.SF_CONSUMER_KEY }}
+          SF_USERNAME: ${{ secrets.SF_USERNAME }}
+          SF_LOGIN_URL: ${{ secrets.SF_LOGIN_URL }}
+        run: |
+          sf org login jwt --client-id "$SF_CONSUMER_KEY" --jwt-key-file server.key \
+            --username "$SF_USERNAME" --instance-url "$SF_LOGIN_URL" --alias sandbox --set-default
+          rm -f server.key
+          sf data query --query "SELECT IsSandbox FROM Organization" --json > org.json
+          node -e 'const r = JSON.parse(require("fs").readFileSync("org.json", "utf8")); process.exit(r.result.records[0].IsSandbox === true ? 0 : 1)' \
+            || { echo "The org these secrets log in to is not a sandbox. Nothing deployed."; exit 1; }
+
+      - name: Deploy
+        run: |
+          args=()
+          while IFS= read -r p; do args+=(--source-dir "$p"); done < deploy-paths.txt
+          set +e
+          sf project deploy start "${args[@]}" --target-org sandbox --wait 60 --json > deploy-result.json
+          code=$?
+          set -e
+          node -e '
+            const r = JSON.parse(require("fs").readFileSync("deploy-result.json", "utf8"));
+            const res = r.result || {};
+            const lines = [];
+            lines.push(`ADLC-DEPLOY status=${res.status || r.name || "Failed"} id=${res.id || ""}`);
+            for (const f of (res.files || [])) lines.push(`ADLC-DEPLOY file ${f.state} ${f.type} ${f.fullName}${f.error ? ": " + f.error : ""}`);
+            const fails = (res.details && res.details.componentFailures) || [];
+            for (const f of [].concat(fails)) lines.push(`ADLC-DEPLOY problem ${f.fileName || f.fullName}${f.lineNumber ? " (line " + f.lineNumber + ")" : ""}: ${f.problem}`);
+            if (!res.status && r.message) lines.push(`ADLC-DEPLOY problem ${r.message}`);
+            console.log(lines.join("\n"));
+          '
+          exit $code

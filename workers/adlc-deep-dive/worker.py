@@ -28,6 +28,7 @@ Environment
     POLL_SECONDS         default 5
 """
 
+import base64
 import json
 import os
 import re
@@ -708,8 +709,9 @@ def push_fix(dive: dict, ticket: dict, patch: Path) -> dict:
             "title": f"Ticket #{ticket.get('ticket_number')}: {ticket.get('subject') or 'fix'}",
             "head": branch, "base": base, "draft": True,
             "body": ("Fix built by the ADLC engine from the design the reviewer approved in the Concierge "
-                     "cockpit. Merge only after the fix review there. After merging, deploy to the sandbox "
-                     "org, or the nightly backup overwrites the change.")})
+                     "cockpit. Do not merge by hand: once the reviewer approves the fix there, it is deployed "
+                     "to the sandbox org from this branch, and this pull request is merged when the developer "
+                     "has confirmed it in the sandbox (the test plan).")})
         pr_url = pr["html_url"]
     files = [f for f in git(work, "diff", "--name-only", "HEAD~1", "HEAD").splitlines() if f.strip()]
     shutil.rmtree(work, ignore_errors=True)
@@ -726,6 +728,150 @@ def pr_comment(dive: dict, body: str) -> None:
         github("POST", f"/repos/{m.group(1)}/{m.group(2)}/issues/{m.group(3)}/comments", {"body": body[:60000]})
     except Exception as e:  # never fail the step for a comment
         log(f"{dive['id'][:8]}: could not comment on {url}: {e}")
+
+
+DEPLOY_WORKFLOW = "adlc-sandbox-deploy.yml"
+WORKFLOW_SRC = Path(__file__).resolve().parent / "github" / DEPLOY_WORKFLOW
+DEPLOY_WAIT = 75 * 60
+
+
+def pr_parts(dive: dict) -> tuple[str, str, int]:
+    m = re.match(r"https://github\.com/([^/]+)/([^/]+)/pull/(\d+)", dive.get("fix_pr_url") or "")
+    if not m:
+        raise RuntimeError("the fix has no pull request on the sandbox repo")
+    return m.group(1), m.group(2), int(m.group(3))
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):  # the log URL is signed: fetch it without our token
+        return None
+
+
+def github_log(path: str) -> str:
+    """A job's plain-text log (GitHub answers with a redirect to a signed URL)."""
+    req = urllib.request.Request("https://api.github.com" + path, headers={
+        "Authorization": f"Bearer {push_token()}", "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "adlc-deep-dive-worker"})
+    try:
+        with urllib.request.build_opener(_NoRedirect).open(req, timeout=60) as r:
+            return r.read().decode(errors="replace")
+    except urllib.error.HTTPError as e:
+        if e.code not in (301, 302, 303, 307, 308) or not e.headers.get("Location"):
+            return ""
+        with urllib.request.urlopen(e.headers["Location"], timeout=60) as r:
+            return r.read().decode(errors="replace")
+
+
+def github_graphql(query: str, variables: dict) -> dict:
+    out = github("POST", "/graphql", {"query": query, "variables": variables}) or {}
+    if out.get("errors"):
+        raise RuntimeError(f"GitHub: {out['errors'][0].get('message')}")
+    return out.get("data") or {}
+
+
+def ensure_deploy_workflow(owner: str, repo: str, base: str) -> None:
+    """The sandbox deploy workflow on the sandbox repo's default branch, as this worker has it."""
+    path = f"/repos/{owner}/{repo}/contents/.github/workflows/{DEPLOY_WORKFLOW}"
+    want = WORKFLOW_SRC.read_text()
+    try:
+        cur = github("GET", f"{path}?ref={urllib.parse.quote(base)}")
+    except RuntimeError as e:
+        if ": 404 " not in str(e):
+            raise
+        cur = None
+    if cur and base64.b64decode(cur.get("content") or "").decode(errors="replace") == want:
+        return
+    try:
+        github("PUT", path, {"message": "ADLC: sandbox deploy workflow (deploys a reviewed fix to the sandbox org)",
+                             "content": base64.b64encode(want.encode()).decode(), "branch": base,
+                             **({"sha": cur["sha"]} if cur else {})})
+    except RuntimeError as e:
+        raise RuntimeError(f"could not add the sandbox deploy workflow to {owner}/{repo} ({e}). The sandbox push "
+                           "token needs Workflows: read and write, and Actions: read and write, on this repo.")
+
+
+def sandbox_deploy_step(db: Db, dive: dict, ticket: dict) -> None:
+    """Deploy the reviewed fix to the sandbox org, from the sandbox repo's own GitHub Action (the same
+    JWT login as the nightly backup: this worker never holds a Salesforce login). Only the files the
+    fix changed are deployed. The pull request is merged later, once the fix is confirmed in testing."""
+    owner, repo, number = pr_parts(dive)
+    db.update(dive["id"], {"stage": "sandbox_deploy", "progress": "Deploying the fix to the sandbox org"})
+    pr = github("GET", f"/repos/{owner}/{repo}/pulls/{number}")
+    base, commit = pr["base"]["ref"], pr["head"]["sha"]
+    cmp = github("GET", f"/repos/{owner}/{repo}/compare/{urllib.parse.quote(base)}...{commit}")
+    files = cmp.get("files") or []
+    deploy = [f["filename"] for f in files if f.get("status") != "removed"]
+    removed = [f["filename"] for f in files if f.get("status") == "removed"]
+    if not deploy:
+        raise RuntimeError("the fix changes no file that can be deployed")
+    ensure_deploy_workflow(owner, repo, base)
+    tag = f"{dive['id'][:8]}-{int(time.time())}"
+    github("POST", f"/repos/{owner}/{repo}/actions/workflows/{DEPLOY_WORKFLOW}/dispatches",
+           {"ref": base, "inputs": {"dive": tag, "ref": commit, "paths": "\n".join(deploy)}})
+    run, started = None, time.monotonic()
+    while time.monotonic() - started < DEPLOY_WAIT:
+        time.sleep(15)
+        if run is None:
+            runs = github("GET", f"/repos/{owner}/{repo}/actions/workflows/{DEPLOY_WORKFLOW}/runs"
+                                 "?event=workflow_dispatch&per_page=30").get("workflow_runs") or []
+            run = next((r for r in runs if tag in (r.get("display_title") or "")), None)
+            if run is None:
+                if time.monotonic() - started > 300:
+                    raise RuntimeError(f"the sandbox deploy did not start on {owner}/{repo} (is Actions enabled?)")
+                continue
+            db.update(dive["id"], {"progress": f"Deploying the fix to the sandbox org: {run['html_url']}"})
+        run = github("GET", f"/repos/{owner}/{repo}/actions/runs/{run['id']}")
+        if run.get("status") == "completed":
+            break
+    else:
+        raise RuntimeError(f"the sandbox deploy took longer than {DEPLOY_WAIT // 60} minutes: {run and run.get('html_url')}")
+    jobs = github("GET", f"/repos/{owner}/{repo}/actions/runs/{run['id']}/jobs").get("jobs") or []
+    text = github_log(f"/repos/{owner}/{repo}/actions/jobs/{jobs[0]['id']}/logs") if jobs else ""
+    lines = [l.split("ADLC-DEPLOY ", 1)[1] for l in text.splitlines()
+             if "ADLC-DEPLOY " in l and "console.log" not in l and "lines.push" not in l]
+    ok = run.get("conclusion") == "success"
+    report = "\n".join(lines) or "\n".join(text.splitlines()[-25:])
+    if not ok:
+        db.event(dive, "sandbox_deploy", "system", f"Sandbox deploy failed ({run['html_url']}):\n{report[:8000]}",
+                 {"ok": False, "run": run["html_url"], "commit": commit})
+        pr_comment(dive, f"### Sandbox deploy failed\n\nRun: {run['html_url']}\n\n```\n{report[:20000]}\n```")
+        raise RuntimeError(f"The sandbox deploy failed: {report[:1200]}\nRun: {run['html_url']}\nFix what it "
+                           "reports and Retry, or send the fix back to be built again with what must change.")
+    note = (f"\n\nNot deployed (deleted by the fix, remove by hand in the sandbox): {', '.join(removed)}"
+            if removed else "")
+    db.event(dive, "sandbox_deploy", "system",
+             f"Deployed to the sandbox org from commit {commit[:10]} ({run['html_url']}).\n\n{report[:8000]}{note}",
+             {"ok": True, "run": run["html_url"], "commit": commit, "files": deploy, "removed": removed})
+    pr_comment(dive, f"### Deployed to the sandbox org\n\nCommit {commit[:10]}, run {run['html_url']}.\n\n"
+                     f"**Components:**\n{deploy_list(deploy)}{note}\n\nThe developer now confirms the fix in "
+                     "the sandbox (the test plan in the Concierge cockpit). This pull request is merged once that "
+                     "passes.")
+    db.update(dive["id"], {"sandbox_deploy_commit": commit, "sandbox_deploy_url": run["html_url"]})
+    test_plan_step(db, {**dive, "sandbox_deploy_commit": commit}, ticket)
+
+
+def merge_fix(db: Db, dive: dict) -> None:
+    """Merge the fix's pull request once the developer confirmed it in the sandbox: the commit that was
+    deployed and tested, nothing newer. A merge that fails is reported; the release goes on."""
+    try:
+        owner, repo, number = pr_parts(dive)
+        pr = github("GET", f"/repos/{owner}/{repo}/pulls/{number}")
+        if pr.get("merged"):
+            return
+        tested = dive.get("sandbox_deploy_commit")
+        if tested and pr["head"]["sha"] != tested:
+            raise RuntimeError(f"the branch moved after the sandbox deploy ({tested[:10]} was tested)")
+        if pr.get("draft"):
+            github_graphql("mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) "
+                           "{ pullRequest { id } } }", {"id": pr["node_id"]})
+        github("PUT", f"/repos/{owner}/{repo}/pulls/{number}/merge",
+               {"merge_method": "squash", "sha": pr["head"]["sha"],
+                "commit_title": f"{pr['title']} (#{number})"})
+        db.event(dive, "sandbox_deploy", "system", f"Pull request merged after the sandbox tests passed: {pr['html_url']}",
+                 {"ok": True, "merged": True})
+    except Exception as e:
+        db.event(dive, "sandbox_deploy", "system", f"Could not merge the pull request ({e}). Merge it by hand.",
+                 {"ok": False, "merged": False})
 
 
 def deploy_list(files: list[str]) -> str:
@@ -798,8 +944,8 @@ def build_step(db: Db, dive: dict, ticket: dict, note: str | None = None, realig
                f"**Components changed (deploy these from sandbox to production once released):**\n{deploy_list(files)}\n\n"
                f"**Independent AI review (ADLC engine): {head.group(2) if head else 'see the ticket'}**\n\n"
                f"```\n{out[:20000]}\n```\n\n"
-               "The reviewer decides in the Concierge cockpit (Fix review). Merge only after that, then deploy "
-               "to the sandbox org, or the nightly backup overwrites the change.")
+               "The reviewer decides in the Concierge cockpit (Fix review). Once approved, the fix is deployed "
+               "to the sandbox org and merged after the developer confirms it there.")
     db.update(dive["id"], {"stage": "fix_review", "pending_action": None, "progress": None, "error": None,
                            "review_number": int(head.group(1)) if head else None,
                            "review_verdict": head.group(2).lower() if head else None,
@@ -807,10 +953,14 @@ def build_step(db: Db, dive: dict, ticket: dict, note: str | None = None, realig
 
 
 def apply_fix_review(db: Db, dive: dict) -> None:
-    """The reviewer approved the fix. A blocked engine review is overridden with their reason."""
+    """The reviewer approved the fix. A blocked engine review is overridden with their reason, then the
+    fix is deployed to the sandbox org (a retry after a failed deploy goes straight to the deploy)."""
     p = dive.get("action_payload") or {}
     if (p.get("by") or "").lower() != (dive.get("architect_email") or "").lower():
         raise RuntimeError("the fix review was not decided by the reviewer")
+    if dive.get("stage") == "sandbox_deploy":
+        sandbox_deploy_step(db, dive, db.ticket(dive["ticket_id"]))
+        return
     if dive.get("review_verdict") != "passed" and dive.get("review_number"):
         out, _ = adlc("reviewer", "override", dive["adlc_run_id"], "--review", str(dive["review_number"]),
                       "--rationale", p.get("note") or "Accepted by the reviewer",
@@ -818,7 +968,7 @@ def apply_fix_review(db: Db, dive: dict) -> None:
                       "--user", dive["architect_email"])
         db.event(dive, "gate", "system", f"Engine recorded the override: {out.splitlines()[0] if out else ''}",
                  {"engine": out[:2000]})
-    test_plan_step(db, dive, db.ticket(dive["ticket_id"]))
+    sandbox_deploy_step(db, dive, db.ticket(dive["ticket_id"]))
 
 
 SCENARIO = re.compile(r"^\s+\[[^\]]*\]\s+(S\d+) \(([^,]+), ([^)]+)\) (.*)$", re.M)
@@ -863,6 +1013,7 @@ def record_tests(db: Db, dive: dict, ticket: dict) -> None:
         # not every scenario is recorded yet (or one is blocked): testing stays open
         db.update(dive["id"], {"pending_action": None, "progress": None, "error": None})
         return
+    merge_fix(db, dive)
     release_step(db, dive, ticket)
 
 

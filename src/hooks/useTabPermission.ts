@@ -17,6 +17,9 @@ export interface TabPermission {
   loading: boolean;
 }
 
+/** Waits between tries when the server doesn't answer. After the last, treat as no access. */
+const RETRY_MS = [1000, 2000, 4000, 8000, 15000, 30000];
+
 const cache = new Map<string, Promise<Omit<TabPermission, 'loading'>>>();
 
 function fetchPermission(email: string, tabKey: string) {
@@ -48,10 +51,19 @@ export function useTabPermission(tabKey: string): TabPermission {
   useEffect(() => {
     let alive = true;
     if (!email) return;
-    fetchPermission(email, tabKey)
-      .then((p) => { if (alive) setState({ ...p, loading: false }); })
-      .catch(() => { if (alive) setState({ canView: false, canEdit: false, canApprove: false, loading: false }); });
-    return () => { alive = false; };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const load = (n: number) => {
+      fetchPermission(email, tabKey)
+        .then((p) => { if (alive) setState({ ...p, loading: false }); })
+        .catch(() => {
+          if (!alive) return;
+          // A stalled server is not "no access": pages redirect on that, so try again first.
+          if (n < RETRY_MS.length) timer = setTimeout(() => load(n + 1), RETRY_MS[n]);
+          else setState({ canView: false, canEdit: false, canApprove: false, loading: false });
+        });
+    };
+    load(0);
+    return () => { alive = false; clearTimeout(timer); };
   }, [email, tabKey]);
 
   return email ? state : { canView: false, canEdit: false, canApprove: false, loading: true };

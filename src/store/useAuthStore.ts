@@ -69,8 +69,18 @@ interface AuthState {
  *   1. Never run two loads at once.
  *   2. `loading` is a COLD-START flag only. Once we have a profile, a
  *      refresh happens silently in the background and nothing unmounts.
+ *
+ * And one keeps it honest: a failed read is not an answer. When the server
+ * stalls, the load retries until it gets through instead of settling on "no
+ * profile", which sent admins from Current Projects back to the Dashboard
+ * until they reloaded (22 Dec 2026).
  */
 let profileLoadInFlight = false;
+/** Bumped on sign-out, so a load still retrying for that person stops. */
+let profileRun = 0;
+const RETRY_MS = [1000, 2000, 4000, 8000, 15000];
+const READ_TIMEOUT_MS = 15000;
+const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 export const useAuthStore = create<AuthState>((set, get) => ({
   currentUser: null,
@@ -83,18 +93,28 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     // Cold start only — a warm refresh must not blank the page out.
     const warm = get().currentUser !== null;
     if (!warm) set({ loading: true });
-    try {
-      const { data: sess } = await supabase.auth.getUser();
-      const user = sess.user;
+    const run = profileRun;
+
+    /** One attempt. Throws when the server didn't answer; the caller retries. */
+    const attempt = async () => {
+      // The stored session, not getUser(): no network call to fail. What the
+      // person can actually read is still decided by RLS on the server.
+      const { data: sess, error: sessError } = await supabase.auth.getSession();
+      if (sessError) throw sessError;
+      if (run !== profileRun) return;
+      const user = sess.session?.user;
       if (!user || !user.email) {
         set({ currentUser: null, loading: false });
         return;
       }
-      const { data: row } = await supabase
+      const { data: row, error } = await supabase
         .from('authorized_users')
         .select('email, full_name, is_admin, role, employee_code, manager_email, avatar_url, gender, can_view_financials')
         .eq('email', user.email)
+        .abortSignal(AbortSignal.timeout(READ_TIMEOUT_MS))
         .maybeSingle();
+      if (error) throw new Error(error.message);
+      if (run !== profileRun) return;
       const role: UserRole = (row?.role as UserRole | undefined) ?? (row?.is_admin ? 'admin' : 'employee');
       // Canonical admin flag: either the `is_admin` column OR role='admin'. This is
       // the single source of truth for every admin gate (sidebar + AdminOnly), so
@@ -115,12 +135,18 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         },
         loading: false,
       });
-    } catch (e) {
-      console.warn('[auth] loadCurrentUser failed:', (e as Error).message);
-      set({ loading: false });
-    } finally {
-      profileLoadInFlight = false;
+    };
+
+    for (let n = 0; run === profileRun; n++) {
+      try {
+        await attempt();
+        break;
+      } catch (e) {
+        console.warn('[auth] loadCurrentUser failed, retrying:', (e as Error).message);
+        await wait(RETRY_MS[Math.min(n, RETRY_MS.length - 1)]);
+      }
     }
+    if (run === profileRun) profileLoadInFlight = false;
   },
 
   async loadDirectory() {
@@ -165,7 +191,11 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     set({ directory: { ...get().directory, [k]: next } });
   },
 
-  clear() { set({ currentUser: null }); },
+  clear() {
+    profileRun += 1;
+    profileLoadInFlight = false;
+    set({ currentUser: null, loading: false });
+  },
 }));
 
 /** Lookup a profile by email. Falls back to a synthetic one based on the email

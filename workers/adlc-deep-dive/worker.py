@@ -151,6 +151,11 @@ class Db:
         path = urllib.parse.quote(row["storage_path"])
         return row["file_name"], self._call("GET", f"/storage/v1/object/ticket-attachments/{path}", raw=True)
 
+    def attachment_row(self, attachment_id: str, ticket_id: str) -> dict | None:
+        rows = self._call("GET", "/rest/v1/ticket_attachments?select=id,file_name,content_type,size_bytes,storage_path"
+                          f"&id=eq.{urllib.parse.quote(attachment_id)}&ticket_id=eq.{urllib.parse.quote(ticket_id)}")
+        return rows[0] if rows else None
+
 
 # --- the engine ---------------------------------------------------------------------------
 
@@ -991,30 +996,153 @@ def test_plan_step(db: Db, dive: dict, ticket: dict) -> None:
 
 
 def record_tests(db: Db, dive: dict, ticket: dict) -> None:
-    """Record what the person saw for each scenario. A failure sends the fix back to be built
-    again; when every scenario passed or was waived, testing completes and the release is prepared."""
+    """Record what the developer saw for each scenario, with its evidence. A failure sends the fix back
+    to be built again; when every scenario passed or was waived, the AI checks the evidence."""
     p = dive.get("action_payload") or {}
     customer, run, plan = customer_of(ticket.get("account")), dive["adlc_run_id"], str(dive["test_plan_number"])
     who = (p.get("by") or "").lower()
     ensure_persona(customer, who, "qa")
     for r in p.get("results") or []:
+        files = len(r.get("attachments") or [])
+        note = (r.get("note") or "") + (f" [{files} evidence file(s) on the ticket]" if files else "")
         adlc("tester", "record", run, "--plan", plan, "--scenario", r["scenario"], "--result", r["result"],
-             "--note", r.get("note") or "", "--customer", customer, "--user", who)
+             "--note", note.strip(), "--customer", customer, "--user", who)
     failed = [r for r in p.get("results") or [] if r["result"] == "fail"]
     if failed:
         why = "; ".join(f"{r['scenario']}: {r.get('note')}" for r in failed)
         adlc("tester", "rework", run, "--plan", plan, "--rationale", why, "--customer", customer,
              "--user", dive["architect_email"])
+        db.update(dive["id"], {"evidence_gaps": None})
         build_step(db, dive, ticket, note=f"Tests failed: {why}", sent_back=True)
         return
-    out, _ = adlc("tester", "complete", run, "--plan", plan, "--customer", customer, "--user", who, check=False)
+    finish_testing(db, dive, ticket, who)
+
+
+def latest_results(db: Db, dive: dict) -> tuple[str, list[dict], dict[str, dict]]:
+    """The current test plan, its scenarios, and the latest result recorded for each."""
+    evs = db.events(dive["id"])
+    plan_ev = next((e for e in reversed(evs) if e["kind"] == "test_plan"), None) or {}
+    scenarios = (plan_ev.get("data") or {}).get("scenarios") or []
+    latest: dict[str, dict] = {}
+    for e in evs:
+        d = e.get("data") or {}
+        if e["kind"] == "test_result" and d.get("results") and d.get("plan") == dive.get("test_plan_number"):
+            for r in d["results"]:
+                latest[r["scenario"]] = {**r, "by": e.get("actor")}
+    return plan_ev.get("body_md") or "", scenarios, latest
+
+
+def finish_testing(db: Db, dive: dict, ticket: dict, who: str, accepted: str | None = None) -> None:
+    """Testing completes when every scenario passed or was waived and the AI check of the evidence found
+    no gap (or the reviewer accepted the gaps). Then the pull request is merged and the release prepared."""
+    customer, run, plan = customer_of(ticket.get("account")), dive["adlc_run_id"], str(dive["test_plan_number"])
+    plan_text, scenarios, latest = latest_results(db, dive)
+    open_ = [s["id"] for s in scenarios if (latest.get(s["id"]) or {}).get("result") not in ("pass", "waived")]
+    if open_:
+        # not every scenario is recorded yet (or one is blocked): testing stays open
+        db.update(dive["id"], {"pending_action": None, "progress": None, "error": None, "evidence_gaps": None})
+        return
+    if accepted is None:
+        db.update(dive["id"], {"progress": "AI check: reading the test evidence against the plan and the ticket"})
+        checks, took = evidence_check(db, dive, ticket, plan_text, scenarios, latest)
+        gaps = [c for c in checks if c["verdict"] != "supported"]
+        body = "\n".join(f"{c['scenario']}: {c['verdict']}. {c['reason']}" for c in checks)
+        db.event(dive, "evidence_check", "ai", body[:20000], {"checks": checks, "gaps": len(gaps), "seconds": round(took, 1)})
+        if gaps:
+            db.update(dive["id"], {"pending_action": None, "progress": None, "error": None, "evidence_gaps": True})
+            return
+    out, _ = adlc("tester", "complete", run, "--plan", plan, "--customer", customer, "--user", who or WORKER_USER,
+                  check=False)
     db.event(dive, "test_result", "system", out[:5000], {"plan": dive["test_plan_number"]})
     if not re.search(r"^Plan \d+ completed:", out, re.M):
-        # not every scenario is recorded yet (or one is blocked): testing stays open
         db.update(dive["id"], {"pending_action": None, "progress": None, "error": None})
         return
+    db.update(dive["id"], {"evidence_gaps": False})
     merge_fix(db, dive)
     release_step(db, dive, ticket)
+
+
+EVIDENCE_MODEL = os.environ.get("EVIDENCE_MODEL", "claude-sonnet-5-6")
+IMAGE_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
+TEXT_FILE = re.compile(r"\.(txt|csv|log|json|md|xml|html?)$", re.I)
+MAX_IMAGES, MAX_IMAGE_BYTES, MAX_TEXT_CHARS = 12, 4_500_000, 8000
+EVIDENCE_SYSTEM = (
+    "You check a developer's test evidence for a Salesforce fix before it may go to production. For each "
+    "scenario that is marked pass, decide from the evidence alone whether it shows the scenario's expected "
+    "result was reached on the sandbox: supported (the note or files show the expected outcome), weak (some "
+    "evidence, but it does not show the expected result, or shows a different record, step or outcome), or "
+    "missing (no evidence that bears on the scenario). Do not assume anything the evidence does not show. "
+    "Waived scenarios are not judged. Give a short, specific reason, saying what is missing. Answer with JSON "
+    'only: {"scenarios": [{"scenario": "S1", "verdict": "supported|weak|missing", "reason": "..."}]}')
+
+
+def anthropic_messages(system: str, content: list[dict], max_tokens: int = 4000) -> str:
+    key = os.environ.get("ANTHROPIC_API_KEY") or ""
+    if not key:
+        raise RuntimeError("ANTHROPIC_API_KEY is not set on the worker")
+    req = urllib.request.Request("https://api.anthropic.com/v1/messages", method="POST",
+                                 data=json.dumps({"model": EVIDENCE_MODEL, "max_tokens": max_tokens, "system": system,
+                                                  "messages": [{"role": "user", "content": content}]}).encode(),
+                                 headers={"x-api-key": key, "anthropic-version": "2023-06-01",
+                                          "content-type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=300) as r:
+            out = json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"model call failed ({e.code}): {e.read().decode(errors='replace')[:300]}")
+    return "".join(b.get("text", "") for b in out.get("content") or [] if b.get("type") == "text")
+
+
+def evidence_check(db: Db, dive: dict, ticket: dict, plan_text: str, scenarios: list[dict],
+                   latest: dict[str, dict]) -> tuple[list[dict], float]:
+    """The AI reads each passed scenario's note and files (screenshots as images, small text files as
+    text) against the test plan and the ticket. Nothing else is sent: no other file, no org access."""
+    started = time.monotonic()
+    content: list[dict] = [{"type": "text", "text":
+        f"Ticket #{ticket.get('ticket_number')}: {ticket.get('subject') or ''}\n\n{(ticket.get('description') or '')[:4000]}"
+        f"\n\nTest plan:\n{plan_text[:15000]}"}]
+    images = 0
+    judged = []
+    for sc in scenarios:
+        r = latest[sc["id"]]
+        if r["result"] == "waived":
+            content.append({"type": "text", "text": f"\nScenario {sc['id']} ({sc['title']}): waived ({r.get('note') or ''}). Not judged."})
+            continue
+        judged.append(sc["id"])
+        content.append({"type": "text", "text": f"\nScenario {sc['id']} ({sc['title']}): marked pass by {r.get('by') or 'the developer'}."
+                                                f"\nDeveloper's note: {r.get('note') or '(none)'}"})
+        for att in r.get("attachments") or []:
+            row = db.attachment_row(att, ticket["id"])
+            if not row:
+                continue
+            ctype, name, size = (row.get("content_type") or "").lower(), row["file_name"], row.get("size_bytes") or 0
+            if ctype in IMAGE_TYPES and size <= MAX_IMAGE_BYTES and images < MAX_IMAGES:
+                _, data = db.attachment(att)
+                content.append({"type": "text", "text": f"Screenshot for {sc['id']}: {name}"})
+                content.append({"type": "image", "source": {"type": "base64", "media_type": ctype,
+                                                             "data": base64.b64encode(data).decode()}})
+                images += 1
+            elif TEXT_FILE.search(name) and size <= 2_000_000:
+                _, data = db.attachment(att)
+                content.append({"type": "text", "text": f"File for {sc['id']}: {name}\n{data.decode(errors='replace')[:MAX_TEXT_CHARS]}"})
+            else:
+                content.append({"type": "text", "text": f"File for {sc['id']}: {name} ({ctype or 'unknown type'}), not read."})
+    if not judged:
+        return [], time.monotonic() - started
+    text = anthropic_messages(EVIDENCE_SYSTEM, content)
+    m = re.search(r"\{.*\}", text, re.S)
+    try:
+        rows = json.loads(m.group(0))["scenarios"] if m else []
+    except (ValueError, KeyError, TypeError):
+        rows = []
+    by_id = {str(r.get("scenario")): r for r in rows if isinstance(r, dict)}
+    checks = []
+    for sid in judged:
+        r = by_id.get(sid) or {}
+        verdict = r.get("verdict") if r.get("verdict") in ("supported", "weak", "missing") else "weak"
+        checks.append({"scenario": sid, "verdict": verdict,
+                       "reason": str(r.get("reason") or "The AI check gave no answer for this scenario.")[:600]})
+    return checks, time.monotonic() - started
 
 
 def ensure_environment(app: str) -> None:
@@ -1186,6 +1314,11 @@ def handle(db: Db, dive: dict) -> None:
         apply_fix_review(db, dive)
     elif action == "record_tests":
         record_tests(db, dive, ticket)
+    elif action == "accept_evidence":
+        p = dive.get("action_payload") or {}
+        if (p.get("by") or "").lower() != (dive.get("architect_email") or "").lower():
+            raise RuntimeError("the evidence gaps were not accepted by the reviewer")
+        finish_testing(db, dive, ticket, (p.get("by") or "").lower(), accepted=p.get("note") or "accepted")
     elif action == "record_evidence":
         record_evidence(db, dive, ticket)
     elif action == "apply_release":

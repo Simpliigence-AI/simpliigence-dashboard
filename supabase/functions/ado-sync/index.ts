@@ -15,8 +15,11 @@
  *   options                     → teams + area paths, for the link dropdowns
  *   sync   { planId }           → mirror one plan
  *   cron                        → every linked plan, from pg_cron (X-Cron-Secret)
- *   push   { planId, storyIds?, dryRun? } → create / update the plan's Ready stories in ADO.
+ *   push   { planId, storyIds?, createEpics?, dryRun? } → create / update the plan's Ready stories in ADO.
+ *                                 createEpics names the epics the person agreed to add to the board
  *                                 dryRun asks ADO to validate only; nothing is saved anywhere
+ *   push-preview { planId, storyIds? } → what a push would do: create or update, board stories that
+ *                                 look the same, and whether the epic exists. Writes nothing
  *   story-status { planId }     → refresh the ADO state of the plan's pushed stories
  *   item   { planId, storyId | id } → one work item, live
  *   wiki   { planId, path? }    → wiki page tree, or one page's markdown when path is a page
@@ -30,6 +33,7 @@
 
 // @ts-expect-error Deno npm specifier
 import { createClient } from 'npm:@supabase/supabase-js@2';
+import { findMatches, indexBoard } from './match.ts';
 
 // @ts-expect-error Deno runtime
 const env = (name: string) => Deno.env.get(name);
@@ -72,7 +76,11 @@ async function ado(url: string, init: RequestInit = {}): Promise<Row> {
   });
   const text = await r.text();
   if (r.status === 401 || r.status === 203) throw new UserError('Azure DevOps rejected the token (expired, revoked, missing a permission, or not for this organization). Check the ADO_PAT secret.', 401);
-  if (r.status === 403) throw new UserError(`The Azure DevOps token lacks a permission for this: ${text.slice(0, 200)}`, 403);
+  if (r.status === 403) {
+    let msg = text.slice(0, 200);
+    try { msg = (JSON.parse(text) as Row).message ?? msg; } catch { /* keep the raw text */ }
+    throw new UserError(`Azure DevOps refused this: ${msg}`, 403);
+  }
   if (!r.ok) {
     let msg = text.slice(0, 300);
     try { msg = (JSON.parse(text) as Row).message ?? msg; } catch { /* keep the raw text */ }
@@ -231,21 +239,55 @@ function storyFields(s: Row, plan: Row): Row {
   return out;
 }
 
+/** ADO's "not allowed to create tags": the token's owner can edit work items but not add a new tag. */
+const NO_NEW_TAGS = 'TF401289';
+const isTagOp = (o: Row) => o.path === '/fields/System.Tags';
+
 async function writeItem(url: string, method: string, ops: Row[]): Promise<Row> {
   try {
     return await ado(url, { method, body: JSON.stringify(ops), headers: { 'Content-Type': 'application/json-patch+json' } });
   } catch (e) {
-    if (e instanceof UserError && (e.status === 401 || e.status === 403)) throw new UserError(NO_WRITE, 403);
+    // A token without the write scope gets 401. A 403 is about the person or the item, so its own message stands.
+    if (e instanceof UserError && e.status === 401) throw new UserError(NO_WRITE, 403);
+    // Tags are only a label: file the item without them rather than not at all.
+    if (e instanceof UserError && e.message.includes(NO_NEW_TAGS) && ops.some(isTagOp)) {
+      console.warn('[ado-sync] pushed without tags:', e.message);
+      return await writeItem(url, method, ops.filter((o) => !isTagOp(o)));
+    }
     throw e;
   }
 }
+
+const epicKey = (name: unknown) => String(name ?? '').trim().toLowerCase();
 
 /** Existing ADO epics under the plan's area, by lower-case title. */
 async function epicIds(plan: Row, project: string): Promise<Map<string, number>> {
   const q = `SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = '${wiqlQuote(project)}' AND [System.WorkItemType] = 'Epic' AND [System.State] <> 'Removed' AND [System.AreaPath] UNDER '${wiqlQuote(plan.ado_area_path)}'`;
   const w = await ado(`${ADO}/${p(project)}/_apis/wit/wiql?api-version=7.1`, { method: 'POST', body: JSON.stringify({ query: q }) });
   const items = await batch(project, ((w.workItems ?? []) as Row[]).map((x) => x.id as number), ['System.Id', 'System.Title']);
-  return new Map(items.map((i) => [String(i.fields['System.Title'] ?? '').trim().toLowerCase(), i.id as number]));
+  return new Map(items.map((i) => [epicKey(i.fields['System.Title']), i.id as number]));
+}
+
+/** Adds the named epics the board lacks to `epics`. Stops at the first failure, before any story is created. */
+async function addEpics(plan: Row, project: string, names: string[], stories: Row[], epics: Map<string, number>): Promise<number> {
+  const agreed = new Set(names.map(epicKey));
+  // Only epics that a new story needs; an update never changes a story's parent.
+  const missing = new Map<string, string>();
+  for (const s of stories) { const k = epicKey(s.epic); if (k && !s.ado_id && agreed.has(k) && !epics.has(k)) missing.set(k, String(s.epic).trim()); }
+  if (!missing.size) return 0;
+  const { data: set } = await svc.from('delivery_story_sets').select('review').eq('id', stories[0].set_id).maybeSingle();
+  const about = new Map(((set?.review?.epics ?? []) as Row[]).map((e) => [epicKey(e.name), String(e.description ?? '')]));
+  for (const [k, name] of missing) {
+    const link = `${APP_URL}/project-plans/${plan.id}?tab=stories`;
+    const item = await writeItem(`${ADO}/${p(project)}/_apis/wit/workitems/$Epic?api-version=7.1`, 'POST', [
+      { op: 'add', path: '/fields/System.Title', value: name.slice(0, 255) },
+      { op: 'add', path: '/fields/System.Description', value: `${about.get(k) ? `<p>${esc(about.get(k))}</p>` : ''}<p><a href="${esc(link)}">User stories in Delivery Cockpit</a></p>` },
+      { op: 'add', path: '/fields/System.AreaPath', value: plan.ado_area_path },
+      { op: 'add', path: '/fields/System.Tags', value: 'Delivery Cockpit' },
+    ]);
+    epics.set(k, item.id as number);
+  }
+  return missing.size;
 }
 
 async function pushOne(s: Row, plan: Row, project: string, epics: Map<string, number>, actor: string | null, dryRun: boolean): Promise<Row> {
@@ -269,7 +311,7 @@ async function pushOne(s: Row, plan: Row, project: string, epics: Map<string, nu
     } else {
       const tags = ['Delivery Cockpit', s.epic ? String(s.epic).replace(/[;,]/g, ' ').trim() : ''].filter(Boolean).join('; ');
       ops.push({ op: 'add', path: '/fields/System.AreaPath', value: plan.ado_area_path }, { op: 'add', path: '/fields/System.Tags', value: tags });
-      const parent = epics.get(String(s.epic ?? '').trim().toLowerCase());
+      const parent = epics.get(epicKey(s.epic));
       if (parent) ops.push({ op: 'add', path: '/relations/-', value: { rel: 'System.LinkTypes.Hierarchy-Reverse', url: `${ADO}/_apis/wit/workItems/${parent}` } });
       item = await writeItem(`${ADO}/${p(project)}/_apis/wit/workitems/$${p('User Story')}?${q}`, 'POST', ops);
       if (!dryRun) created = item.id as number;
@@ -299,20 +341,52 @@ async function pushOne(s: Row, plan: Row, project: string, epics: Map<string, nu
   }
 }
 
-async function push(plan: Row, storyIds: string[] | null, actor: string | null, dryRun: boolean) {
+/** The Ready stories a push covers. `drafts` also takes the named Draft ones, for the check before they are marked Ready. */
+async function readyStories(plan: Row, storyIds: string[] | null, drafts = false): Promise<{ stories: Row[]; ready: Row[] }> {
   if (!plan.ado_area_path) throw new UserError('This project isn’t mapped to Azure DevOps yet. Pick its team and area path on the Azure DevOps tab first.');
+  const stories = await currentStories(plan.id);
+  const ready = stories.filter((s) => (storyIds ? storyIds.includes(s.id) : true) && (s.status === 'ready' || (drafts && !!storyIds && s.status === 'draft')));
+  if (!ready.length) throw new UserError('No stories are marked Ready.');
+  return { stories, ready };
+}
+
+/** Read only: what a push would do, for the person to check first. */
+async function pushPreview(plan: Row, storyIds: string[] | null) {
+  const { stories, ready } = await readyStories(plan, storyIds, true);
   const project = plan.ado_project || DEFAULT_PROJECT;
-  const all = (await currentStories(plan.id)).filter((s) => s.status === 'ready' && (!storyIds || storyIds.includes(s.id)));
-  if (!all.length) throw new UserError('No stories are marked Ready.');
+  const q = `SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = '${wiqlQuote(project)}' AND [System.WorkItemType] = 'User Story' AND [System.State] <> 'Removed' AND [System.AreaPath] UNDER '${wiqlQuote(plan.ado_area_path)}' ORDER BY [System.Id]`;
+  const [epics, w] = await Promise.all([
+    epicIds(plan, project),
+    ado(`${ADO}/${p(project)}/_apis/wit/wiql?api-version=7.1`, { method: 'POST', body: JSON.stringify({ query: q }) }),
+  ]);
+  // Items already linked to a story in this version are that story, not a duplicate of another.
+  const linked = new Set(stories.map((s) => s.ado_id).filter(Boolean));
+  const ids = ((w.workItems ?? []) as Row[]).map((x) => x.id as number).filter((id) => !linked.has(id));
+  const items = await batch(project, ids, ['System.Id', 'System.Title', 'System.Description', 'System.State']);
+  const board = indexBoard(items.map((i) => ({ id: i.id, title: i.fields['System.Title'] ?? '', description: i.fields['System.Description'], state: i.fields['System.State'] ?? '' })));
+  return {
+    canCreateEpics: true, boardStories: items.length, unreadable: board.unreadable,
+    stories: ready.map((s) => ({
+      id: s.id, key: s.story_key, title: s.title, epic: s.epic ?? null, adoId: s.ado_id ?? null,
+      epicFound: epics.has(epicKey(s.epic)),
+      matches: s.ado_id ? [] : findMatches({ title: s.title, want: s.want }, board).map((m) => ({ id: m.id, title: m.title, state: m.state, url: itemUrl(project, m.id) })),
+    })),
+  };
+}
+
+async function push(plan: Row, storyIds: string[] | null, actor: string | null, dryRun: boolean, createEpics: string[]) {
+  const { ready: all } = await readyStories(plan, storyIds);
+  const project = plan.ado_project || DEFAULT_PROJECT;
   const todo = all.slice(0, MAX_PUSH);
   const epics = await epicIds(plan, project);
+  const epicsCreated = dryRun ? 0 : await addEpics(plan, project, createEpics, todo, epics);
   const results: Row[] = new Array(todo.length);
   let next = 0;
   const worker = async () => { while (next < todo.length) { const k = next++; results[k] = await pushOne(todo[k], plan, project, epics, actor, dryRun); } };
   await Promise.all(Array.from({ length: Math.min(4, todo.length) }, worker));
   if (!dryRun && results.some((r) => r.ok)) { try { await syncPlan(plan); } catch { /* the hourly run catches up */ } }
   return {
-    dryRun, pushed: results.filter((r) => r.ok).length, created: results.filter((r) => r.ok && r.mode === 'create').length,
+    dryRun, epicsCreated, pushed: results.filter((r) => r.ok).length, created: results.filter((r) => r.ok && r.mode === 'create').length,
     updated: results.filter((r) => r.ok && r.mode === 'update').length, failed: results.filter((r) => r.error).length, left: all.length - todo.length, results,
   };
 }
@@ -483,7 +557,12 @@ Deno.serve(async (req: Request) => {
         needEdit();
         const plan = await planFor();
         const ids = Array.isArray(b.storyIds) ? b.storyIds.map(String) : null;
-        return reply({ ok: true, ...(await push(plan, ids, email, b.dryRun === true)) });
+        return reply({ ok: true, ...(await push(plan, ids, email, b.dryRun === true, Array.isArray(b.createEpics) ? b.createEpics.map(String) : [])) });
+      }
+      case 'push-preview': {
+        needEdit();
+        const ids = Array.isArray(b.storyIds) ? b.storyIds.map(String) : null;
+        return reply({ ok: true, ...(await pushPreview(await planFor(), ids)) });
       }
       case 'story-status': {
         const plan = await planFor();

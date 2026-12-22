@@ -29,7 +29,7 @@ import { announceIncidentProgress, notifyDive, runOrgAnalysisWithSavedLogin, use
  * saved login (the ADLC engine needs code, so it is not used).
  */
 
-type Stage = 'code_check' | 'readiness' | 'ba_gate' | 'scope' | 'analysis' | 'info_request' | 'architect_gate' | 'drift_blocked' | 'build' | 'fix_review' | 'sandbox_deploy' | 'testing' | 'release_review' | 'developer' | 'rejected' | 'error';
+type Stage = 'code_check' | 'readiness' | 'ba_gate' | 'scope' | 'analysis' | 'info_request' | 'architect_gate' | 'drift_blocked' | 'build' | 'fix_review' | 'sandbox_deploy' | 'testing' | 'release_review' | 'prod_check' | 'prod_approval' | 'prod_deploy' | 'developer' | 'rejected' | 'error';
 
 interface Dive {
   id: string;
@@ -79,6 +79,12 @@ interface Dive {
   sandbox_deploy_commit?: string | null;
   sandbox_deploy_url?: string | null;
   evidence_gaps?: boolean | null;
+  prod_release_pr_url?: string | null;
+  prod_validation_ok?: boolean | null;
+  prod_drift?: { path: string; why: string }[] | null;
+  prod_deployed_at?: string | null;
+  prod_deployed_by?: string | null;
+  prod_rolled_back_at?: string | null;
   version: number;
   created_by: string | null;
   created_at: string;
@@ -140,7 +146,8 @@ const SUPPORT_STEPS: { stage: Stage[]; label: string }[] = [
   { stage: ['sandbox_deploy'], label: 'Sandbox deploy' },
   { stage: ['testing'], label: 'Developer confirms on sandbox' },
   { stage: ['release_review'], label: 'Release approval' },
-  { stage: ['developer'], label: 'Ready to deploy' },
+  { stage: ['prod_check', 'prod_approval', 'prod_deploy'], label: 'Production' },
+  { stage: ['developer'], label: 'Done' },
 ];
 const ROLE: Record<string, string> = { ba: 'BA', architect: 'Architect / tech lead', developer: 'Developer', worker: 'ADLC worker' };
 const KIND: Record<string, string> = {
@@ -148,7 +155,7 @@ const KIND: Record<string, string> = {
   impact: 'Impact', investigation: 'Investigation', design: 'Design', report: 'Report', error: 'Error',
   imported_analysis: 'Existing analysis used', info_request: 'Information request',
   build: 'Fix built', review: 'Independent review', pull_request: 'Pull request',
-  test_plan: 'Test plan', test_result: 'Test results', release: 'Release package', sandbox_deploy: 'Sandbox deploy', evidence_check: 'AI check of the test evidence',
+  test_plan: 'Test plan', test_result: 'Test results', release: 'Release package', sandbox_deploy: 'Sandbox deploy', evidence_check: 'AI check of the test evidence', production: 'Production',
 };
 const ORG_KIND: Record<string, string> = { code_check: 'Org analysis started', investigation: 'Org analysis', gate: 'Gate (cockpit only)' };
 const fmt = (iso: string) => new Date(iso).toLocaleString();
@@ -411,6 +418,19 @@ export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachm
               pkg={[...events].reverse().find((e) => e.kind === 'release' && e.actor_type === 'ai')}
               onEvidence={(items) => call('code_dive_release_evidence', { p_dive_id: dive.id, p_items: items })}
               onDecide={(approve, note) => call('code_dive_release_decide', { p_dive_id: dive.id, p_approve: approve, p_note: note })} />
+          )}
+
+          {!running && !dive.error && dive.stage === 'prod_approval' && (
+            <ProdApprovalCard key={`${dive.id}:${dive.version}`} dive={dive} busy={busy}
+              check={[...events].reverse().find((e) => e.kind === 'production' && (e.data as { step?: string } | undefined)?.step === 'check')}
+              onDeploy={(note) => call('code_dive_prod_deploy', { p_dive_id: dive.id, p_note: note || null })}
+              onRecheck={() => call('code_dive_prod_recheck', { p_dive_id: dive.id })}
+              onSendBack={(note) => call('code_dive_prod_send_back', { p_dive_id: dive.id, p_note: note })} />
+          )}
+
+          {!running && !dive.error && dive.stage === 'developer' && isSupport && dive.prod_deployed_at && (
+            <ProdDoneCard key={`${dive.id}:${dive.version}`} dive={dive} busy={busy}
+              onRollback={(note) => call('code_dive_prod_rollback', { p_dive_id: dive.id, p_note: note })} />
           )}
 
           {dive.stage === 'developer' && (
@@ -778,6 +798,99 @@ function ResendFix({ busy, onSend }: { busy: boolean; onSend: (note: string) => 
       <div className="text-xs font-medium">Or send the fix back to be built again</div>
       <Textarea rows={2} value={note} onChange={(e) => setNote(e.target.value)} placeholder="What must change (the deploy error, for example)" />
       <Button size="sm" variant="ghost" disabled={busy || !note.trim()} onClick={() => void onSend(note)}><X size={12} /> Send the fix back</Button>
+    </div>
+  );
+}
+
+/** Support ticket: the production check is done (release branch, drift, validation with tests).
+ * Anyone with access to the ticket approves the deploy, usually the reviewer. Drift is a hard stop:
+ * the deploy then needs a written approval of the change for production. */
+function ProdApprovalCard({ dive, busy, check, onDeploy, onRecheck, onSendBack }: {
+  dive: Dive; busy: boolean; check?: DiveEvent;
+  onDeploy: (note: string) => Promise<boolean>; onRecheck: () => Promise<boolean>; onSendBack: (note: string) => Promise<boolean>;
+}) {
+  const d = (check?.data ?? {}) as { run?: string; new?: string[]; removed?: string[]; tests_run?: number | null; tests_failed?: number | null;
+    coverage?: string[]; problems?: string[]; test_failures?: string[] };
+  const drift = dive.prod_drift ?? [];
+  const valid = dive.prod_validation_ok === true;
+  const [note, setNote] = useState('');
+  const [back, setBack] = useState('');
+  return (
+    <div className="rounded border border-violet-300 bg-surface p-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-sm font-semibold text-ink">Production: approve the deploy</span>
+        <span className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${valid ? 'bg-emerald-100 text-emerald-900' : 'bg-red-100 text-red-900'}`}>
+          {valid ? 'Validated in production' : 'Validation failed'}</span>
+        <span className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${drift.length ? 'bg-amber-100 text-amber-900' : 'bg-emerald-100 text-emerald-900'}`}>
+          {drift.length ? `Drift in ${drift.length} file${drift.length === 1 ? '' : 's'}` : 'No drift'}</span>
+      </div>
+      <p className="mt-1 text-[11px] text-muted">
+        The release was validated in the client's production org with its tests. Nothing has changed there yet. A copy of the listed
+        components was read from production first, for rollback. Anyone with access to this ticket can approve the deploy.
+      </p>
+      <div className="mt-2 space-y-1 text-xs text-ink">
+        {d.tests_run != null && <div>Tests: {d.tests_run - (d.tests_failed ?? 0)} of {d.tests_run} passed{d.coverage?.length ? `. Coverage: ${d.coverage.join(', ')}` : ''}</div>}
+        {d.run && <div><a className="underline" href={d.run} target="_blank" rel="noreferrer">Production check run</a>
+          {dive.prod_release_pr_url && <> · <a className="underline" href={dive.prod_release_pr_url} target="_blank" rel="noreferrer">Release pull request (production repo)</a></>}</div>}
+        {!!d.new?.length && <div>New in this release (a rollback cannot restore them): {d.new.join(', ')}</div>}
+        {!!d.removed?.length && <div>Deleted by the fix, not deployed (remove by hand): {d.removed.join(', ')}</div>}
+      </div>
+      {!!drift.length && (
+        <div className="mt-2 rounded border border-amber-300 bg-amber-50 p-2 text-xs text-amber-900">
+          <div className="font-semibold">Production differs from what the fix was built on</div>
+          <p className="mt-0.5">The deploy would overwrite these. Look at each one in the release pull request before you approve.</p>
+          <ul className="mt-1 list-disc pl-4">{drift.map((x) => <li key={x.path}><span className="font-mono">{x.path}</span>: {x.why}</li>)}</ul>
+        </div>
+      )}
+      {!valid && !!(d.problems?.length || d.test_failures?.length) && (
+        <ul className="mt-2 list-disc rounded border border-red-200 bg-red-50 p-2 pl-6 text-xs text-red-900">
+          {[...(d.problems ?? []), ...(d.test_failures ?? [])].slice(0, 30).map((x) => <li key={x}>{x}</li>)}
+        </ul>
+      )}
+      <div className="mt-3 space-y-2">
+        {valid && (
+          <>
+            <Textarea rows={2} value={note} onChange={(e) => setNote(e.target.value)}
+              placeholder={drift.length ? 'Required: why this change is approved for production, given the drift' : 'Note (optional)'} />
+            <Button size="sm" disabled={busy || (drift.length > 0 && !note.trim())} onClick={() => void onDeploy(note)}>
+              <ShieldCheck size={12} /> Approve and deploy to production
+            </Button>
+          </>
+        )}
+        <div className="flex flex-wrap items-center gap-2">
+          <Button size="sm" variant="secondary" disabled={busy} onClick={() => void onRecheck()}><RotateCcw size={12} /> Run the production check again</Button>
+        </div>
+        <div className="space-y-1.5 border-t border-line pt-2">
+          <Textarea rows={2} value={back} onChange={(e) => setBack(e.target.value)} placeholder="Or send the fix back: what must change" />
+          <Button size="sm" variant="ghost" disabled={busy || !back.trim()} onClick={() => void onSendBack(back)}><X size={12} /> Send the fix back</Button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** Deployed to production. Roll back redeploys the copy read from production before the deploy. */
+function ProdDoneCard({ dive, busy, onRollback }: { dive: Dive; busy: boolean; onRollback: (note: string) => Promise<boolean> }) {
+  const [note, setNote] = useState('');
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="rounded border border-emerald-200 bg-emerald-50/60 p-3 text-sm">
+      <div className="font-semibold text-emerald-900">
+        Deployed to production{dive.prod_deployed_by ? ` (approved by ${dive.prod_deployed_by})` : ''}
+        {dive.prod_rolled_back_at ? ', then rolled back' : ''}
+      </div>
+      {!dive.prod_rolled_back_at && (
+        <>
+          <button type="button" className="mt-1 text-xs font-medium text-red-800 underline" onClick={() => setOpen((v) => !v)}>Roll back…</button>
+          {open && (
+            <div className="mt-2 space-y-1.5">
+              <p className="text-[11px] text-muted">Redeploys the copy read from production before the deploy. Components new in this release are not removed: they are listed for removal by hand.</p>
+              <Textarea rows={2} value={note} onChange={(e) => setNote(e.target.value)} placeholder="Why it is rolled back" />
+              <Button size="sm" variant="secondary" disabled={busy || !note.trim()} onClick={() => void onRollback(note)}><RotateCcw size={12} /> Roll back production</Button>
+            </div>
+          )}
+        </>
+      )}
     </div>
   );
 }

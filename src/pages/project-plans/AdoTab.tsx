@@ -13,6 +13,8 @@ import { AdoItemDrawer } from './AdoItemPanel';
 interface Row { id: number; title: string; state: string; work_item_type: string; assigned_to: string | null; parent_id: number | null; iteration_path: string | null; story_points: number | null; web_url: string }
 const field = 'mt-1 block w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm font-normal text-ink';
 
+const ADO_SETTINGS = 'https://dev.azure.com/simpliigence/Salesforce%20Delivery/_settings';
+
 export function AdoTab({ planId, canEdit }: { planId: string; canEdit: boolean }) {
   const { link, error, reload } = useAdoLink(planId);
   const [rows, setRows] = useState<Row[] | null>(null);
@@ -131,13 +133,24 @@ export function AdoTab({ planId, canEdit }: { planId: string; canEdit: boolean }
   );
 }
 
-function LinkEditor({ planId, team, area, onCancel, onSaved }: { planId: string; team: string | null; area: string | null; onCancel: () => void; onSaved: () => Promise<void> }) {
+/** Picks the board: the ADO team and area path. Boards are never created from the Cockpit. */
+export function LinkEditor({ planId, team, area, onCancel, onSaved }: { planId: string; team: string | null; area: string | null; onCancel: () => void; onSaved: () => Promise<void> }) {
+  const [reading, setReading] = useState(false);
   const [opts, setOpts] = useState<{ teams: string[]; areas: string[] } | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [t, setT] = useState(team ?? '');
   const [a, setA] = useState(area ?? '');
   const [busy, setBusy] = useState(false);
   useEffect(() => { adoCall<{ teams: string[]; areas: string[] }>('options').then(setOpts).catch((e) => setErr((e as Error).message)); }, []);
+  const refresh = async () => {
+    setReading(true);
+    try { setOpts(await adoCall<{ teams: string[]; areas: string[] }>('options')); setErr(null); } catch (e) { setErr((e as Error).message); } finally { setReading(false); }
+  };
+  const pickTeam = (v: string) => {
+    setT(v);
+    const same = opts?.areas.slice(1).find((x) => x.split('\\').pop()?.toLowerCase() === v.toLowerCase());
+    if (!a && same) setA(same);
+  };
   const save = async () => {
     setBusy(true);
     try {
@@ -151,7 +164,7 @@ function LinkEditor({ planId, team, area, onCancel, onSaved }: { planId: string;
       {err ? <p className="text-sm text-rose">{err}</p> : !opts ? <div className="flex items-center gap-2 text-sm text-muted"><Loader2 size={14} className="animate-spin" /> Reading teams and areas from ADO…</div> : (
         <div className="grid gap-3 md:grid-cols-2">
           <label className="text-xs font-semibold text-ink">ADO team
-            <select value={t} onChange={(e) => setT(e.target.value)} className={field}><option value="">Choose a team</option>{opts.teams.map((x) => <option key={x}>{x}</option>)}</select>
+            <select value={t} onChange={(e) => pickTeam(e.target.value)} className={field}><option value="">Choose a team</option>{opts.teams.map((x) => <option key={x}>{x}</option>)}</select>
           </label>
           <label className="text-xs font-semibold text-ink">Area path
             {/* The first area is the whole ADO project, which would mix every client together. */}
@@ -159,10 +172,13 @@ function LinkEditor({ planId, team, area, onCancel, onSaved }: { planId: string;
           </label>
         </div>
       )}
-      <p className="mt-3 text-xs text-muted">Client not listed? Add its team and area in ADO first: Project settings, then Teams and Project configuration.</p>
+      <div className="mt-3 text-xs text-muted">
+        Board not listed? Create it in Azure DevOps first: add the client’s <a className="font-semibold text-primary" href={`${ADO_SETTINGS}/teams`} target="_blank" rel="noopener noreferrer">team</a> and <a className="font-semibold text-primary" href={`${ADO_SETTINGS}/work`} target="_blank" rel="noopener noreferrer">area path</a>, then{' '}
+        <button type="button" className="font-semibold text-primary disabled:opacity-50" disabled={reading} onClick={refresh}>{reading ? 'reading the list…' : 'refresh this list'}</button>.
+      </div>
       <div className="mt-3 flex justify-end gap-2">
         <Button variant="ghost" size="sm" disabled={busy} onClick={onCancel}>Cancel</Button>
-        <Button size="sm" disabled={busy || !t || !a} onClick={save}>{busy && <Loader2 size={14} className="animate-spin" />} Save mapping</Button>
+        <Button size="sm" disabled={busy || !t || !a} onClick={save}>{busy && <Loader2 size={14} className="animate-spin" />} Use this board</Button>
       </div>
     </Card>
   );

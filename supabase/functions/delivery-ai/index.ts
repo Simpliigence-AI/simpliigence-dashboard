@@ -453,6 +453,8 @@ async function claudeCached(opts: { system: string; shared: string; ask: string;
   });
   if (!r.ok) throw new UserError(`Claude API failed: ${(await r.text()).slice(0, 300)}`, 502);
   const j = (await r.json()) as { content?: Array<{ type: string; input?: Row }>; stop_reason?: string };
+  // Cut-off stories are caught one by one in the browser; a cut-off review or outline would lose scope silently.
+  if (j.stop_reason === 'max_tokens' && opts.tool !== 'record_stories') throw new UserError('This project is too large for one pass. Select fewer documents, or use the context box to limit it to one phase.', 502);
   return (j.content ?? []).find((b) => b.type === 'tool_use')?.input ?? null;
 }
 
@@ -606,7 +608,7 @@ async function storiesReview(db: Db, b: Row) {
 async function storiesOutline(db: Db, b: Row) {
   const { shared, feats, refine } = await storyShared(db, b);
   const r = await claudeCached({
-    system: STORY_SYSTEM, shared, tools: STORY_TOOLS, tool: 'record_outline', maxTokens: 6000,
+    system: STORY_SYSTEM, shared, tools: STORY_TOOLS, tool: 'record_outline', maxTokens: 16000,
     ask: `Break the in-scope work into epics (usually 4–14; one per heatmap feature where possible, plus epics for scope no feature covers). For each epic list every story it needs as a key and a short title — cover the scope fully, with no overlaps between stories or epics.${refine ? ' Reuse the previous key for a story that continues; "NEW" otherwise.' : ' Use "NEW" as every key.'} Call record_outline once.`,
   });
   if (!r?.epics?.length) throw new UserError('Claude did not return an epic breakdown. Try again.', 502);

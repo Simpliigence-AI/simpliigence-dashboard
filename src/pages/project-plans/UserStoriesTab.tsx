@@ -12,7 +12,7 @@
  * Stories marked Ready are pushed to the project's Azure DevOps area (one way); once
  * pushed, the story shows its ADO state and opens the live ADO item.
  */
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen, Sparkles, Loader2, ChevronDown, ChevronRight, Search, Wand2, FileOutput, History, RotateCcw,
   AlertTriangle, HelpCircle, GitCompare, ListX, LayoutGrid, Copy, RefreshCw, Upload, CheckCheck,
@@ -23,7 +23,7 @@ import { useDeliveryStore } from '../../store/useDeliveryStore';
 import { alertError, toast } from '../../lib/planToast';
 import { fmtDate } from '../../lib/deliveryPlan';
 import { markdownToHtml, proseClass } from '../../lib/markdown';
-import { runAiJob } from '../../lib/userStories';
+import { runAiJob, slotsOf, storiesInOrder, writeStories, type StoryEpic, type StoryPlan, type WrittenStories } from '../../lib/userStories';
 import { adoCall, adoTone, useAdoLink, type AdoItem, type PushResult } from '../../lib/ado';
 import { AdoItemDrawer, AdoItemPanel } from './AdoItemPanel';
 import { PushToAdoDrawer } from './PushToAdoDrawer';
@@ -83,6 +83,7 @@ export function UserStoriesTab({ projectId, canEdit, onOpenAdo }: { projectId: s
   const [statusF, setStatusF] = useState('all');
   const [adoFor, setAdoFor] = useState<string | null>(null);
   const [pushIds, setPushIds] = useState<string[] | null>(null);
+  const [pushError, setPushError] = useState<string | null>(null);
   const { link: adoLink, reload: reloadAdo } = useAdoLink(projectId);
   const adoMapped = !!adoLink?.areaPath;
 
@@ -162,14 +163,15 @@ export function UserStoriesTab({ projectId, canEdit, onOpenAdo }: { projectId: s
   const pushToAdo = async (ids: string[]) => {
     if (!view || !ids.length) return;
     setPushIds(null);
+    setPushError(null);
     setBusy('push');
     try {
       await setReady(ids);
       const r = await adoCall<PushResult>('push', { planId: projectId, storyIds: ids });
       const bad = r.results.find((x) => x.error);
-      if (bad) toast(`${r.pushed} pushed, ${r.failed} failed. ${bad.key}: ${bad.error}`, 'error');
+      if (bad) setPushError(`${r.pushed} pushed to Azure DevOps, ${r.failed} failed. ${bad.key}: ${bad.error}`);
       else toast(`${r.created} created, ${r.updated} updated in ADO${r.left ? `; ${r.left} left, push again` : ''}`, 'ok');
-    } catch (e) { alertError(e); } finally {
+    } catch (e) { setPushError(`Push to Azure DevOps failed. ${(e as Error).message}`); } finally {
       const { data, error } = await supabase.from('delivery_user_stories').select('*').eq('set_id', view.id).order('order_index');
       if (error) alertError(error); else setStories((data ?? []).map(toStory));
       setBusy(null);
@@ -271,6 +273,13 @@ export function UserStoriesTab({ projectId, canEdit, onOpenAdo }: { projectId: s
       {view && !isCurrent && (
         <div className="rounded-lg border border-gold/40 bg-gold/10 px-4 py-2.5 text-sm text-ink">
           Archived version v{view.version}{view.archivedAt ? `, archived ${fmtDate(view.archivedAt.slice(0, 10))}` : ''}. Read-only — restore it to work on it again.
+        </div>
+      )}
+
+      {pushError && (
+        <div role="alert" className="flex items-start gap-3 rounded-lg border border-rose/40 bg-rose/10 px-4 py-2.5 text-sm text-ink">
+          <span className="min-w-0 flex-1 break-words">{pushError}</span>
+          <button className="shrink-0 text-xs font-semibold text-muted hover:text-ink" onClick={() => setPushError(null)}>Dismiss</button>
         </div>
       )}
 
@@ -479,59 +488,58 @@ function GenerateDialog({ projectId, mode, current, adoArea, onClose, onDone }: 
   const [busy, setBusy] = useState(false);
   const [elapsed, setElapsed] = useState(0);
   const [step, setStep] = useState('');
+  // An unfinished run, so trying again continues it instead of starting over.
+  const kept = useRef<{ inputs: string; plan: StoryPlan; written: WrittenStories } | null>(null);
+  const [stopped, setStopped] = useState<{ inputs: string; error: string; done: number; total: number } | null>(null);
   useEffect(() => { if (!busy) return; const t = setInterval(() => setElapsed((n) => n + 1), 1000); return () => clearInterval(t); }, [busy]);
   if (!mode) return null;
   const allPicked = docs.every((d) => pick[d.id] !== false);
   const ids = docs.filter((d) => pick[d.id] !== false).map((d) => d.id);
   const refine = mode === 'refine';
 
-  const run = async () => {
+  const inputs = JSON.stringify([mode, current?.id, context.trim(), ids]);
+  const resume = stopped?.inputs === inputs ? stopped : null;
+
+  const save = async (plan: StoryPlan, written: WrittenStories) => {
+    setStep('Saving the new version…');
+    const saved = await useDeliveryStore.getState().ai<{ setId: string; count: number }>('stories-save', {
+      projectId, refine, context: context.trim() || undefined, review: plan.review,
+      epics: plan.epics.map((e) => ({ name: e.name, description: e.description, feature_id: e.feature_id })),
+      sources: plan.sources, stories: storiesInOrder(plan, written),
+    });
+    kept.current = null; setStopped(null); setContext('');
+    toast(`${saved.count} stories in ${plan.epics.length} epics — v${(current?.version ?? 0) + 1}${current ? `; v${current.version} archived` : ''}`, 'ok');
+    await onDone(saved.setId, toAdo);
+  };
+  const run = async (saveOnly = false) => {
     setBusy(true); setElapsed(0);
-    const ai = useDeliveryStore.getState().ai;
     const base = { projectId, refine, context: context.trim() || undefined, sourceIds: allPicked ? undefined : ids };
     try {
-      // 1. Review the documents and outline every story title by epic (two background jobs, side by side).
-      setStep('Reviewing documents and planning epics…');
-      type Title = { key: string; title: string };
-      type Epic = { name: string; description: string; feature_id: string | null; stories: Title[] };
-      const [rev, outline] = await Promise.all([
-        runAiJob<{ review: Record<string, unknown>; sources: unknown[] }>('stories-review', base),
-        runAiJob<{ epics: Epic[] }>('stories-outline', base),
-      ]);
-      const plan = { review: rev.review, sources: rev.sources, epics: outline.epics };
-      // 2. Write the full stories in small batches (each request stays well under the server's time limit).
-      const batches = plan.epics.flatMap((e) => Array.from({ length: Math.ceil(e.stories.length / 5) }, (_, i) => ({ epic: e, titles: e.stories.slice(i * 5, i * 5 + 5) })));
-      const all = plan.epics.flatMap((e) => e.stories.map((t) => `${t.key === 'NEW' ? '' : `${t.key} `}${t.title}`));
-      const total = plan.epics.reduce((n, e) => n + e.stories.length, 0);
-      let done = 0;
-      setStep(`Writing ${total} stories in ${plan.epics.length} epics… 0/${total}`);
-      const results: Record<string, unknown>[][] = new Array(batches.length);
-      let nextIdx = 0;
-      const worker = async () => {
-        while (nextIdx < batches.length) {
-          const k = nextIdx++;
-          const { epic, titles } = batches[k];
-          const mine = new Set(titles.map((t) => `${t.key === 'NEW' ? '' : `${t.key} `}${t.title}`));
-          const body = { ...base, epic: epic.name, epicDescription: epic.description, titles, otherTitles: all.filter((x) => !mine.has(x)) };
-          let out: { stories: Record<string, unknown>[] };
-          try { out = await runAiJob('stories-write', body); } catch { out = await runAiJob('stories-write', body); }
-          results[k] = out.stories.map((st, i) => ({ ...st, key: titles[i]?.key ?? st.key, epic: epic.name, feature_id: epic.feature_id }));
-          done += titles.length;
-          setStep(`Writing ${total} stories in ${plan.epics.length} epics… ${Math.min(done, total)}/${total}`);
-        }
-      };
-      await Promise.all(Array.from({ length: Math.min(4, batches.length) }, worker));
+      if (kept.current?.inputs !== inputs) {
+        // 1. Review the documents and outline every story title by epic (two background jobs, side by side).
+        kept.current = null; setStopped(null);
+        setStep('Reviewing documents and planning epics…');
+        const [rev, outline] = await Promise.all([
+          runAiJob<{ review: Record<string, unknown>; sources: unknown[] }>('stories-review', base),
+          runAiJob<{ epics: StoryEpic[] }>('stories-outline', base),
+        ]);
+        kept.current = { inputs, plan: { review: rev.review, sources: rev.sources, epics: outline.epics }, written: new Map() };
+      }
+      const { plan, written } = kept.current;
+      if (!saveOnly) {
+        // 2. Write the full stories a few at a time.
+        const total = slotsOf(plan).length;
+        const progress = (done: number) => setStep(`Writing ${total} stories in ${plan.epics.length} epics… ${done}/${total}`);
+        progress(written.size);
+        const failed = await writeStories(plan, written, base, progress);
+        if (failed) { setStopped({ inputs, error: failed.message, done: written.size, total }); return; }
+      }
       // 3. Save as a new version (the current one is archived).
-      setStep('Saving the new version…');
-      const saved = await ai<{ setId: string; count: number }>('stories-save', {
-        projectId, refine, context: context.trim() || undefined, review: plan.review,
-        epics: plan.epics.map((e) => ({ name: e.name, description: e.description, feature_id: e.feature_id })),
-        sources: plan.sources, stories: results.flat(),
-      });
-      toast(`${saved.count} stories in ${plan.epics.length} epics — v${(current?.version ?? 0) + 1}${current ? `; v${current.version} archived` : ''}`, 'ok');
-      setContext('');
-      await onDone(saved.setId, toAdo);
-    } catch (e) { alertError(e); } finally { setBusy(false); setStep(''); }
+      await save(plan, written);
+    } catch (e) {
+      const k = kept.current as { plan: StoryPlan; written: WrittenStories } | null;
+      setStopped({ inputs, error: (e as Error).message, done: k?.written.size ?? 0, total: k ? slotsOf(k.plan).length : 0 });
+    } finally { setBusy(false); setStep(''); }
   };
 
   return (
@@ -581,10 +589,20 @@ function GenerateDialog({ projectId, mode, current, adoArea, onClose, onDone }: 
             <Loader2 size={14} className="animate-spin" /> {step || 'Working…'} {elapsed}s · usually 2–4 minutes; keep this panel open
           </div>
         )}
-        <div className="flex justify-end gap-2">
+        {!busy && resume && (
+          <div role="alert" className="rounded-lg border border-gold/40 bg-gold/10 px-3 py-2 text-ink">
+            <div className="font-semibold">{resume.total ? `${resume.done} of ${resume.total} stories are written` : 'The document review or epic plan failed'}</div>
+            <div className="mt-0.5 break-words text-xs">{resume.error}</div>
+            {resume.done > 0 && <div className="mt-1 text-xs text-muted">Continue writes only what’s missing. The finished stories are kept until you close this page or change the context or documents.</div>}
+          </div>
+        )}
+        <div className="flex flex-wrap justify-end gap-2">
           <Button variant="ghost" disabled={busy} onClick={onClose}>Cancel</Button>
-          <Button disabled={busy || (refine && !context.trim())} onClick={run}>
-            {busy ? <Loader2 size={14} className="animate-spin" /> : <Sparkles size={14} />} {refine ? 'Create refined version' : 'Generate'}
+          {!busy && resume && resume.done > 0 && resume.done < resume.total && (
+            <Button variant="secondary" onClick={() => run(true)}>Save only these {resume.done}</Button>
+          )}
+          <Button disabled={busy || (refine && !context.trim())} onClick={() => run()}>
+            {busy ? <Loader2 size={14} className="animate-spin" /> : <Sparkles size={14} />} {resume?.total ? 'Continue' : resume ? 'Try again' : refine ? 'Create refined version' : 'Generate'}
           </Button>
         </div>
       </div>

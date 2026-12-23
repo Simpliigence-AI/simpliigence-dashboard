@@ -434,7 +434,9 @@ export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachm
 
           {!running && !dive.error && dive.stage === 'prod_approval' && dive.prod_validation_ok == null && (
             <ReadyForProdCard key={`${dive.id}:${dive.version}`} dive={dive} busy={busy}
-              onConfirm={(note) => call('code_dive_ready_for_prod', { p_dive_id: dive.id, p_note: note || null })}
+              summary={((([...events].reverse().find((e) => (e.data as { ready_summary?: unknown } | undefined)?.ready_summary)?.data) as { ready_summary?: ReadySummary } | undefined)?.ready_summary) ?? null}
+              confirmed={((([...events].reverse().find((e) => (e.data as { ready_for_production?: boolean } | undefined)?.ready_for_production)?.data) as { summary?: string } | undefined)?.summary) ?? null}
+              onConfirm={(note, summary) => call('code_dive_ready_for_prod', { p_dive_id: dive.id, p_note: note || null, p_summary: summary || null })}
               onDeploy={(note) => call('code_dive_deploy_ready', { p_dive_id: dive.id, p_note: note || null })} />
           )}
 
@@ -892,11 +894,20 @@ function ProdApprovalCard({ dive, busy, check, onDeploy, onRecheck, onSendBack }
 /** Support ticket: tested in the sandbox and merged. First a person confirms the fix is ready for production
  * (their name is stamped and a note is posted on the ticket). Then anyone with access can deploy: the worker
  * checks production for drift and validates with tests as part of the deploy, and stops if either fails. */
-function ReadyForProdCard({ dive, busy, onConfirm, onDeploy }: {
-  dive: Dive; busy: boolean; onConfirm: (note: string) => Promise<boolean>; onDeploy: (note: string) => Promise<boolean>;
+interface ReadySummary { files: string[]; removed: string[]; components_md: string; steps: string[]; text: string }
+
+function ReadyForProdCard({ dive, busy, summary, confirmed, onConfirm, onDeploy }: {
+  dive: Dive; busy: boolean; summary: ReadySummary | null; confirmed: string | null;
+  onConfirm: (note: string, summary: string) => Promise<boolean>; onDeploy: (note: string) => Promise<boolean>;
 }) {
   const [note, setNote] = useState('');
+  const [steps, setSteps] = useState((summary?.steps ?? []).map((x) => `- ${x}`).join('\n'));
   const ready = !!dive.ready_for_prod_at;
+  const composed = summary
+    ? `Components to deploy to production:\n${summary.components_md}`
+      + (summary.removed.length ? `\n\nDeleted by the fix (remove by hand in production): ${summary.removed.join(', ')}` : '')
+      + (steps.trim() ? `\n\nAfter the deploy:\n${steps.trim()}` : '\n\nAfter the deploy: nothing.')
+    : '';
   return (
     <div className="rounded border border-violet-300 bg-surface p-3">
       <div className="text-sm font-semibold text-ink">{ready ? 'Ready for production' : 'Confirm the fix is ready for production'}</div>
@@ -911,6 +922,22 @@ function ReadyForProdCard({ dive, busy, onConfirm, onDeploy }: {
         </p>
       )}
       {dive.fix_pr_url && <a href={dive.fix_pr_url} target="_blank" rel="noreferrer" className="mt-1 block text-xs font-medium text-violet-900 underline">{dive.fix_branch ?? 'Fix'} · pull request</a>}
+      {ready && confirmed && (
+        <div className="mt-2 whitespace-pre-wrap rounded border border-line bg-surface-2 p-2 text-xs text-ink">{confirmed}</div>
+      )}
+      {summary && !(ready && confirmed) && (
+        <div className="mt-2 rounded border border-line bg-surface-2 p-2">
+          <div className="text-xs font-semibold text-ink">Components to deploy to production</div>
+          <div className="text-xs"><Markdown md={summary.components_md} /></div>
+          {summary.removed.length > 0 && <div className="mt-1 text-xs text-amber-900">Deleted by the fix (remove by hand in production): {summary.removed.join(', ')}</div>}
+          <div className="mt-2 text-xs font-semibold text-ink">After the deploy (agreed steps)</div>
+          {ready
+            ? <div className="whitespace-pre-wrap text-xs text-ink">{steps.trim() || 'Nothing.'}</div>
+            : <Textarea rows={3} value={steps} onChange={(e) => setSteps(e.target.value)}
+                placeholder="Steps after the deploy, one per line (for example: give read/edit on Asset.Opportunity__c to the Field and Standard profiles). Leave empty if none." />}
+          {!ready && <p className="mt-1 text-[11px] text-muted">Confirming puts this list into the ticket's resolution.</p>}
+        </div>
+      )}
       {ready && (
         <p className="mt-2 text-[11px] text-muted">
           Deploy to production: the components are first read from production (for rollback), production is checked for drift,
@@ -922,7 +949,7 @@ function ReadyForProdCard({ dive, busy, onConfirm, onDeploy }: {
         <Textarea rows={2} value={note} onChange={(e) => setNote(e.target.value)} placeholder="Note (optional)" />
         {ready
           ? <Button size="sm" disabled={busy} onClick={() => void onDeploy(note)}><ShieldCheck size={12} /> Deploy to production</Button>
-          : <Button size="sm" disabled={busy} onClick={() => void onConfirm(note)}><ShieldCheck size={12} /> Confirm ready for production</Button>}
+          : <Button size="sm" disabled={busy} onClick={() => void onConfirm(note, composed)}><ShieldCheck size={12} /> Confirm ready for production</Button>}
       </div>
     </div>
   );

@@ -456,8 +456,8 @@ def last_gate(db: Db, dive: dict) -> dict:
     raise RuntimeError("no open gate request is recorded for this deep dive")
 
 
-def spent(run_id: str) -> float | None:
-    out, _ = adlc("show", run_id, "--user", WORKER_USER, check=False)
+def spent(run_id: str, customer: str) -> float | None:
+    out, _ = adlc("show", run_id, "--customer", customer, "--user", WORKER_USER, check=False)
     m = re.search(r"Spent on the model by this run: \$([0-9.]+)", out)
     return float(m.group(1)) if m else None
 
@@ -677,7 +677,7 @@ def readiness_step(db: Db, dive: dict, ticket: dict, run_id: str | None, rerun_n
                                                     "report": readiness_report(out)})
     db.update(dive["id"], {"adlc_run_id": run_id, "stage": "ba_gate", "pending_action": None,
                            "readiness_verdict": verdict.group(0) if verdict else None,
-                           "progress": None, "error": None, "cost_usd": spent(run_id) if run_id else None})
+                           "progress": None, "error": None, "cost_usd": spent(run_id, customer_of(ticket.get("account"))) if run_id else None})
     if is_support(dive) and gate:
         # No BA and no user story on a support ticket (Vivin, 23 Dec): the AI accepts the requirement
         # gate itself on the ticket text, whatever readiness says. What readiness found unclear goes
@@ -743,7 +743,7 @@ def analyse_step(db: Db, dive: dict, ticket: dict) -> None:
     hints = [x for o in dive.get("scope_objects") or [] for x in ("--scope-object", o)]
     hints += [x for c in dive.get("scope_components") or [] for x in ("--component", c)]
     db.update(dive["id"], {"stage": "analysis", "progress": "Impact analysis"})
-    out, took = adlc("architect", "impact", run, "--fixtures", fx, *hints, "--user", dive["architect_email"])
+    out, took = adlc("architect", "impact", run, "--fixtures", fx, *hints, "--customer", customer_of(ticket.get("account")), "--user", dive["architect_email"])
     db.event(dive, "impact", "ai", out[:20000], {"seconds": round(took, 1)})
     investigate_step(db, dive, ticket)
 
@@ -752,7 +752,7 @@ def investigate_step(db: Db, dive: dict, ticket: dict) -> None:
     run, fx = dive["adlc_run_id"], str(ADLC_HOME / "fixtures")
     db.update(dive["id"], {"stage": "analysis",
                            "progress": "Investigation: the model reads the code (up to 5 minutes)"})
-    out, took = adlc("architect", "investigate", run, "--fixtures", fx, "--code",
+    out, took = adlc("architect", "investigate", run, "--fixtures", fx, "--code", "--customer", customer_of(ticket.get("account")),
                      "--user", dive["architect_email"], check=False)
     db.event(dive, "investigation", "ai", out[:20000], {"seconds": round(took, 1)})
     questions = open_questions(out) if is_support(dive) else []
@@ -766,7 +766,7 @@ def investigate_step(db: Db, dive: dict, ticket: dict) -> None:
         db.event(dive, "info_request", "ai", "\n".join(f"- {r['question']}" for r in requests),
                  {"questions": [r["question"] for r in requests], "requests": requests})
         db.update(dive["id"], {"stage": "info_request", "pending_action": None, "progress": None,
-                               "error": None, "cost_usd": spent(run)})
+                               "error": None, "cost_usd": spent(run, customer_of(ticket.get("account")))})
         return
     design_step(db, dive, ticket)
 
@@ -781,13 +781,13 @@ def design_step(db: Db, dive: dict, ticket: dict, rerun_note: str | None = None)
              "--request", g["request"], "--evidence", g["evidence"], "--application", app_id(dive),
              "--user", dive["architect_email"])
     db.update(dive["id"], {"stage": "analysis", "progress": "Design"})
-    out, took = adlc("architect", "design", run, "--fixtures", fx, "--code", "--no-brain",
+    out, took = adlc("architect", "design", run, "--fixtures", fx, "--code", "--no-brain", "--customer", customer_of(ticket.get("account")),
                      "--no-comments", "--no-wiki", "--user", dive["architect_email"])
     handoff = next((ADLC_HOME / "architect" / customer_of(ticket.get("account"))).glob(f"*{dive['id'][:8]}*.design_handoff.md"), None)
     body = handoff.read_text() if handoff else out
     db.event(dive, "design", "ai", body[:30000], {"gate": gate_of(out), "seconds": round(took, 1)})
     db.update(dive["id"], {"stage": "architect_gate", "pending_action": None, "progress": None,
-                           "error": None, "result_md": summary(db, dive, body), "cost_usd": spent(run),
+                           "error": None, "result_md": summary(db, dive, body), "cost_usd": spent(run, customer_of(ticket.get("account"))),
                            # the engine has designed it now: no longer an imported analysis
                            "imported_analysis_id": None, "imported_run_id": None,
                            "imported_saved_at": None, "imported_by": None})
@@ -796,8 +796,8 @@ def design_step(db: Db, dive: dict, ticket: dict, rerun_note: str | None = None)
 # --- support tickets: the fix on a sandbox branch, the engine's review, the fix review -------
 
 
-def run_version(run_id: str) -> str:
-    out, _ = adlc("show", run_id, "--user", WORKER_USER, check=False)
+def run_version(run_id: str, customer: str) -> str:
+    out, _ = adlc("show", run_id, "--customer", customer, "--user", WORKER_USER, check=False)
     m = re.search(r"\(version (\d+)\)", out)
     if not m:
         raise RuntimeError("could not read the run's version from the engine")
@@ -1702,7 +1702,7 @@ def build_step(db: Db, dive: dict, ticket: dict, note: str | None = None, realig
         write_story(dive, ticket, contexts, db.notes(ticket["id"]), db=db)
         if not sent_back:
             adlc("run", "send-back", run, "--to", "implementation", "--reason", note,
-                 "--expected-version", run_version(run), "--customer", customer, "--user", reviewer)
+                 "--expected-version", run_version(run, customer), "--customer", customer, "--user", reviewer)
     ensure_persona(customer, WORKER_USER, "developer")
     out, took = adlc("developer", "implement", run, "--customer", customer, "--user", WORKER_USER)
     out2, _ = adlc("developer", "complete", run, "--customer", customer, "--user", WORKER_USER)
@@ -1730,7 +1730,7 @@ def build_step(db: Db, dive: dict, ticket: dict, note: str | None = None, realig
     db.update(dive["id"], {"stage": "fix_review", "pending_action": None, "progress": None, "error": None,
                            "review_number": int(head.group(1)) if head else None,
                            "review_verdict": head.group(2).lower() if head else None,
-                           "cost_usd": spent(run)})
+                           "cost_usd": spent(run, customer_of(ticket.get("account")))})
 
 
 def apply_fix_review(db: Db, dive: dict) -> None:
@@ -1768,7 +1768,7 @@ def test_plan_step(db: Db, dive: dict, ticket: dict) -> None:
     db.event(dive, "test_plan", "ai", out[:30000], {"seconds": round(took, 1), "scenarios": scenarios,
                                                      "plan": int(plan.group(1)) if plan else None})
     db.update(dive["id"], {"stage": "testing", "pending_action": None, "progress": None, "error": None,
-                           "test_plan_number": int(plan.group(1)) if plan else None, "cost_usd": spent(run)})
+                           "test_plan_number": int(plan.group(1)) if plan else None, "cost_usd": spent(run, customer_of(ticket.get("account")))})
 
 
 def record_tests(db: Db, dive: dict, ticket: dict) -> None:

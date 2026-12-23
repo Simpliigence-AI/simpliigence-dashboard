@@ -673,7 +673,16 @@ def readiness_step(db: Db, dive: dict, ticket: dict, run_id: str | None, rerun_n
                  "--application", app_id(dive), "--user", dive["ba_email"])
         except RuntimeError as e:  # a retry after a failed reanalyze: the gate is already rejected
             log(f"{dive['id'][:8]}: readiness gate not rejected again ({str(e)[:200]}); reanalysing")
-        out, took = adlc("reanalyze", run_id, "--customer", customer_of(ticket.get("account")), *common)
+        try:
+            out, took = adlc("reanalyze", run_id, "--customer", customer_of(ticket.get("account")), *common)
+        except RuntimeError as e:
+            # A retry after a later step failed: readiness already ran again and the AI accepted the
+            # requirement gate, so the run is past readiness. Carry on from the impact analysis.
+            if is_support(dive) and "after its gate was rejected" in str(e):
+                log(f"{dive['id'][:8]}: readiness is already done for this run; going on to the impact")
+                analyse_step(db, dive, ticket)
+                return
+            raise
     verdict = re.search(r"^(READY|NOT READY).*$", out, re.M)
     gate = gate_of(out)
     db.event(dive, "readiness", "ai", out[:20000], {"gate": gate, "seconds": round(took, 1),

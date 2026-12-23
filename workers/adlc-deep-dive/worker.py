@@ -385,7 +385,8 @@ SUPPORT_GUIDE = (
     "org these repos come from, so the values in its metadata are the client's values. A design choice with a usual "
     "Salesforce answer (a validation rule applies to every channel, UI, API, imports and integrations; a plain "
     "error message naming the missing field) is not a question: take that answer, say so in the design, and the "
-    "reviewer changes it at design review if needed.")
+    "reviewer changes it at design review if needed. Salesforce API names are at most 40 characters (a custom "
+    "field's name before __c, a validation rule, a record type, a flow): keep every new name within that.")
 
 
 SUPPORT_DONE = ("Support ticket: no written acceptance criteria. Done means the change the ticket asks for works in "
@@ -1005,6 +1006,30 @@ def ensure_deploy_workflow(owner: str, repo: str, base: str) -> None:
                            "token needs Workflows: read and write, and Actions: read and write, on this repo.")
 
 
+NAME_LIMITS = (  # metadata folder, file suffix, max length of the API name (Salesforce limits)
+    ("validationRules", ".validationRule-meta.xml", 40),
+    ("fields", ".field-meta.xml", 43),  # 40 characters before __c
+    ("recordTypes", ".recordType-meta.xml", 80),
+    ("flows", ".flow-meta.xml", 80),
+    ("classes", ".cls", 40),
+    ("triggers", ".trigger", 40),
+    ("permissionsets", ".permissionset-meta.xml", 80),
+)
+
+
+def too_long_names(paths: list[str]) -> list[str]:
+    """API names in the changed files that Salesforce would refuse for their length."""
+    out = []
+    for p in paths:
+        parts = p.split("/")
+        for folder, suffix, limit in NAME_LIMITS:
+            if len(parts) >= 2 and parts[-2] == folder and parts[-1].endswith(suffix):
+                name = parts[-1][: -len(suffix)]
+                if len(name) > limit:
+                    out.append(f"{name} ({len(name)} characters, {p})")
+    return out
+
+
 def sandbox_deploy_step(db: Db, dive: dict, ticket: dict) -> None:
     """Deploy the reviewed fix to the sandbox org, from the sandbox repo's own GitHub Action (the same
     JWT login as the nightly backup: this worker never holds a Salesforce login). Only the files the
@@ -1019,6 +1044,13 @@ def sandbox_deploy_step(db: Db, dive: dict, ticket: dict) -> None:
     removed = [f["filename"] for f in files if f.get("status") == "removed"]
     if not deploy:
         raise RuntimeError("the fix changes no file that can be deployed")
+    long_names = too_long_names(deploy)
+    if long_names:
+        # Salesforce refuses these at deploy time; say so before the deploy, in words the reviewer can
+        # send back as they are.
+        raise RuntimeError("The fix uses API names longer than Salesforce allows (40 characters), so it cannot "
+                           "deploy:\n" + "\n".join(f"- {n}" for n in long_names) +
+                           "\nSend the fix back with: shorten these API names to 40 characters or fewer.")
     ensure_deploy_workflow(owner, repo, base)
     tag = f"{dive['id'][:8]}-{int(time.time())}"
     for wait in (0, 10, 20, 30, 60):

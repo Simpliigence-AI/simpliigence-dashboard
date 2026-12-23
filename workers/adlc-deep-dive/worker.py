@@ -552,7 +552,7 @@ def account_repos_check(db: Db, dive: dict, base: Path) -> Path:
                    if not drift else
                    f"Sandbox has drifted from production in {len(drift)} file{'s' if len(drift) != 1 else ''}. "
                    "Production's code is "
-                   "used; realign sandbox before the fix.")
+                   "used. The fix is still built on sandbox; the fix review flags any file it touches that differs.")
     elif prod is not None:
         summary = "Production's code is used. The sandbox repo could not be read, so drift is not known."
     else:
@@ -1678,6 +1678,12 @@ def deploy_list(files: list[str]) -> str:
     return "\n".join(f"- **{k}**: {', '.join(v)}" for k, v in sorted(comps.items())) or "- (no files)"
 
 
+def drift_overlap(files: list[str], drift: list[str]) -> list[str]:
+    """The fix's files that are among the files where sandbox and production differ (paths may be
+    relative to different roots, so a match is one path ending with the other)."""
+    return [f for f in files if any(f == d or f.endswith("/" + d) or d.endswith("/" + f) for d in drift)]
+
+
 def build_step(db: Db, dive: dict, ticket: dict, note: str | None = None, realigned: bool = False,
                sent_back: bool = False) -> None:
     """Build the fix on the sandbox repo (never production), then the engine's independent review."""
@@ -1687,12 +1693,11 @@ def build_step(db: Db, dive: dict, ticket: dict, note: str | None = None, realig
         db.update(dive["id"], {"stage": "drift_blocked", "pending_action": None, "progress": None, "error": None})
         return
     if dive.get("code_same") is False and not realigned and not dive.get("fix_branch"):
+        # Not a stop (Vivin, 23 Dec): the fix is built on sandbox anyway. The fix review flags any file
+        # the fix touches that differs, and production keeps its own mandatory drift check.
         db.event(dive, "build", "system",
-                 f"Sandbox has drifted from production in {dive.get('code_diff_files')} files. Realign sandbox "
-                 "with production (push production to the sandbox repo and deploy sandbox), then say so here "
-                 "and the fix is built.")
-        db.update(dive["id"], {"stage": "drift_blocked", "pending_action": None, "progress": None, "error": None})
-        return
+                 f"Sandbox differs from production in {dive.get('code_diff_files')} files. Building the fix on "
+                 "sandbox anyway; any file it touches that differs is flagged at the fix review.")
     customer, run = customer_of(ticket.get("account")), dive["adlc_run_id"]
     reviewer = dive["architect_email"]
     attempt = int(dive.get("fix_attempt") or 0) + 1
@@ -1720,6 +1725,12 @@ def build_step(db: Db, dive: dict, ticket: dict, note: str | None = None, realig
     db.event(dive, "pull_request", "system",
              f"Fix pushed to {pushed['fix_branch']} ({pushed['fix_commit'][:10]}) on the sandbox repo: {pushed['fix_pr_url']}",
              {**pushed, "files": files})
+    drifted = drift_overlap(files, dive.get("drift_files") or [])
+    if drifted:
+        db.event(dive, "build", "system",
+                 "This fix touches files where sandbox differs from production: " + ", ".join(drifted)
+                 + ". Check them at the fix review: the sandbox version may not be what production runs.",
+                 {"drift_overlap": drifted})
     db.update(dive["id"], {**pushed, "progress": "Independent review: a separate agent reads the change"})
     out, took = adlc("reviewer", "review", run, "--code", "--customer", customer, "--user", reviewer)
     head = re.search(r"^Review (\d+) of implementation attempt \d+: (\w+)", out, re.M)
@@ -1727,7 +1738,8 @@ def build_step(db: Db, dive: dict, ticket: dict, note: str | None = None, realig
     pr_comment({**dive, **pushed},
                f"### Fix attempt {attempt} · commit {pushed['fix_commit'][:10]}\n\n"
                f"**Components changed (deploy these from sandbox to production once released):**\n{deploy_list(files)}\n\n"
-               f"**Independent AI review (ADLC engine): {head.group(2) if head else 'see the ticket'}**\n\n"
+               + (f"**Sandbox differs from production in files this fix touches:** {', '.join(drifted)}\n\n" if drifted else "")
+               + f"**Independent AI review (ADLC engine): {head.group(2) if head else 'see the ticket'}**\n\n"
                f"```\n{out[:20000]}\n```\n\n"
                "The reviewer decides in the Concierge cockpit (Fix review). Once approved, the fix is deployed "
                "to the sandbox org and merged after the developer confirms it there.")

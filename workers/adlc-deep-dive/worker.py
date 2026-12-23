@@ -392,7 +392,12 @@ SUPPORT_GUIDE = (
     "long text area up to 131,072; a picklist value 255; at most 40 lookup relationships per object. The fix is "
     "validated in the sandbox org (check-only deploy) before anyone reviews it. When the fix depends on something "
     "the repos do not hold (standard picklist values such as Asset Status are often not in the backup), do not "
-    "assume it: raise an information request with the SOQL or the Setup page that shows it.")
+    "assume it: raise an information request with the SOQL or the Setup page that shows it. Not everything has "
+    "to be solved in the deployment. Field access for a new field: look in the repo first. If a permission set "
+    "already grants access to this field or to other fields of the same object, extend that permission set in the "
+    "fix. If none does, decide between a permission set and a manual step after the deploy (read/edit given on "
+    "the profiles by hand, naming them), say which and why in the design; the reviewer or developer can choose "
+    "the manual step instead, and then a missing permission set is not a blocking problem.")
 
 
 SUPPORT_DONE = ("Support ticket: no written acceptance criteria. Done means the change the ticket asks for works in "
@@ -1923,8 +1928,7 @@ def deploy_list(files: list[str]) -> str:
         i = parts.index("default") if "default" in parts else -1
         kind = parts[i + 1] if 0 <= i < len(parts) - 1 else "other"
         name = parts[i + 2] if 0 <= i < len(parts) - 2 else parts[-1]
-        name = re.sub(r"\.(cls|trigger|object|field|flow|js|html|css|xml)(-meta\.xml)?$", "", name)
-        name = re.sub(r"-meta$", "", name)
+        name = re.sub(r"(\.[A-Za-z]+)?-meta\.xml$|\.(cls|trigger|js|html|css|xml)$", "", name)
         if kind == "objects" and len(parts) > i + 4:
             name = f"{parts[i + 2]}.{re.sub(r'\..*$', '', parts[i + 4])}"
             kind = f"objects/{parts[i + 3]}"
@@ -2165,10 +2169,45 @@ def after_testing(db: Db, dive: dict, ticket: dict) -> None:
         # as part of the deploy that a person asks for (deploy_after_ready).
         db.update(dive["id"], {"stage": "prod_approval", "pending_action": None, "progress": None,
                                "error": None, "prod_validation_ok": None, "prod_validation_id": None})
+        summary = ready_summary(db, dive)
         db.event(dive, "context", "system", "Tested in the sandbox and merged. Waiting for a person to confirm "
-                 "the fix is ready for production. Nothing has been sent to production.")
+                 "the fix is ready for production. Nothing has been sent to production.\n\n" + summary["text"],
+                 {"ready_summary": summary})
         return
     release_step(db, dive, ticket)
+
+
+STEP_HINT = re.compile(r"\b(manual(ly)?|by hand|after (the )?deploy(ment)?|post[- ]deploy(ment)?|profiles?\b.*(access|read|edit)|"
+                       r"(access|read|edit).*\bprofiles?)\b", re.I)
+
+
+def ready_summary(db: Db, dive: dict) -> dict:
+    """What the ready-for-production confirmation shows and what goes into the ticket's resolution: the
+    components the fix deploys (and deletes), and the steps after the deploy that were agreed: from the
+    design, and from what the reviewers wrote when they decided."""
+    deploy, removed = [], []
+    try:
+        _, _, _, _, deploy, removed = sandbox_changes(dive)
+    except Exception as e:
+        log(f"{dive['id'][:8]}: components from the pull request event ({e})")
+        ev = next((e for e in reversed(db.events(dive["id"])) if e["kind"] == "pull_request"), None)
+        deploy = ((ev or {}).get("data") or {}).get("files") or []
+    events = db.events(dive["id"])
+    steps: list[str] = []
+    design = next((e for e in reversed(events) if e["kind"] == "design"), None)
+    for line in ((design or {}).get("body_md") or "").splitlines():
+        t = line.strip(" -*#\t")
+        if 15 < len(t) < 400 and STEP_HINT.search(t) and t not in steps:
+            steps.append(t)
+    for e in events:
+        note = ((e.get("data") or {}).get("note") or "").strip()
+        if e["kind"] == "gate" and e.get("actor_type") == "human" and note and STEP_HINT.search(note) and note not in steps:
+            steps.append(note)
+    comps = deploy_list(deploy)
+    text = (f"Components to deploy to production:\n{comps}"
+            + (f"\n\nDeleted by the fix (remove by hand in production): {', '.join(removed)}" if removed else "")
+            + ("\n\nAfter the deploy:\n" + "\n".join(f"- {x}" for x in steps) if steps else ""))
+    return {"files": deploy, "removed": removed, "components_md": comps, "steps": steps, "text": text}
 
 
 EVIDENCE_MODEL = os.environ.get("EVIDENCE_MODEL", "claude-sonnet-5-6")

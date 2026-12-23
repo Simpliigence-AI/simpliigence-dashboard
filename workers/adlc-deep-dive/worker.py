@@ -1432,6 +1432,27 @@ def prod_pr_comment(url: str, body: str, token: str) -> None:
         log(f"could not comment on {url}: {e}")
 
 
+def deploy_after_ready(db: Db, dive: dict, ticket: dict) -> None:
+    """A person confirmed the fix is ready for production and asked for the deploy. The production check
+    runs now, as part of the deploy: rollback copy, drift, validation with tests. With no drift and a
+    passed validation it deploys straight away; otherwise it stops on the approval card, where drift needs
+    a written reason and a failed validation goes back."""
+    prod_allowed("deploy")
+    prod_check_step(db, dive, ticket)
+    now = {**dive, **db_fields(db, dive), "action_payload": dive.get("action_payload")}
+    if now.get("prod_validation_ok") is None:
+        return  # no production repo or login: the deploy is by hand (recorded by the check)
+    if not now.get("prod_validation_ok") or not now.get("prod_validation_id"):
+        db.event(now, "production", "system", "The validation in production failed, so nothing was deployed. "
+                 "Look at the failures, then run the check again or send the fix back.", {"step": "deploy", "ok": False})
+        return
+    if now.get("prod_drift"):
+        db.event(now, "production", "system", "Production differs from what the fix was built on, so nothing was "
+                 "deployed. Look at the drift and approve with a reason, or send the fix back.", {"step": "deploy", "ok": False})
+        return
+    prod_deploy_step(db, now, ticket)
+
+
 def prod_deploy_step(db: Db, dive: dict, ticket: dict) -> None:
     """Approved for production: quick-deploy exactly the validated package, then merge the release PR."""
     prod_allowed("deploy")
@@ -2029,7 +2050,7 @@ def testing_completed(db: Db, dive: dict) -> bool:
 
 
 def after_testing(db: Db, dive: dict, ticket: dict) -> None:
-    """Testing is complete: merge the tested commit, then the production check (support) or the release."""
+    """Testing is complete: merge the tested commit, then wait for the ready-for-production confirmation (support) or the release."""
     db.update(dive["id"], {"evidence_gaps": False})
     merge_fix(db, dive)
     if is_support(dive):
@@ -2037,7 +2058,13 @@ def after_testing(db: Db, dive: dict, ticket: dict) -> None:
         # deploy, Apex tests, coverage). So the production check (validate with tests, drift) runs
         # first, its results go to the engine as that evidence, and the one decision left is the
         # deploy to production, which also records the engine's release approval.
-        prod_check_step(db, {**dive, **db_fields(db, dive)}, ticket)
+        # Vivin, 23 Dec: no production step runs by itself. The ticket waits for a person to confirm the
+        # fix is ready for production (name stamped, note on the ticket); the production check then runs
+        # as part of the deploy that a person asks for (deploy_after_ready).
+        db.update(dive["id"], {"stage": "prod_approval", "pending_action": None, "progress": None,
+                               "error": None, "prod_validation_ok": None, "prod_validation_id": None})
+        db.event(dive, "context", "system", "Tested in the sandbox and merged. Waiting for a person to confirm "
+                 "the fix is ready for production. Nothing has been sent to production.")
         return
     release_step(db, dive, ticket)
 
@@ -2326,7 +2353,10 @@ def dispatch(db: Db, dive: dict) -> None:
     elif action == "recheck_prod":
         prod_check_step(db, dive, ticket)
     elif action == "deploy_prod":
-        prod_deploy_step(db, dive, ticket)
+        if (dive.get("action_payload") or {}).get("after_ready") and not dive.get("prod_validation_id"):
+            deploy_after_ready(db, dive, ticket)
+        else:
+            prod_deploy_step(db, dive, ticket)
     elif action == "rollback_prod":
         prod_rollback_step(db, dive, ticket)
     else:

@@ -85,6 +85,10 @@ interface Dive {
   prod_deployed_at?: string | null;
   prod_deployed_by?: string | null;
   prod_rolled_back_at?: string | null;
+  prod_validation_id?: string | null;
+  ready_for_prod_by?: string | null;
+  ready_for_prod_name?: string | null;
+  ready_for_prod_at?: string | null;
   version: number;
   created_by: string | null;
   created_at: string;
@@ -420,7 +424,13 @@ export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachm
               onDecide={(approve, note) => call('code_dive_release_decide', { p_dive_id: dive.id, p_approve: approve, p_note: note })} />
           )}
 
-          {!running && !dive.error && dive.stage === 'prod_approval' && (
+          {!running && !dive.error && dive.stage === 'prod_approval' && dive.prod_validation_ok == null && (
+            <ReadyForProdCard key={`${dive.id}:${dive.version}`} dive={dive} busy={busy}
+              onConfirm={(note) => call('code_dive_ready_for_prod', { p_dive_id: dive.id, p_note: note || null })}
+              onDeploy={(note) => call('code_dive_deploy_ready', { p_dive_id: dive.id, p_note: note || null })} />
+          )}
+
+          {!running && !dive.error && dive.stage === 'prod_approval' && dive.prod_validation_ok != null && (
             <ProdApprovalCard key={`${dive.id}:${dive.version}`} dive={dive} busy={busy}
               check={[...events].reverse().find((e) => e.kind === 'production' && (e.data as { step?: string } | undefined)?.step === 'check')}
               onDeploy={(note) => call('code_dive_prod_deploy', { p_dive_id: dive.id, p_note: note || null })}
@@ -864,6 +874,45 @@ function ProdApprovalCard({ dive, busy, check, onDeploy, onRecheck, onSendBack }
           <Textarea rows={2} value={back} onChange={(e) => setBack(e.target.value)} placeholder="Or send the fix back: what must change" />
           <Button size="sm" variant="ghost" disabled={busy || !back.trim()} onClick={() => void onSendBack(back)}><X size={12} /> Send the fix back</Button>
         </div>
+      </div>
+    </div>
+  );
+}
+
+/** Support ticket: tested in the sandbox and merged. First a person confirms the fix is ready for production
+ * (their name is stamped and a note is posted on the ticket). Then anyone with access can deploy: the worker
+ * checks production for drift and validates with tests as part of the deploy, and stops if either fails. */
+function ReadyForProdCard({ dive, busy, onConfirm, onDeploy }: {
+  dive: Dive; busy: boolean; onConfirm: (note: string) => Promise<boolean>; onDeploy: (note: string) => Promise<boolean>;
+}) {
+  const [note, setNote] = useState('');
+  const ready = !!dive.ready_for_prod_at;
+  return (
+    <div className="rounded border border-violet-300 bg-surface p-3">
+      <div className="text-sm font-semibold text-ink">{ready ? 'Ready for production' : 'Confirm the fix is ready for production'}</div>
+      {ready ? (
+        <div className="mt-1 inline-flex items-center gap-1.5 rounded bg-emerald-100 px-1.5 py-0.5 text-[11px] font-medium text-emerald-900">
+          <ShieldCheck size={11} /> Confirmed by {dive.ready_for_prod_name ?? dive.ready_for_prod_by} on {new Date(dive.ready_for_prod_at as string).toLocaleString()}
+        </div>
+      ) : (
+        <p className="mt-1 text-[11px] text-muted">
+          The fix passed testing in the sandbox and its pull request was merged. Confirming stamps your name on the ticket and
+          posts a "Ready for production" note on it. Nothing changes in production.
+        </p>
+      )}
+      {dive.fix_pr_url && <a href={dive.fix_pr_url} target="_blank" rel="noreferrer" className="mt-1 block text-xs font-medium text-violet-900 underline">{dive.fix_branch ?? 'Fix'} · pull request</a>}
+      {ready && (
+        <p className="mt-2 text-[11px] text-muted">
+          Deploy to production: the components are first read from production (for rollback), production is checked for drift,
+          and the release is validated there with its tests. It deploys only if there is no drift and the validation passes;
+          otherwise it stops here for a decision.
+        </p>
+      )}
+      <div className="mt-2 space-y-2">
+        <Textarea rows={2} value={note} onChange={(e) => setNote(e.target.value)} placeholder="Note (optional)" />
+        {ready
+          ? <Button size="sm" disabled={busy} onClick={() => void onDeploy(note)}><ShieldCheck size={12} /> Deploy to production</Button>
+          : <Button size="sm" disabled={busy} onClick={() => void onConfirm(note)}><ShieldCheck size={12} /> Confirm ready for production</Button>}
       </div>
     </div>
   );

@@ -54,7 +54,7 @@ const SUPPORT_WHERE: Record<string, string> = {
   testing: 'Fix deployed to sandbox. Waiting for the developer to confirm it there.',
   release_review: 'Tested. Waiting for the release evidence and approval.',
   prod_check: 'Release approved. Checking production and validating.',
-  prod_approval: 'Validated in production. Waiting for the deploy approval.',
+  prod_approval: 'Tested and merged. Waiting for someone to confirm it is ready for production.',
   prod_deploy: 'Deploying to production.',
 };
 

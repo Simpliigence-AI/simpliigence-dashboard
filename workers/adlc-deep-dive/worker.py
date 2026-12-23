@@ -663,10 +663,13 @@ def readiness_step(db: Db, dive: dict, ticket: dict, run_id: str | None, rerun_n
         run_id = m.group(1) if m else None
     else:
         g = last_gate(db, dive)
-        adlc("gate", run_id, "--reject", "--rationale", rerun_note or "Context added",
-             "--expected-version", g["version"], "--request", g["request"], "--evidence", g["evidence"],
-             "--application", app_id(dive), "--user", dive["ba_email"])
-        out, took = adlc("reanalyze", run_id, *common)
+        try:
+            adlc("gate", run_id, "--reject", "--rationale", rerun_note or "Context added",
+                 "--expected-version", g["version"], "--request", g["request"], "--evidence", g["evidence"],
+                 "--application", app_id(dive), "--user", dive["ba_email"])
+        except RuntimeError as e:  # a retry after a failed reanalyze: the gate is already rejected
+            log(f"{dive['id'][:8]}: readiness gate not rejected again ({str(e)[:200]}); reanalysing")
+        out, took = adlc("reanalyze", run_id, "--customer", customer_of(ticket.get("account")), *common)
     verdict = re.search(r"^(READY|NOT READY).*$", out, re.M)
     gate = gate_of(out)
     db.event(dive, "readiness", "ai", out[:20000], {"gate": gate, "seconds": round(took, 1),

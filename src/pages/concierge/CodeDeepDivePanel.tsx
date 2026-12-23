@@ -345,7 +345,7 @@ export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachm
                 {busy ? <Loader2 size={12} className="animate-spin" /> : <RotateCcw size={12} />} {isOrg ? 'Run the org analysis again' : 'Retry'}
               </Button>
               {dive.stage === 'sandbox_deploy' && (isSupport || (dive.architect_email ?? '').toLowerCase() === me) && (
-                <ResendFix busy={busy} onSend={(note) => call('code_dive_resend_fix', { p_dive_id: dive.id, p_note: note })} />
+                <ResendFix busy={busy} error={dive.error ?? ''} onSend={(note) => call('code_dive_resend_fix', { p_dive_id: dive.id, p_note: note })} />
               )}
             </div>
           )}
@@ -809,12 +809,14 @@ function InfoRequestCard({ diveId, owner, me, busy, questions, investigation, on
 }
 
 /** The sandbox deploy failed for a reason in the fix itself: send it back to be built again. */
-function ResendFix({ busy, onSend }: { busy: boolean; onSend: (note: string) => Promise<boolean> }) {
-  const [note, setNote] = useState('');
+function ResendFix({ busy, error, onSend }: { busy: boolean; error: string; onSend: (note: string) => Promise<boolean> }) {
+  // The Salesforce errors from the deploy run, ready to send back to the AI as they are (edit if needed).
+  const report = error.replace(/^The sandbox deploy failed:\s*/, '').split(/\nRun: /)[0].trim();
+  const [note, setNote] = useState(report ? `The sandbox deploy failed with these Salesforce errors. Fix exactly these and keep everything else:\n${report}` : '');
   return (
     <div className="mt-3 space-y-1.5 border-t border-red-200 pt-2">
-      <div className="text-xs font-medium">Or send the fix back to be built again</div>
-      <Textarea rows={2} value={note} onChange={(e) => setNote(e.target.value)} placeholder="What must change (the deploy error, for example)" />
+      <div className="text-xs font-medium">Send the fix back to the AI with these errors, to be built again</div>
+      <Textarea rows={5} value={note} onChange={(e) => setNote(e.target.value)} placeholder="What must change (the deploy error, for example)" />
       <Button size="sm" variant="ghost" disabled={busy || !note.trim()} onClick={() => void onSend(note)}><X size={12} /> Send the fix back</Button>
     </div>
   );

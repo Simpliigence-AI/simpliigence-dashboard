@@ -6,6 +6,8 @@ name: ADLC sandbox deploy
 # It deploys only the files the fix changed, with the same JWT login the
 # nightly backup uses (SF_CONSUMER_KEY, SF_JWT_PRIVATE_KEY, SF_USERNAME,
 # SF_LOGIN_URL). Sandbox only: never add production secrets to this repo.
+# With check_only=true it validates the fix (a check-only deploy: Salesforce
+# compiles and checks it, nothing is saved), right after the AI builds it.
 #
 # The worker adds this file to the sandbox repo's default branch the first
 # time it deploys, and updates it when the worker's copy changes. It runs from
@@ -26,6 +28,10 @@ on:
       paths:
         description: Changed source paths, one per line (set by the worker)
         required: true
+      check_only:
+        description: "true: validate only (check-only deploy, nothing is saved in the org)"
+        required: false
+        default: 'false'
 
 permissions:
   contents: read
@@ -92,9 +98,12 @@ jobs:
             || { echo "The org these secrets log in to is not a sandbox. Nothing deployed."; exit 1; }
 
       - name: Deploy
+        env:
+          CHECK_ONLY: ${{ inputs.check_only }}
         run: |
           args=()
           while IFS= read -r p; do args+=(--source-dir "$p"); done < deploy-paths.txt
+          if [ "$CHECK_ONLY" = "true" ]; then args+=(--dry-run); fi
           set +e
           sf project deploy start "${args[@]}" --target-org sandbox --wait 60 --json > deploy-result.json
           code=$?

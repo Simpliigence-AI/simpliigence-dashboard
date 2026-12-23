@@ -385,7 +385,12 @@ SUPPORT_GUIDE = (
     "org these repos come from, so the values in its metadata are the client's values. A design choice with a usual "
     "Salesforce answer (a validation rule applies to every channel, UI, API, imports and integrations; a plain "
     "error message naming the missing field) is not a question: take that answer, say so in the design, and the "
-    "reviewer changes it at design review if needed.")
+    "reviewer changes it at design review if needed. Respect Salesforce's metadata limits in every new or changed "
+    "component: API names at most 40 characters (a custom field before __c, a validation rule, an Apex class or "
+    "trigger) and 80 for flows, record types and permission sets; labels at most 40 (fields) or 80 (objects); "
+    "help text 510; a validation rule formula 5,000 characters and its error message 255; a text field 255, a "
+    "long text area up to 131,072; a picklist value 255; at most 40 lookup relationships per object. The fix is "
+    "validated in the sandbox org (check-only deploy) before anyone reviews it.")
 
 
 SUPPORT_DONE = ("Support ticket: no written acceptance criteria. Done means the change the ticket asks for works in "
@@ -694,7 +699,11 @@ def readiness_step(db: Db, dive: dict, ticket: dict, run_id: str | None, rerun_n
     db.event(dive, "readiness", "ai", out[:20000], {"gate": gate, "seconds": round(took, 1),
                                                     "verdict": verdict.group(0) if verdict else None,
                                                     "report": readiness_report(out)})
-    db.update(dive["id"], {"adlc_run_id": run_id, "stage": "ba_gate", "pending_action": None,
+    support_goes_on = is_support(dive) and bool(gate)
+    db.update(dive["id"], {"adlc_run_id": run_id, "stage": "ba_gate",
+                           # A support ticket goes straight on to the analysis: the action stays open
+                           # until it ends, so the ticket shows it running (and a restart is caught).
+                           **({} if support_goes_on else {"pending_action": None}),
                            "readiness_verdict": verdict.group(0) if verdict else None,
                            "progress": None, "error": None, "cost_usd": spent(run_id, customer_of(ticket.get("account"))) if run_id else None})
     if is_support(dive) and gate:
@@ -1001,24 +1010,72 @@ def ensure_deploy_workflow(owner: str, repo: str, base: str) -> None:
                            "token needs Workflows: read and write, and Actions: read and write, on this repo.")
 
 
-def sandbox_deploy_step(db: Db, dive: dict, ticket: dict) -> None:
-    """Deploy the reviewed fix to the sandbox org, from the sandbox repo's own GitHub Action (the same
-    JWT login as the nightly backup: this worker never holds a Salesforce login). Only the files the
-    fix changed are deployed. The pull request is merged later, once the fix is confirmed in testing."""
+NAME_LIMITS = (  # metadata folder, file suffix, max length of the API name (Salesforce limits)
+    ("validationRules", ".validationRule-meta.xml", 40),
+    ("fields", ".field-meta.xml", 43),  # 40 characters before __c
+    ("recordTypes", ".recordType-meta.xml", 80),
+    ("flows", ".flow-meta.xml", 80),
+    ("classes", ".cls", 40),
+    ("triggers", ".trigger", 40),
+    ("permissionsets", ".permissionset-meta.xml", 80),
+)
+
+
+def too_long_names(paths: list[str]) -> list[str]:
+    """API names in the changed files that Salesforce would refuse for their length."""
+    out = []
+    for p in paths:
+        parts = p.split("/")
+        for folder, suffix, limit in NAME_LIMITS:
+            if len(parts) >= 2 and parts[-2] == folder and parts[-1].endswith(suffix):
+                name = parts[-1][: -len(suffix)]
+                if len(name) > limit:
+                    out.append(f"{name} ({len(name)} characters, {p})")
+    return out
+
+
+def sandbox_changes(dive: dict) -> tuple[str, str, str, str, list[str], list[str]]:
+    """The fix's pull request on the sandbox repo: owner, repo, base branch, head commit, the files to
+    deploy and the files it deletes."""
     owner, repo, number = pr_parts(dive)
-    db.update(dive["id"], {"stage": "sandbox_deploy", "progress": "Deploying the fix to the sandbox org"})
     pr = github("GET", f"/repos/{owner}/{repo}/pulls/{number}")
     base, commit = pr["base"]["ref"], pr["head"]["sha"]
     cmp = github("GET", f"/repos/{owner}/{repo}/compare/{urllib.parse.quote(base)}...{commit}")
     files = cmp.get("files") or []
     deploy = [f["filename"] for f in files if f.get("status") != "removed"]
     removed = [f["filename"] for f in files if f.get("status") == "removed"]
+    return owner, repo, base, commit, deploy, removed
+
+
+def run_sandbox_workflow(db: Db, dive: dict, owner: str, repo: str, base: str, commit: str, deploy: list[str],
+                         check_only: bool) -> tuple[dict | None, str, bool]:
+    """Run the sandbox repo's deploy workflow on the fix commit: a real deploy, or with check_only a
+    validation (Salesforce compiles and checks the components, nothing is saved). Returns the run, its
+    report (the ADLC-DEPLOY lines), and whether it passed."""
+    what = "Validating the fix in the sandbox org (check only)" if check_only else "Deploying the fix to the sandbox org"
     if not deploy:
         raise RuntimeError("the fix changes no file that can be deployed")
+    long_names = too_long_names(deploy)
+    if long_names:
+        # Salesforce refuses these; say so without a run, in words that can go back to the build.
+        return None, ("API names longer than Salesforce allows (40 characters):\n"
+                      + "\n".join(f"- {n}" for n in long_names)
+                      + "\nShorten these API names to 40 characters or fewer."), False
     ensure_deploy_workflow(owner, repo, base)
-    tag = f"{dive['id'][:8]}-{int(time.time())}"
-    github("POST", f"/repos/{owner}/{repo}/actions/workflows/{DEPLOY_WORKFLOW}/dispatches",
-           {"ref": base, "inputs": {"dive": tag, "ref": commit, "paths": "\n".join(deploy)}})
+    tag = f"{dive['id'][:8]}-{int(time.time())}" + ("-check" if check_only else "")
+    for wait in (0, 10, 20, 30, 60):
+        # A workflow file that was just added is not known to Actions for a little while: until then
+        # the dispatch answers 404. Give it up to two minutes before reporting it.
+        time.sleep(wait)
+        try:
+            github("POST", f"/repos/{owner}/{repo}/actions/workflows/{DEPLOY_WORKFLOW}/dispatches",
+                   {"ref": base, "inputs": {"dive": tag, "ref": commit, "paths": "\n".join(deploy),
+                                            "check_only": "true" if check_only else "false"}})
+            break
+        except RuntimeError as e:
+            if ": 404 " not in str(e) or wait == 60:
+                raise RuntimeError(f"{e}\nThe sandbox deploy workflow could not be started on {owner}/{repo}. Check that "
+                                   "Actions is enabled on the repo and that SANDBOX_PUSH_TOKEN has Actions: read and write.")
     run, started = None, time.monotonic()
     while time.monotonic() - started < DEPLOY_WAIT:
         time.sleep(15)
@@ -1030,7 +1087,7 @@ def sandbox_deploy_step(db: Db, dive: dict, ticket: dict) -> None:
                 if time.monotonic() - started > 300:
                     raise RuntimeError(f"the sandbox deploy did not start on {owner}/{repo} (is Actions enabled?)")
                 continue
-            db.update(dive["id"], {"progress": f"Deploying the fix to the sandbox org: {run['html_url']}"})
+            db.update(dive["id"], {"progress": f"{what}: {run['html_url']}"})
         run = github("GET", f"/repos/{owner}/{repo}/actions/runs/{run['id']}")
         if run.get("status") == "completed":
             break
@@ -1040,24 +1097,51 @@ def sandbox_deploy_step(db: Db, dive: dict, ticket: dict) -> None:
     text = github_log(f"/repos/{owner}/{repo}/actions/jobs/{jobs[0]['id']}/logs") if jobs else ""
     lines = [l.split("ADLC-DEPLOY ", 1)[1] for l in text.splitlines()
              if "ADLC-DEPLOY " in l and "console.log" not in l and "lines.push" not in l]
-    ok = run.get("conclusion") == "success"
-    report = "\n".join(lines) or "\n".join(text.splitlines()[-25:])
+    return run, "\n".join(lines) or "\n".join(text.splitlines()[-25:]), run.get("conclusion") == "success"
+
+
+VALIDATE_TRIES = 2  # rebuilds sent back automatically when the fix does not validate
+
+
+def validate_fix(db: Db, dive: dict) -> tuple[bool, str]:
+    """Check-only deploy of the fix just built: what Salesforce refuses (names, references, types, Apex
+    compile) is caught before anyone reviews it. Returns whether it passed, and the report."""
+    db.update(dive["id"], {"progress": "Validating the fix in the sandbox org (check only, nothing is saved)"})
+    owner, repo, base, commit, deploy, _ = sandbox_changes(dive)
+    run, report, ok = run_sandbox_workflow(db, dive, owner, repo, base, commit, deploy, check_only=True)
+    url = run["html_url"] if run else None
+    db.event(dive, "sandbox_deploy", "system",
+             (f"Validated in the sandbox org (check only, nothing saved) from commit {commit[:10]}"
+              if ok else f"The fix did not validate in the sandbox org (check only, commit {commit[:10]})")
+             + (f" ({url})" if url else "") + f".\n\n{report[:8000]}",
+             {"ok": ok, "check_only": True, "run": url, "commit": commit})
+    return ok, report
+
+
+def sandbox_deploy_step(db: Db, dive: dict, ticket: dict) -> None:
+    """Deploy the reviewed fix to the sandbox org, from the sandbox repo's own GitHub Action (the same
+    JWT login as the nightly backup: this worker never holds a Salesforce login). Only the files the
+    fix changed are deployed. The pull request is merged later, once the fix is confirmed in testing."""
+    db.update(dive["id"], {"stage": "sandbox_deploy", "progress": "Deploying the fix to the sandbox org"})
+    owner, repo, base, commit, deploy, removed = sandbox_changes(dive)
+    run, report, ok = run_sandbox_workflow(db, dive, owner, repo, base, commit, deploy, check_only=False)
+    url = run["html_url"] if run else "(not started)"
     if not ok:
-        db.event(dive, "sandbox_deploy", "system", f"Sandbox deploy failed ({run['html_url']}):\n{report[:8000]}",
-                 {"ok": False, "run": run["html_url"], "commit": commit})
-        pr_comment(dive, f"### Sandbox deploy failed\n\nRun: {run['html_url']}\n\n```\n{report[:20000]}\n```")
-        raise RuntimeError(f"The sandbox deploy failed: {report[:1200]}\nRun: {run['html_url']}\nFix what it "
+        db.event(dive, "sandbox_deploy", "system", f"Sandbox deploy failed ({url}):\n{report[:8000]}",
+                 {"ok": False, "run": url, "commit": commit})
+        pr_comment(dive, f"### Sandbox deploy failed\n\nRun: {url}\n\n```\n{report[:20000]}\n```")
+        raise RuntimeError(f"The sandbox deploy failed: {report[:1200]}\nRun: {url}\nFix what it "
                            "reports and Retry, or send the fix back to be built again with what must change.")
     note = (f"\n\nNot deployed (deleted by the fix, remove by hand in the sandbox): {', '.join(removed)}"
             if removed else "")
     db.event(dive, "sandbox_deploy", "system",
-             f"Deployed to the sandbox org from commit {commit[:10]} ({run['html_url']}).\n\n{report[:8000]}{note}",
-             {"ok": True, "run": run["html_url"], "commit": commit, "files": deploy, "removed": removed})
-    pr_comment(dive, f"### Deployed to the sandbox org\n\nCommit {commit[:10]}, run {run['html_url']}.\n\n"
+             f"Deployed to the sandbox org from commit {commit[:10]} ({url}).\n\n{report[:8000]}{note}",
+             {"ok": True, "run": url, "commit": commit, "files": deploy, "removed": removed})
+    pr_comment(dive, f"### Deployed to the sandbox org\n\nCommit {commit[:10]}, run {url}.\n\n"
                      f"**Components:**\n{deploy_list(deploy)}{note}\n\nThe developer now confirms the fix in "
                      "the sandbox (the test plan in the Concierge cockpit). This pull request is merged once that "
                      "passes.")
-    db.update(dive["id"], {"sandbox_deploy_commit": commit, "sandbox_deploy_url": run["html_url"]})
+    db.update(dive["id"], {"sandbox_deploy_commit": commit, "sandbox_deploy_url": url})
     test_plan_step(db, {**dive, "sandbox_deploy_commit": commit}, ticket)
 
 
@@ -1855,7 +1939,7 @@ def drift_overlap(files: list[str], drift: list[str]) -> list[str]:
 
 
 def build_step(db: Db, dive: dict, ticket: dict, note: str | None = None, realigned: bool = False,
-               sent_back: bool = False) -> None:
+               sent_back: bool = False, auto: int = 0) -> None:
     """Build the fix on the sandbox repo (never production), then the engine's independent review."""
     if not dive.get("sandbox_repo_url"):
         db.event(dive, "build", "system", "No sandbox repo on the account: the fix is not built. Add the "
@@ -1917,7 +2001,18 @@ def build_step(db: Db, dive: dict, ticket: dict, note: str | None = None, realig
                  "This fix touches files where sandbox differs from production: " + ", ".join(drifted)
                  + ". Check them at the fix review: the sandbox version may not be what production runs.",
                  {"drift_overlap": drifted})
-    db.update(dive["id"], {**pushed, "progress": "Independent review: a separate agent reads the change"})
+    db.update(dive["id"], {**pushed})
+    # Check-only deploy before anyone reviews it: what Salesforce refuses goes straight back to the build.
+    valid, report = validate_fix(db, {**dive, **pushed})
+    if not valid and auto < VALIDATE_TRIES:
+        why = ("The fix did not validate in the sandbox org (check-only deploy). Fix exactly these errors and "
+               "keep everything else:\n" + report[:3000])
+        db.event(dive, "build", "system", f"Sent back to the build automatically (try {auto + 1} of {VALIDATE_TRIES}): "
+                 "the fix did not validate in Salesforce.", {"auto_send_back": True})
+        adlc("reviewer", "review", run, "--fixtures", str(ADLC_HOME / "fixtures"), "--code", "--customer", customer,
+             "--user", reviewer, check=False)  # the engine sends back only a reviewed attempt
+        return build_step(db, {**dive, **pushed, "fix_attempt": attempt}, ticket, note=why, auto=auto + 1)
+    db.update(dive["id"], {"progress": "Independent review: a separate agent reads the change"})
     out, took = adlc("reviewer", "review", run, "--fixtures", str(ADLC_HOME / "fixtures"), "--code", "--customer", customer, "--user", reviewer)
     head = re.search(r"^Review (\d+) of implementation attempt \d+: (\w+)", out, re.M)
     db.event(dive, "review", "ai", out[:20000], {"seconds": round(took, 1)})
@@ -1925,6 +2020,8 @@ def build_step(db: Db, dive: dict, ticket: dict, note: str | None = None, realig
                f"### Fix attempt {attempt} · commit {pushed['fix_commit'][:10]}\n\n"
                f"**Components changed (deploy these from sandbox to production once released):**\n{deploy_list(files)}\n\n"
                + (f"**Sandbox differs from production in files this fix touches:** {', '.join(drifted)}\n\n" if drifted else "")
+               + ("**Validated in the sandbox org (check-only deploy).**\n\n" if valid else
+                  f"**Did NOT validate in the sandbox org (check-only deploy):**\n```\n{report[:4000]}\n```\n\n")
                + f"**Independent AI review (ADLC engine): {head.group(2) if head else 'see the ticket'}**\n\n"
                f"```\n{out[:20000]}\n```\n\n"
                "The reviewer decides in the Concierge cockpit (Fix review). Once approved, the fix is deployed "
@@ -2370,15 +2467,18 @@ def recover_interrupted(db: Db) -> None:
     """At start-up: a step this worker had taken but never finished was cut off by a restart (a redeploy,
     an env change). Report it on the ticket with Retry, instead of leaving it looking busy for 20 minutes
     or, after a crash, stuck with nothing to press. Assumes one worker instance."""
-    rows = db._call("GET", "/rest/v1/ticket_code_dives?select=*&source=eq.code"
-                    "&pending_action=not.is.null&claimed_at=not.is.null") or []
+    rows = db._call("GET", "/rest/v1/ticket_code_dives?select=*&source=eq.code&claimed_at=not.is.null"
+                    "&or=(pending_action.not.is.null,stage.eq.analysis)") or []
     for dive in rows:
-        text = (f"The worker restarted while this step was running ({dive.get('progress') or dive['pending_action']}), "
+        # A step can be cut off after it already cleared its action (the analysis that follows the AI's
+        # acceptance on a support ticket, before this fix): it is retried as the analysis.
+        action = dive.get("pending_action") or "analyse"
+        text = (f"The worker restarted while this step was running ({dive.get('progress') or action}), "
                 "so it did not finish. Press Retry to run it again.")
-        db.event(dive, "error", "system", text, {"action": dive["pending_action"], "payload": dive.get("action_payload")})
+        db.event(dive, "error", "system", text, {"action": action, "payload": dive.get("action_payload")})
         db.update(dive["id"], {"pending_action": None, "progress": None, "claimed_at": None, "error": text})
         db.notify(dive["id"])
-        log(f"recovered interrupted step on {dive['id']}: {dive['pending_action']}")
+        log(f"recovered interrupted step on {dive['id']}: {action}")
 
 
 def main() -> None:

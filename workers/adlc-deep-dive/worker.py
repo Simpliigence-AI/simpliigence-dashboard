@@ -390,7 +390,9 @@ SUPPORT_GUIDE = (
     "trigger) and 80 for flows, record types and permission sets; labels at most 40 (fields) or 80 (objects); "
     "help text 510; a validation rule formula 5,000 characters and its error message 255; a text field 255, a "
     "long text area up to 131,072; a picklist value 255; at most 40 lookup relationships per object. The fix is "
-    "validated in the sandbox org (check-only deploy) before anyone reviews it.")
+    "validated in the sandbox org (check-only deploy) before anyone reviews it. When the fix depends on something "
+    "the repos do not hold (standard picklist values such as Asset Status are often not in the backup), do not "
+    "assume it: raise an information request with the SOQL or the Setup page that shows it.")
 
 
 SUPPORT_DONE = ("Support ticket: no written acceptance criteria. Done means the change the ticket asks for works in "

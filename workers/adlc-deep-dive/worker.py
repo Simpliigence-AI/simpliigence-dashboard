@@ -1021,8 +1021,18 @@ def sandbox_deploy_step(db: Db, dive: dict, ticket: dict) -> None:
         raise RuntimeError("the fix changes no file that can be deployed")
     ensure_deploy_workflow(owner, repo, base)
     tag = f"{dive['id'][:8]}-{int(time.time())}"
-    github("POST", f"/repos/{owner}/{repo}/actions/workflows/{DEPLOY_WORKFLOW}/dispatches",
-           {"ref": base, "inputs": {"dive": tag, "ref": commit, "paths": "\n".join(deploy)}})
+    for wait in (0, 10, 20, 30, 60):
+        # A workflow file that was just added is not known to Actions for a little while: until then
+        # the dispatch answers 404. Give it up to two minutes before reporting it.
+        time.sleep(wait)
+        try:
+            github("POST", f"/repos/{owner}/{repo}/actions/workflows/{DEPLOY_WORKFLOW}/dispatches",
+                   {"ref": base, "inputs": {"dive": tag, "ref": commit, "paths": "\n".join(deploy)}})
+            break
+        except RuntimeError as e:
+            if ": 404 " not in str(e) or wait == 60:
+                raise RuntimeError(f"{e}\nThe sandbox deploy workflow could not be started on {owner}/{repo}. Check that "
+                                   "Actions is enabled on the repo and that SANDBOX_PUSH_TOKEN has Actions: read and write.")
     run, started = None, time.monotonic()
     while time.monotonic() - started < DEPLOY_WAIT:
         time.sleep(15)

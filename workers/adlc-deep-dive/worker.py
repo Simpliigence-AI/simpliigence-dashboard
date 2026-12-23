@@ -694,7 +694,11 @@ def readiness_step(db: Db, dive: dict, ticket: dict, run_id: str | None, rerun_n
     db.event(dive, "readiness", "ai", out[:20000], {"gate": gate, "seconds": round(took, 1),
                                                     "verdict": verdict.group(0) if verdict else None,
                                                     "report": readiness_report(out)})
-    db.update(dive["id"], {"adlc_run_id": run_id, "stage": "ba_gate", "pending_action": None,
+    support_goes_on = is_support(dive) and bool(gate)
+    db.update(dive["id"], {"adlc_run_id": run_id, "stage": "ba_gate",
+                           # A support ticket goes straight on to the analysis: the action stays open
+                           # until it ends, so the ticket shows it running (and a restart is caught).
+                           **({} if support_goes_on else {"pending_action": None}),
                            "readiness_verdict": verdict.group(0) if verdict else None,
                            "progress": None, "error": None, "cost_usd": spent(run_id, customer_of(ticket.get("account"))) if run_id else None})
     if is_support(dive) and gate:
@@ -2370,15 +2374,18 @@ def recover_interrupted(db: Db) -> None:
     """At start-up: a step this worker had taken but never finished was cut off by a restart (a redeploy,
     an env change). Report it on the ticket with Retry, instead of leaving it looking busy for 20 minutes
     or, after a crash, stuck with nothing to press. Assumes one worker instance."""
-    rows = db._call("GET", "/rest/v1/ticket_code_dives?select=*&source=eq.code"
-                    "&pending_action=not.is.null&claimed_at=not.is.null") or []
+    rows = db._call("GET", "/rest/v1/ticket_code_dives?select=*&source=eq.code&claimed_at=not.is.null"
+                    "&or=(pending_action.not.is.null,stage.eq.analysis)") or []
     for dive in rows:
-        text = (f"The worker restarted while this step was running ({dive.get('progress') or dive['pending_action']}), "
+        # A step can be cut off after it already cleared its action (the analysis that follows the AI's
+        # acceptance on a support ticket, before this fix): it is retried as the analysis.
+        action = dive.get("pending_action") or "analyse"
+        text = (f"The worker restarted while this step was running ({dive.get('progress') or action}), "
                 "so it did not finish. Press Retry to run it again.")
-        db.event(dive, "error", "system", text, {"action": dive["pending_action"], "payload": dive.get("action_payload")})
+        db.event(dive, "error", "system", text, {"action": action, "payload": dive.get("action_payload")})
         db.update(dive["id"], {"pending_action": None, "progress": None, "claimed_at": None, "error": text})
         db.notify(dive["id"])
-        log(f"recovered interrupted step on {dive['id']}: {dive['pending_action']}")
+        log(f"recovered interrupted step on {dive['id']}: {action}")
 
 
 def main() -> None:

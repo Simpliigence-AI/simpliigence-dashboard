@@ -24,7 +24,8 @@ Environment
     ANTHROPIC_API_KEY                         the engine's model key
     ADLC_HOME            engine state, on the service's disk (default /data/adlc)
     CODE_DIR             fetched code (default /data/code)
-    CODE_REPO_TOKEN      optional: token for private client repositories on GitHub
+    SANDBOX_PUSH_TOKEN   sandbox repos: read, fix branches and pull requests, the sandbox deploy Action
+    CODE_REPO_TOKEN      optional fallback reader (older incident/project repos); not needed for support tickets
     PROD_REPO_TOKEN      production repos: Contents, Pull requests, Actions and Workflows read/write
                          (the production deploy runs as a GitHub Action in the production repo)
     POLL_SECONDS         default 5
@@ -463,16 +464,22 @@ def sfdx_root(folder: Path) -> Path:
     raise RuntimeError("no Salesforce project found in the code (no sfdx-project.json or force-app)")
 
 
-def fetch_repo(url: str, branch: str | None, into: Path) -> Path:
-    # Reading: CODE_REPO_TOKEN, else the sandbox push token (which can read the sandbox repos).
-    token = os.environ.get("CODE_REPO_TOKEN") or os.environ.get("SANDBOX_PUSH_TOKEN") or ""
+READ_TOKENS = {"prod": ("PROD_REPO_TOKEN", "CODE_REPO_TOKEN"), "sandbox": ("SANDBOX_PUSH_TOKEN", "CODE_REPO_TOKEN"),
+               "other": ("CODE_REPO_TOKEN", "SANDBOX_PUSH_TOKEN")}
+
+
+def fetch_repo(url: str, branch: str | None, into: Path, kind: str = "other") -> Path:
+    # Reading: a production repo with PROD_REPO_TOKEN, a sandbox repo with SANDBOX_PUSH_TOKEN. CODE_REPO_TOKEN
+    # is only an optional fallback (and the token for the older incident/project repos).
+    names = READ_TOKENS[kind]
+    token = next((os.environ[n] for n in names if os.environ.get(n)), "")
     auth = url
     if token and url.startswith("https://github.com/"):
         auth = url.replace("https://", f"https://x-access-token:{token}@", 1)
     cmd = ["git", "clone", "--depth", "1"] + (["--branch", branch] if branch else []) + [auth, str(into)]
     done = subprocess.run(cmd, capture_output=True, text=True, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
     if done.returncode != 0:
-        hint = ("" if token else " (no CODE_REPO_TOKEN on the worker: set it to a token that can read this repo)")
+        hint = ("" if token else f" (no {names[0]} on the worker: set it to a token that can read this repo)")
         raise RuntimeError(f"could not fetch {url}{hint}: {done.stderr.strip().replace(token or '#', '***')[-300:]}")
     return into
 
@@ -501,13 +508,13 @@ def account_repos_check(db: Db, dive: dict, base: Path) -> Path:
     fields: dict = {}
     prod = sandbox = None
     if dive.get("prod_repo_url"):
-        raw = fetch_repo(dive["prod_repo_url"], dive.get("prod_repo_branch"), base / "prod_raw")
+        raw = fetch_repo(dive["prod_repo_url"], dive.get("prod_repo_branch"), base / "prod_raw", "prod")
         fields["prod_commit"] = git(raw, "rev-parse", "HEAD")
         prod = sfdx_root(raw)
         fields["incident_fingerprint"] = as_commit(prod, base / "prod")
     if dive.get("sandbox_repo_url"):
         try:
-            raw = fetch_repo(dive["sandbox_repo_url"], dive.get("sandbox_repo_branch"), base / "sandbox_raw")
+            raw = fetch_repo(dive["sandbox_repo_url"], dive.get("sandbox_repo_branch"), base / "sandbox_raw", "sandbox")
             fields["sandbox_commit"] = git(raw, "rev-parse", "HEAD")
             sandbox = sfdx_root(raw)
             fields["project_fingerprint"] = as_commit(sandbox, base / "sandbox")

@@ -234,6 +234,8 @@ export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachm
 
   const isOrg = dive?.source === 'org';
   const isSupport = dive?.flow === 'support';
+  // Support ticket: anyone with access can decide, so the cards treat the viewer as the reviewer.
+  const reviewer = isSupport ? me : dive?.architect_email ?? null;
   // An org deep dive is working while its org analysis runs (no worker step).
   const orgRunning = !!dive && isOrg && dive.stage === 'code_check' && !dive.error;
 
@@ -246,6 +248,12 @@ export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachm
 
   const call = async (fn: string, args: Record<string, unknown>) => {
     setBusy(true); setError(null);
+    // Support ticket: anyone with access to the ticket can decide its gates. Whoever acts takes the
+    // reviewer seat first, so the decision is recorded under their name.
+    if (dive && dive.flow === 'support' && (dive.architect_email ?? '').toLowerCase() !== me && fn !== 'code_dive_retry') {
+      const { error: takeErr } = await supabase.rpc('code_dive_take_review', { p_dive_id: dive.id });
+      if (takeErr) { setBusy(false); setError(takeErr.message); return false; }
+    }
     const { error: err } = await supabase.rpc(fn, args);
     setBusy(false);
     if (err) { setError(err.message); return false; }
@@ -336,7 +344,7 @@ export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachm
                 onClick={() => void (isOrg ? orgRerun(null, '', false) : call('code_dive_retry', { p_dive_id: dive.id }))}>
                 {busy ? <Loader2 size={12} className="animate-spin" /> : <RotateCcw size={12} />} {isOrg ? 'Run the org analysis again' : 'Retry'}
               </Button>
-              {dive.stage === 'sandbox_deploy' && (dive.architect_email ?? '').toLowerCase() === me && (
+              {dive.stage === 'sandbox_deploy' && (isSupport || (dive.architect_email ?? '').toLowerCase() === me) && (
                 <ResendFix busy={busy} onSend={(note) => call('code_dive_resend_fix', { p_dive_id: dive.id, p_note: note })} />
               )}
             </div>
@@ -372,7 +380,7 @@ export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachm
           )}
 
           {!running && !dive.error && dive.stage === 'architect_gate' && (
-            <GateCard title={isSupport ? 'Design review' : 'Architect / tech lead: fix approach approved'} role="architect" owner={dive.architect_email} me={me} busy={busy}
+            <GateCard title={isSupport ? 'Design review' : 'Architect / tech lead: fix approach approved'} role="architect" owner={reviewer} me={me} busy={busy}
               summary={<>
                 {isOrg ? <OrgBanner dive={dive} orgName={orgRun?.org_name ?? null} /> : dive.imported_analysis_id && <ImportedBanner dive={dive} />}
                 <Markdown md={dive.result_md ?? latest('design')?.body_md ?? ''} />
@@ -388,7 +396,7 @@ export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachm
           )}
 
           {!running && !dive.error && dive.stage === 'info_request' && (
-            <InfoRequestCard key={`${dive.id}:${dive.version}`} diveId={dive.id} owner={dive.architect_email} me={me} busy={busy}
+            <InfoRequestCard key={`${dive.id}:${dive.version}`} diveId={dive.id} owner={reviewer} me={me} busy={busy}
               questions={((latest('info_request')?.data as { questions?: string[] } | undefined)?.questions) ?? []}
               investigation={latest('investigation')?.body_md ?? ''}
               onAnswer={(text, skip) => call('code_dive_answer_info', { p_dive_id: dive.id, p_text: text, p_skip: skip })}
@@ -396,19 +404,19 @@ export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachm
           )}
 
           {!running && !dive.error && dive.stage === 'drift_blocked' && (
-            <RealignCard owner={dive.architect_email} me={me} busy={busy} why={latest('build')?.body_md ?? ''}
+            <RealignCard owner={reviewer} me={me} busy={busy} why={latest('build')?.body_md ?? ''}
               onBuild={(note) => call('code_dive_build_after_realign', { p_dive_id: dive.id, p_note: note })} />
           )}
 
           {!running && !dive.error && dive.stage === 'fix_review' && (
-            <FixReviewCard key={`${dive.id}:${dive.version}`} dive={dive} me={me} busy={busy}
+            <FixReviewCard key={`${dive.id}:${dive.version}`} dive={isSupport ? { ...dive, architect_email: me } : dive} me={me} busy={busy}
               review={latest('review')?.body_md ?? ''}
               onDecide={(approve, note) => call('code_dive_fix_review', { p_dive_id: dive.id, p_approve: approve, p_note: note })} />
           )}
 
           {!running && !dive.error && dive.stage === 'testing' && (
             <TestingCard key={`${dive.id}:${dive.version}:${latest('test_plan')?.id ?? ''}`} busy={busy}
-              ticketId={ticketId} me={me} reviewer={dive.architect_email} gaps={!!dive.evidence_gaps}
+              ticketId={ticketId} me={me} reviewer={reviewer} gaps={!!dive.evidence_gaps}
               check={dive.evidence_gaps ? latest('evidence_check') : undefined}
               onAccept={(note) => call('code_dive_accept_evidence', { p_dive_id: dive.id, p_note: note })}
               deployed={dive.sandbox_deploy_commit ? { commit: dive.sandbox_deploy_commit, url: dive.sandbox_deploy_url ?? null } : null}
@@ -418,7 +426,7 @@ export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachm
           )}
 
           {!running && !dive.error && dive.stage === 'release_review' && (
-            <ReleaseCard key={`${dive.id}:${dive.version}:${latest('release')?.id ?? ''}`} dive={dive} me={me} busy={busy}
+            <ReleaseCard key={`${dive.id}:${dive.version}:${latest('release')?.id ?? ''}`} dive={isSupport ? { ...dive, architect_email: me } : dive} me={me} busy={busy}
               pkg={[...events].reverse().find((e) => e.kind === 'release' && e.actor_type === 'ai')}
               onEvidence={(items) => call('code_dive_release_evidence', { p_dive_id: dive.id, p_items: items })}
               onDecide={(approve, note) => call('code_dive_release_decide', { p_dive_id: dive.id, p_approve: approve, p_note: note })} />

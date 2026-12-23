@@ -381,7 +381,11 @@ SUPPORT_GUIDE = (
     "Never ask for acceptance criteria or observable outcomes: done means the change the ticket asks for works "
     "in Salesforce. Read the client's code before asking anything (the object and field XML, validation rules, "
     "flows, Apex): what a field, a lookup, a status or a picklist is today is in the code, not a question for "
-    "the reviewer. Ask only what neither the ticket nor the code can answer.")
+    "the reviewer. Ask only what neither the ticket nor the code can answer. The ticket's client account is the "
+    "org these repos come from, so the values in its metadata are the client's values. A design choice with a usual "
+    "Salesforce answer (a validation rule applies to every channel, UI, API, imports and integrations; a plain "
+    "error message naming the missing field) is not a question: take that answer, say so in the design, and the "
+    "reviewer changes it at design review if needed.")
 
 
 SUPPORT_DONE = ("Support ticket: no written acceptance criteria. Done means the change the ticket asks for works in "

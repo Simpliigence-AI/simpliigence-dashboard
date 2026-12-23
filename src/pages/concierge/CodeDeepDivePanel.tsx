@@ -1199,10 +1199,14 @@ function FixReviewCard({ dive, me, busy, review, onDecide }: {
           {dive.fix_branch} at {(dive.fix_commit ?? '').slice(0, 10)} · pull request on the sandbox repo
         </a>
       )}
-      <pre className="mt-2 max-h-96 overflow-auto whitespace-pre-wrap rounded bg-surface-2 p-2 text-[11px] text-ink">{review}</pre>
+      <ReviewSummary review={review} />
       {mine && (
         <div className="mt-3 space-y-2">
-          <Textarea rows={3} value={note} onChange={(e) => setNote(e.target.value)}
+          {parseReview(review).must.length > 0 && !note.trim() && (
+            <button type="button" className="text-xs font-medium text-violet-900 underline"
+              onClick={() => setNote(sendBackText(parseReview(review)))}>Fill in the must-fix items to send back</button>
+          )}
+          <Textarea rows={note.length > 200 ? 6 : 3} value={note} onChange={(e) => setNote(e.target.value)}
             placeholder={blocked ? 'To approve anyway, say why the blocking findings are acceptable. To send it back, say what must change.'
               : 'Optional when approving. To send it back, say what must change.'} />
           <div className="flex flex-wrap gap-2">
@@ -1215,6 +1219,81 @@ function FixReviewCard({ dive, me, busy, review, onDecide }: {
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+interface ReviewFinding { severity: string; title: string; why: string; fix: string; where: string }
+interface ParsedReview { verdict: string; summary: string; must: ReviewFinding[]; other: ReviewFinding[]; notChecked: string[] }
+
+/** The engine's review text, read into what a reviewer needs: the verdict, a short summary, what must be
+ * fixed, what is worth a decision, and what the review could not check. */
+function parseReview(text: string): ParsedReview {
+  const verdict = (text.match(/^Review \d+ of implementation attempt \d+: (\w+)/m) ?? [])[1] ?? '';
+  const summary = ((text.split(/^Summary: /m)[1] ?? '').split(/\n\s*\n/)[0]).replace(/\s+/g, ' ').trim();
+  const findings: ReviewFinding[] = [];
+  const block = (text.split(/^Findings:\s*$/m)[1] ?? '').split(/^Not checked:/m)[0];
+  let cur: (ReviewFinding & { lines: string[] }) | null = null;
+  for (const line of block.split('\n')) {
+    const head = line.match(/^ {2}(BLOCKING|note|warning|major|minor|info)\s+(\S+)\s+(.*?)\s*(?:\[\w+\])?\s*$/i);
+    if (head) {
+      if (cur) findings.push(cur);
+      cur = { severity: head[1].toLowerCase(), where: head[3].replace(/^\(|\)$/g, ''), title: '', why: '', fix: '', lines: [] };
+    } else if (cur && line.trim()) cur.lines.push(line.trim());
+  }
+  if (cur) findings.push(cur);
+  for (const f of findings as (ReviewFinding & { lines: string[] })[]) {
+    f.title = f.lines[0] ?? '';
+    const fix = f.lines.findIndex((l) => l.startsWith('Fix:'));
+    f.why = f.lines.slice(1, fix < 0 ? undefined : fix).join(' ');
+    f.fix = fix < 0 ? '' : f.lines.slice(fix).join(' ').replace(/^Fix:\s*/, '');
+  }
+  const nc = ((text.split(/^Not checked:/m)[1] ?? '').trim()).split(/;\s+/).map((x) => x.replace(/\.$/, '').trim()).filter(Boolean);
+  // The ticket-level "acceptance criterion not met" repeats a concrete finding; show it only when it is alone.
+  const blocking = findings.filter((f) => f.severity === 'blocking');
+  const concrete = blocking.filter((f) => !/^Acceptance criterion not met/i.test(f.title));
+  return {
+    verdict, summary,
+    must: concrete.length ? concrete : blocking,
+    other: findings.filter((f) => f.severity !== 'blocking'),
+    notChecked: nc,
+  };
+}
+
+function sendBackText(r: ParsedReview): string {
+  return 'Fix these review findings and keep everything else:\n' + r.must.map((f, i) => `${i + 1}. ${f.title}${f.fix ? `: ${f.fix}` : ''}`).join('\n');
+}
+
+function ReviewSummary({ review }: { review: string }) {
+  const r = parseReview(review);
+  if (!r.verdict) return <pre className="mt-2 max-h-96 overflow-auto whitespace-pre-wrap rounded bg-surface-2 p-2 text-[11px] text-ink">{review}</pre>;
+  const item = (f: ReviewFinding, i: number) => (
+    <li key={i} className="text-xs">
+      <span className="font-medium text-ink">{f.title}</span>
+      {f.fix && <div className="text-muted">Fix: {f.fix}</div>}
+    </li>
+  );
+  return (
+    <div className="mt-2 space-y-2 text-sm">
+      {r.summary && <p className="text-xs text-ink">{r.summary}</p>}
+      {r.must.length > 0 && (
+        <div className="rounded border border-red-200 bg-red-50 p-2">
+          <div className="text-xs font-semibold text-red-900">Must fix ({r.must.length})</div>
+          <ol className="mt-1 list-decimal space-y-1 pl-4 text-red-900">{r.must.map(item)}</ol>
+        </div>
+      )}
+      {r.other.length > 0 && (
+        <div className="rounded border border-amber-200 bg-amber-50 p-2">
+          <div className="text-xs font-semibold text-amber-900">Worth a decision ({r.other.length})</div>
+          <ol className="mt-1 list-decimal space-y-1 pl-4 text-amber-900">{r.other.map(item)}</ol>
+        </div>
+      )}
+      {r.notChecked.length > 0 && (
+        <details className="text-xs text-muted"><summary className="cursor-pointer">The review could not check ({r.notChecked.length})</summary>
+          <ul className="mt-1 list-disc pl-4">{r.notChecked.map((x) => <li key={x}>{x}</li>)}</ul></details>
+      )}
+      <details className="text-xs text-muted"><summary className="cursor-pointer">Full review</summary>
+        <pre className="mt-1 max-h-96 overflow-auto whitespace-pre-wrap rounded bg-surface-2 p-2 text-[11px] text-ink">{review}</pre></details>
     </div>
   );
 }

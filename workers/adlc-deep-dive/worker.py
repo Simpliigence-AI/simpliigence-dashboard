@@ -914,7 +914,8 @@ def push_fix(dive: dict, ticket: dict, patch: Path) -> dict:
     if work.exists():
         shutil.rmtree(work)
     auth = url.replace("https://", f"https://x-access-token:{token}@", 1)
-    cmd = ["git", "clone", "--depth", "1"] + (["--branch", base_branch] if base_branch else []) + [auth, str(work)]
+    # Some history, so a three-way apply can find the older versions of the files the patch was built on.
+    cmd = ["git", "clone", "--depth", "50"] + (["--branch", base_branch] if base_branch else []) + [auth, str(work)]
     done = subprocess.run(cmd, capture_output=True, text=True, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
     if done.returncode != 0:
         raise RuntimeError(f"could not clone the sandbox repo: {done.stderr.replace(token, '***')[-300:]}")
@@ -922,7 +923,15 @@ def push_fix(dive: dict, ticket: dict, patch: Path) -> dict:
     branch = dive.get("fix_branch") or f"adlc/ticket-{ticket.get('ticket_number')}-{dive['id'][:8]}"
     git(work, "checkout", "-q", "-b", branch)
     rel = sfdx_root(work).relative_to(work)
-    git(work, "apply", "--index", *([f"--directory={rel}"] if str(rel) != "." else []), str(patch))
+    skipped = apply_patch(work, patch, "" if str(rel) == "." else str(rel))
+    if skipped:
+        log(f"{dive['id'][:8]}: already in the sandbox repo, left as is: {', '.join(skipped)}")
+    if not git(work, "diff", "--cached", "--name-only"):
+        # Every change is already on the base branch (an earlier attempt of this ticket was merged):
+        # nothing new to push, the fix stands as it is.
+        shutil.rmtree(work, ignore_errors=True)
+        return {"fix_branch": branch, "fix_commit": git_head_sha(owner, repo, base),
+                "fix_pr_url": dive.get("fix_pr_url"), "files": [], "already_there": skipped}
     git(work, "commit", "-q", "-m", f"Ticket #{ticket.get('ticket_number')}: {ticket.get('subject') or 'fix'}\n\n"
         f"Built by the ADLC engine from the reviewed design (deep dive {dive['id'][:8]}).")
     commit = git(work, "rev-parse", "HEAD")
@@ -931,6 +940,14 @@ def push_fix(dive: dict, ticket: dict, patch: Path) -> dict:
     if done.returncode != 0:
         raise RuntimeError(f"could not push the fix branch: {done.stderr.replace(token, '***')[-300:]}")
     pr_url = dive.get("fix_pr_url")
+    if pr_url:
+        # An earlier attempt's pull request that was merged or closed takes no more commits: open a new one.
+        m = re.match(r"https://github\.com/[^/]+/[^/]+/pull/(\d+)", pr_url)
+        try:
+            if m and github("GET", f"/repos/{owner}/{repo}/pulls/{m.group(1)}", token=token).get("state") != "open":
+                pr_url = None
+        except RuntimeError as e:
+            log(f"{dive['id'][:8]}: could not read {pr_url}: {e}")
     if not pr_url:
         pr = github("POST", f"/repos/{owner}/{repo}/pulls", {
             "title": f"Ticket #{ticket.get('ticket_number')}: {ticket.get('subject') or 'fix'}",
@@ -942,7 +959,74 @@ def push_fix(dive: dict, ticket: dict, patch: Path) -> dict:
         pr_url = pr["html_url"]
     files = [f for f in git(work, "diff", "--name-only", "HEAD~1", "HEAD").splitlines() if f.strip()]
     shutil.rmtree(work, ignore_errors=True)
-    return {"fix_branch": branch, "fix_commit": commit, "fix_pr_url": pr_url, "files": files}
+    return {"fix_branch": branch, "fix_commit": commit, "fix_pr_url": pr_url, "files": files,
+            **({"already_there": skipped} if skipped else {})}
+
+
+def git_head_sha(owner: str, repo: str, branch: str) -> str:
+    return github("GET", f"/repos/{owner}/{repo}/commits/{branch}")["sha"]
+
+
+def split_patch(text: str) -> list[tuple[str, str]]:
+    """The patch's per-file parts, as (path, part)."""
+    parts = re.split(r"(?m)^(?=diff --git )", text)
+    out = []
+    for part in parts:
+        m = re.match(r"diff --git a/(.+?) b/(.+)$", part.split("\n", 1)[0])
+        if m:
+            out.append((m.group(2), part))
+    return out
+
+
+def apply_patch(work: Path, patch: Path, directory: str) -> list[str]:
+    """Apply the engine's patch to the base branch. The engine may have built against an older copy of
+    the repo: when an earlier attempt of the same ticket is already merged, a file it adds already exists
+    and a file it changes has moved on. So, file by file: what is already there is left as it is, a file
+    the fix adds that exists already takes the fix's version, and a changed file is merged three ways.
+    Returns the files that were already there. Raises only when a file can't be applied at all."""
+    d = [f"--directory={directory}"] if directory else []
+    whole = subprocess.run(["git", "apply", "--index", *d, str(patch)], cwd=work, capture_output=True, text=True)
+    if whole.returncode == 0:
+        return []
+    skipped, failed = [], []
+    for i, (path, part) in enumerate(split_patch(patch.read_text())):
+        one = work.parent / f"part-{i}.patch"
+        one.write_text(part if part.endswith("\n") else part + "\n")
+        target = work / directory / path if directory else work / path
+        run = lambda *a: subprocess.run(["git", "apply", *a, *d, str(one)], cwd=work, capture_output=True, text=True)
+        if run("--index").returncode == 0:
+            continue
+        if run("--reverse", "--check").returncode == 0:
+            skipped.append(path)
+            continue
+        if re.search(r"(?m)^new file mode", part) and target.exists():
+            # The fix adds a file the base already has (from an earlier attempt): the fix's version wins.
+            git(work, "rm", "-q", "-f", "--", str(target.relative_to(work)))
+            if run("--index").returncode == 0:
+                continue
+            git(work, "checkout", "-q", "HEAD", "--", str(target.relative_to(work)))
+        if run("--index", "--3way").returncode == 0:
+            continue
+        rel_path = str(target.relative_to(work))
+        subprocess.run(["git", "checkout", "-q", "HEAD", "--", rel_path], cwd=work, capture_output=True)
+        subprocess.run(["git", "reset", "-q", "--", rel_path], cwd=work, capture_output=True)
+        # Last resort: the file as the fix built it (the version the engine started from, plus the fix).
+        # This replaces what an earlier attempt of the ticket put in that file.
+        blob = re.search(r"(?m)^index ([0-9a-f]+)\.\.", part)
+        old = subprocess.run(["git", "cat-file", "-p", blob.group(1)], cwd=work, capture_output=True) if blob else None
+        if old is not None and old.returncode == 0:
+            keep = target.read_bytes() if target.exists() else None
+            target.write_bytes(old.stdout)
+            if run().returncode == 0:
+                git(work, "add", "--", rel_path)
+                continue
+            if keep is not None:
+                target.write_bytes(keep)
+        failed.append(path)
+    if failed:
+        raise RuntimeError("the fix does not apply to the sandbox repo's current files: " + ", ".join(failed)
+                           + ". " + whole.stderr.strip()[-400:])
+    return skipped
 
 
 def pr_comment(dive: dict, body: str) -> None:
@@ -2005,9 +2089,14 @@ def build_step(db: Db, dive: dict, ticket: dict, note: str | None = None, realig
     db.update(dive["id"], {"progress": "Pushing the fix branch to the sandbox repo"})
     pushed = push_fix(dive, ticket, Path(m.group(1).strip()))
     files = pushed.pop("files", [])
-    db.event(dive, "pull_request", "system",
-             f"Fix pushed to {pushed['fix_branch']} ({pushed['fix_commit'][:10]}) on the sandbox repo: {pushed['fix_pr_url']}",
-             {**pushed, "files": files})
+    already = pushed.pop("already_there", [])
+    if already:
+        db.event(dive, "build", "system", "Already in the sandbox repo from an earlier attempt, so left as it is: "
+                 + ", ".join(already), {"already_there": already})
+    if files:
+        db.event(dive, "pull_request", "system",
+                 f"Fix pushed to {pushed['fix_branch']} ({pushed['fix_commit'][:10]}) on the sandbox repo: {pushed['fix_pr_url']}",
+                 {**pushed, "files": files})
     drifted = drift_overlap(files, dive.get("drift_files") or [])
     if drifted:
         db.event(dive, "build", "system",

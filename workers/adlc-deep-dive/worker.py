@@ -720,6 +720,8 @@ def apply_gate(db: Db, dive: dict, role: str) -> bool:
     if gate_recorded(db, dive, g):
         # A retry after a later part of this action failed: the engine already has this decision.
         return bool(p.get("approve"))
+    # Support tickets: anyone with access can decide, so whoever took the reviewer seat gets the persona.
+    ensure_persona(customer_of(db.ticket(dive["ticket_id"]).get("account")), who, "ba" if role == "ba" else "architect,qa")
     decision = ["--approve"] if p.get("approve") else ["--reject", "--rationale", p.get("note") or "Rejected"]
     out, _ = adlc("gate", dive["adlc_run_id"], *decision, "--expected-version", g["version"],
                   "--request", g["request"], "--evidence", g["evidence"],
@@ -1943,6 +1945,7 @@ def apply_fix_review(db: Db, dive: dict) -> None:
         sandbox_deploy_step(db, dive, db.ticket(dive["ticket_id"]))
         return
     if dive.get("review_verdict") != "passed" and dive.get("review_number"):
+        ensure_persona(customer_of(db.ticket(dive["ticket_id"]).get("account")), dive["architect_email"], "architect,qa")
         out, _ = adlc("reviewer", "override", dive["adlc_run_id"], "--review", str(dive["review_number"]),
                       "--rationale", p.get("note") or "Accepted by the reviewer",
                       "--customer", customer_of(db.ticket(dive["ticket_id"]).get("account")),

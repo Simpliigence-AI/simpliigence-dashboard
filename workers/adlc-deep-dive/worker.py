@@ -2366,10 +2366,29 @@ def dispatch(db: Db, dive: dict) -> None:
         raise RuntimeError(f"unknown action {action}")
 
 
+def recover_interrupted(db: Db) -> None:
+    """At start-up: a step this worker had taken but never finished was cut off by a restart (a redeploy,
+    an env change). Report it on the ticket with Retry, instead of leaving it looking busy for 20 minutes
+    or, after a crash, stuck with nothing to press. Assumes one worker instance."""
+    rows = db._call("GET", "/rest/v1/ticket_code_dives?select=*&source=eq.code"
+                    "&pending_action=not.is.null&claimed_at=not.is.null") or []
+    for dive in rows:
+        text = (f"The worker restarted while this step was running ({dive.get('progress') or dive['pending_action']}), "
+                "so it did not finish. Press Retry to run it again.")
+        db.event(dive, "error", "system", text, {"action": dive["pending_action"], "payload": dive.get("action_payload")})
+        db.update(dive["id"], {"pending_action": None, "progress": None, "claimed_at": None, "error": text})
+        db.notify(dive["id"])
+        log(f"recovered interrupted step on {dive['id']}: {dive['pending_action']}")
+
+
 def main() -> None:
     db = Db()
     ensure_engine_home()
     log("ADLC deep dive worker ready")
+    try:
+        recover_interrupted(db)
+    except Exception as e:
+        log(f"recovering interrupted steps failed: {e}")
     try:
         backfill_reports(db)
     except Exception as e:

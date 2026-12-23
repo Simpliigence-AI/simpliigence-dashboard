@@ -393,10 +393,11 @@ SUPPORT_GUIDE = (
     "validated in the sandbox org (check-only deploy) before anyone reviews it. When the fix depends on something "
     "the repos do not hold (standard picklist values such as Asset Status are often not in the backup), do not "
     "assume it: raise an information request with the SOQL or the Setup page that shows it. Not everything has "
-    "to be solved in the deployment: field access is usually given on profiles by hand after the deploy, so a new "
-    "field does not need a permission set. List such steps in the design as manual steps after the deploy (for "
-    "example: give read/edit on the new field to the profiles that use the object, and name them), ask which "
-    "profiles when the code does not show it, and do not treat a missing permission set as a blocking problem.")
+    "to be solved in the deployment. Field access for a new field: look in the repo first. If a permission set "
+    "already grants access to this field or to other fields of the same object, extend that permission set in the "
+    "fix. If none does, decide between a permission set and a manual step after the deploy (read/edit given on "
+    "the profiles by hand, naming them), say which and why in the design; the reviewer or developer can choose "
+    "the manual step instead, and then a missing permission set is not a blocking problem.")
 
 
 SUPPORT_DONE = ("Support ticket: no written acceptance criteria. Done means the change the ticket asks for works in "

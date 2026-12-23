@@ -1970,8 +1970,15 @@ def build_step(db: Db, dive: dict, ticket: dict, note: str | None = None, realig
         contexts.append({"role": "architect", "actor": reviewer, "body_md": f"Fix review: {note}", "data": {}})
         write_story(dive, ticket, contexts, db.notes(ticket["id"]), db=db)
         if not sent_back:
-            adlc("run", "send-back", run, "--to", "implementation", "--reason", note,
-                 "--expected-version", run_version(run, customer), "--customer", customer, "--user", reviewer)
+            try:
+                adlc("run", "send-back", run, "--to", "implementation", "--reason", note,
+                     "--expected-version", run_version(run, customer), "--customer", customer, "--user", reviewer)
+            except RuntimeError as e:
+                # The run is already back at implementation (a retry after a send-back that went through,
+                # or a rebuild that failed before its review): build again from there.
+                if "a run at implementation cannot be sent back to implementation" not in str(e):
+                    raise
+                log(f"{dive['id'][:8]}: run already at implementation; building again")
     ensure_persona(customer, WORKER_USER, "developer")
     if note is None and dive.get("fix_branch") and dive.get("fix_pr_url"):
         # A retry after a later part of this action failed: the fix is already built and pushed.

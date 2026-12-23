@@ -377,7 +377,15 @@ SUPPORT_GUIDE = (
     "acceptance criteria and are not user stories: judge whether the request says enough to act on and to check "
     "that it was done, and ask only for what is missing for that. The ticket may ask for work with no code change "
     "(a data load, a configuration or a user change). Before asking a question, look at the client's earlier "
-    "tickets below: when one answers it, use that and name the ticket number, so the reviewer can check it.")
+    "tickets below: when one answers it, use that and name the ticket number, so the reviewer can check it. "
+    "Never ask for acceptance criteria or observable outcomes: done means the change the ticket asks for works "
+    "in Salesforce. Read the client's code before asking anything (the object and field XML, validation rules, "
+    "flows, Apex): what a field, a lookup, a status or a picklist is today is in the code, not a question for "
+    "the reviewer. Ask only what neither the ticket nor the code can answer.")
+
+
+SUPPORT_DONE = ("Support ticket: no written acceptance criteria. Done means the change the ticket asks for works in "
+                "Salesforce as described, checked by the team on sandbox before it goes to production.")
 
 
 def write_story(dive: dict, ticket: dict, contexts: list[dict], notes: list[dict] | None = None,
@@ -409,17 +417,25 @@ def write_story(dive: dict, ticket: dict, contexts: list[dict], notes: list[dict
             history = history_text(db.history(ticket["id"]))
         except Exception as e:
             log(f"{dive['id'][:8]}: could not read the ticket's history: {e}")
+    points = ""
+    if db is not None and is_support(dive):
+        ev = next((e for e in reversed(db.events(dive["id"])) if e["kind"] == "readiness"), None)
+        blocking = (((ev or {}).get("data") or {}).get("report") or {}).get("blocking") or []
+        points = "\n".join(f"- {b.get('issue') or ''} {('(' + b['question'] + ')') if b.get('question') else ''}".strip()
+                           for b in blocking if (b.get("kind") or "").lower().replace(" ", "_") != "acceptance_criteria_gap")
     path = story_path(dive, ticket)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({
         "customer_id": customer_of(ticket.get("account")), "source": "fixture", "external_id": ext,
         "item_type": "Incident", "title": ticket.get("subject") or ext,
         "description": "\n\n".join(p for p in parts if p.strip()),
-        "acceptance_criteria": "", "state": "New", "area_path": "Concierge",
+        "acceptance_criteria": SUPPORT_DONE if is_support(dive) else "", "state": "New", "area_path": "Concierge",
         "fields": {**({"How to read this ticket": SUPPORT_GUIDE.format(account=ticket.get("account") or "the client")}
                       if is_support(dive) else {"Client account": ticket.get("account") or ""}),
                    **({"Ticket history (emails and replies, oldest first)": history} if history else {}),
                    **({"Earlier tickets from the same client": earlier} if earlier else {}),
+                   **({"Points readiness raised (settle each from the code first; ask only what the code "
+                       "cannot answer)": points} if points else {}),
                    **({"Architect / tech lead context": "\n".join(arch)} if arch else {}),
                    # Internal notes: how the team steers the AI. A field (like the reviewer's context)
                    # so the engine's change guard does not count it as a new requirement.
@@ -659,9 +675,11 @@ def readiness_step(db: Db, dive: dict, ticket: dict, run_id: str | None, rerun_n
     db.update(dive["id"], {"adlc_run_id": run_id, "stage": "ba_gate", "pending_action": None,
                            "readiness_verdict": verdict.group(0) if verdict else None,
                            "progress": None, "error": None, "cost_usd": spent(run_id) if run_id else None})
-    if is_support(dive) and verdict and verdict.group(1) == "READY" and gate:
-        # No BA on a support ticket: the ticket text is clear, so the AI accepts the requirement
-        # gate itself and says so. When it is not clear, the gate waits on the reviewer.
+    if is_support(dive) and gate:
+        # No BA and no user story on a support ticket (Vivin, 23 Dec): the AI accepts the requirement
+        # gate itself on the ticket text, whatever readiness says. What readiness found unclear goes
+        # to the investigation as points to settle from the code; only what the code cannot answer
+        # comes back to the reviewer, as an information request.
         dive = {**dive, "adlc_run_id": run_id}
         ensure_persona(customer_of(ticket.get("account")), WORKER_USER, "ba")
         out, _ = adlc("gate", run_id, "--approve", "--rationale", AI_ACCEPT, "--expected-version",
@@ -690,8 +708,9 @@ def is_support(dive: dict) -> bool:
     return dive.get("flow") == "support"
 
 
-AI_ACCEPT = ("Accepted by the AI on the ticket text: readiness found it clear (support ticket, "
-             "no BA). The reviewer can still add context.")
+AI_ACCEPT = ("Accepted by the AI on the ticket text (support ticket: no BA, no user story, no acceptance "
+             "criteria). Anything readiness found unclear is settled from the code in the investigation; only "
+             "what the code cannot answer is asked. The reviewer can still add context.")
 
 
 def open_questions(investigation: str) -> list[str]:

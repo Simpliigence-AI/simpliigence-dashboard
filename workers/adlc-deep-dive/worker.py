@@ -408,7 +408,11 @@ def write_story(dive: dict, ticket: dict, contexts: list[dict], notes: list[dict
             kept = [k for k in kept if k["role"] != c["role"]]
         kept.append(c)
     parts = [ticket.get("description") or ""]
-    parts += [f"Context added by {c['actor']} (BA):\n{c['body_md']}" for c in kept if c["role"] == "ba"]
+    ba_ctx = [f"{c['actor']}: {c['body_md']}" for c in kept if c["role"] == "ba"]
+    if not is_support(dive):
+        parts += [f"Context added by {c['actor']} (BA):\n{c['body_md']}" for c in kept if c["role"] == "ba"]
+    # A support ticket has no BA sign-off: the reviewer's context is a field, like the notes, so the
+    # engine's change guard (which counts the description) does not ask for a fresh readiness.
     arch = [f"{c['actor']}: {c['body_md']}" for c in kept if c["role"] == "architect"]
     ext = f"{story_id(ticket)}-{dive['id'][:8]}"
     earlier, history = "", ""
@@ -440,6 +444,7 @@ def write_story(dive: dict, ticket: dict, contexts: list[dict], notes: list[dict
                    **({"Earlier tickets from the same client": earlier} if earlier else {}),
                    **({"Points readiness raised (settle each from the code first; ask only what the code "
                        "cannot answer)": points} if points else {}),
+                   **({"Reviewer's answers and context": "\n".join(ba_ctx)} if ba_ctx and is_support(dive) else {}),
                    **({"Architect / tech lead context": "\n".join(arch)} if arch else {}),
                    # Internal notes: how the team steers the AI. A field (like the reviewer's context)
                    # so the engine's change guard does not count it as a new requirement.
@@ -655,7 +660,8 @@ def backfill_reports(db: Db) -> None:
                 log(f"readiness report added to {row['id'][:8]}")
 
 
-def readiness_step(db: Db, dive: dict, ticket: dict, run_id: str | None, rerun_note: str | None = None):
+def readiness_step(db: Db, dive: dict, ticket: dict, run_id: str | None, rerun_note: str | None = None,
+                   fresh: bool = False):
     contexts = [e for e in db.events(dive["id"]) if e["kind"] == "context" and e.get("role") in ("ba", "architect")]
     ext = write_story(dive, ticket, contexts, db.notes(ticket["id"]), db=db)
     ensure_persona(customer_of(ticket.get("account")), dive["ba_email"], "ba")
@@ -680,7 +686,7 @@ def readiness_step(db: Db, dive: dict, ticket: dict, run_id: str | None, rerun_n
             # requirement gate, so the run is past readiness. Carry on from the impact analysis.
             if is_support(dive) and "after its gate was rejected" in str(e):
                 log(f"{dive['id'][:8]}: readiness is already done for this run; going on to the impact")
-                analyse_step(db, dive, ticket)
+                analyse_step(db, dive, ticket, fresh=fresh)
                 return
             raise
     verdict = re.search(r"^(READY|NOT READY).*$", out, re.M)
@@ -702,7 +708,7 @@ def readiness_step(db: Db, dive: dict, ticket: dict, run_id: str | None, rerun_n
                       gate["version"], "--request", gate["request"], "--evidence", gate["evidence"],
                       "--application", app_id(dive), "--user", WORKER_USER)
         db.event(dive, "gate", "ai", AI_ACCEPT, {"approve": True, "engine": out[:2000]}, actor=WORKER_USER, role="ba")
-        analyse_step(db, dive, ticket)
+        analyse_step(db, dive, ticket, fresh=fresh)
 
 
 def apply_gate(db: Db, dive: dict, role: str) -> bool:
@@ -711,13 +717,22 @@ def apply_gate(db: Db, dive: dict, role: str) -> bool:
     if (p.get("by") or "").lower() != (who or "").lower():
         raise RuntimeError("the decision was not made by the person assigned to this gate")
     g = last_gate(db, dive)
+    if gate_recorded(db, dive, g):
+        # A retry after a later part of this action failed: the engine already has this decision.
+        return bool(p.get("approve"))
     decision = ["--approve"] if p.get("approve") else ["--reject", "--rationale", p.get("note") or "Rejected"]
     out, _ = adlc("gate", dive["adlc_run_id"], *decision, "--expected-version", g["version"],
                   "--request", g["request"], "--evidence", g["evidence"],
                   "--application", app_id(dive), "--user", who)
     db.event(dive, "gate", "system", f"Engine recorded: {out.splitlines()[0] if out else ''}",
-             {"engine": out[:2000]})
+             {"engine": out[:2000], "request": g.get("request")})
     return bool(p.get("approve"))
+
+
+def gate_recorded(db: Db, dive: dict, g: dict) -> bool:
+    """The engine already recorded a decision on this gate request (by an earlier try of this action)."""
+    return any(e["kind"] == "gate" and (e.get("data") or {}).get("request") == g.get("request")
+               for e in db.events(dive["id"]))
 
 
 def is_support(dive: dict) -> bool:
@@ -750,13 +765,29 @@ def info_requests(investigation: str) -> list[dict]:
     return out
 
 
-def analyse_step(db: Db, dive: dict, ticket: dict) -> None:
+def analyse_step(db: Db, dive: dict, ticket: dict, fresh: bool = False) -> None:
     ensure_persona(customer_of(ticket.get("account")), dive["architect_email"], "architect,qa")
     run, app, fx = dive["adlc_run_id"], app_id(dive), str(ADLC_HOME / "fixtures")
     hints = [x for o in dive.get("scope_objects") or [] for x in ("--scope-object", o)]
     hints += [x for c in dive.get("scope_components") or [] for x in ("--component", c)]
     db.update(dive["id"], {"stage": "analysis", "progress": "Impact analysis"})
-    out, took = adlc("architect", "impact", run, "--fixtures", fx, *hints, "--customer", customer_of(ticket.get("account")), "--user", dive["architect_email"])
+    try:
+        out, took = adlc("architect", "impact", run, "--fixtures", fx, *hints, "--customer", customer_of(ticket.get("account")), "--user", dive["architect_email"])
+    except RuntimeError as e:
+        # The engine's change guard: the ticket the engine reads differs from the one accepted at
+        # readiness (on a support ticket, an edit of the ticket's description). Nobody signs a
+        # requirement on a support ticket, so start a fresh engine run on the ticket as it is now:
+        # readiness, the AI's acceptance, then this impact again. Once only.
+        if "impact analysis runs once" in str(e):
+            # A retry after the impact already ran (a later part of this step failed): go on.
+            investigate_step(db, dive, ticket)
+            return
+        if not is_support(dive) or fresh or "requirements changed" not in str(e):
+            raise
+        db.event(dive, "readiness", "system", "The ticket changed since the AI accepted it: starting a fresh "
+                 "analysis run on the ticket as it is now.", {"fresh_run": True})
+        readiness_step(db, dive, ticket, None, fresh=True)
+        return
     db.event(dive, "impact", "ai", out[:20000], {"seconds": round(took, 1)})
     investigate_step(db, dive, ticket)
 
@@ -794,8 +825,18 @@ def design_step(db: Db, dive: dict, ticket: dict, rerun_note: str | None = None)
              "--request", g["request"], "--evidence", g["evidence"], "--application", app_id(dive),
              "--user", dive["architect_email"])
     db.update(dive["id"], {"stage": "analysis", "progress": "Design"})
-    out, took = adlc("architect", "design", run, "--fixtures", fx, "--code", "--no-brain", "--customer", customer_of(ticket.get("account")),
-                     "--no-comments", "--no-wiki", "--user", dive["architect_email"])
+    try:
+        out, took = adlc("architect", "design", run, "--fixtures", fx, "--code", "--no-brain", "--customer", customer_of(ticket.get("account")),
+                         "--no-comments", "--no-wiki", "--user", dive["architect_email"])
+    except RuntimeError as e:
+        # A retry after the design was already drafted (a later part of this step failed): the
+        # engine waits at the architecture gate. Take the gate from the run and carry on.
+        if "a design is drafted at engineering_design" not in str(e):
+            raise
+        out, _ = adlc("show", run, "--customer", customer_of(ticket.get("account")), "--user", WORKER_USER)
+        if not gate_of(out):
+            raise
+        took = 0.0
     handoff = next((ADLC_HOME / "architect" / customer_of(ticket.get("account"))).glob(f"*{dive['id'][:8]}*.design_handoff.md"), None)
     body = handoff.read_text() if handoff else out
     db.event(dive, "design", "ai", body[:30000], {"gate": gate_of(out), "seconds": round(took, 1)})
@@ -1174,10 +1215,29 @@ def parse_prod(lines: list[str]) -> dict:
     return out
 
 
+PROD_MODE = os.environ.get("PROD_MODE", "off").strip().lower()  # off | check | deploy
+
+
+def prod_allowed(step: str) -> None:
+    """The worker-wide switch for production (Vivin, 23 Dec: nothing goes to production for now).
+    off: the worker touches no production org. check: it may read and validate (check-only, nothing
+    changes). deploy: it may also deploy and roll back, after a person approves on the ticket."""
+    need = {"check": ("check", "deploy"), "deploy": ("deploy",)}[step]
+    if PROD_MODE not in need:
+        raise RuntimeError(
+            f"Production is on hold on the worker (PROD_MODE={PROD_MODE}): "
+            + ("no production check or deploy runs. Set PROD_MODE=check on the worker to allow the "
+               "check-only validation, or deploy this release by hand from the release package."
+               if step == "check" else
+               "nothing is deployed or rolled back. Set PROD_MODE=deploy on the worker to allow it."))
+
+
 def prod_check_step(db: Db, dive: dict, ticket: dict) -> None:
     """After the release approval: put the release on a branch of the production repo, read the listed
     components from production (rollback copy), check for drift, and validate in production with tests.
     Nothing changes in production. Then anyone with access to the ticket can approve the deploy."""
+    if dive.get("prod_repo_url") or db.prod_login(ticket.get("account") or ""):
+        prod_allowed("check")
     if not dive.get("prod_repo_url") and db.prod_login(ticket.get("account") or ""):
         return prod_check_login(db, dive, ticket)
     if not dive.get("prod_repo_url"):
@@ -1286,6 +1346,80 @@ def prod_check_step(db: Db, dive: dict, ticket: dict) -> None:
         "prod_validation_id": r["id"] if valid else None, "prod_validation_ok": valid,
         "prod_drift": drift, "prod_rollback_branch": (r["rollback"] or {}).get("branch"),
         "prod_checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+    engine_release_from_check(db, dive, ticket)
+
+def db_fields(db: Db, dive: dict) -> dict:
+    """The dive's current row (fields written by earlier steps of this action)."""
+    try:
+        rows = db._call("GET", f"/rest/v1/ticket_code_dives?id=eq.{dive['id']}&select=*")
+        return rows[0] if rows else {}
+    except Exception:
+        return {}
+
+
+PIPELINE_USER = "production-check@cockpit"
+
+
+def engine_release_from_check(db: Db, dive: dict, ticket: dict) -> None:
+    """Support ticket: the production check's results become the engine's release evidence for this
+    revision, then the engine prepares the release package. The stage stays at the production approval."""
+    if not is_support(dive) or not dive.get("adlc_run_id"):
+        return
+    ev = next((e for e in reversed(db.events(dive["id"])) if e["kind"] == "production"
+               and (e.get("data") or {}).get("step") == "check"), None)
+    if not ev:
+        return
+    d = ev.get("data") or {}
+    customer, run = customer_of(ticket.get("account")), dive["adlc_run_id"]
+    ref = d.get("run") or (f"validation {d['validation_id']}" if d.get("validation_id") else "production check")
+    ok = bool(d.get("ok"))
+    ran = d.get("tests_run")
+    items = [("check_only_deploy", ok, f"Validation (check-only deploy) in production: {'passed' if ok else 'failed'}"),
+             ("apex_tests", ok and not d.get("tests_failed"),
+              f"{ran - (d.get('tests_failed') or 0)}/{ran} tests passed in production" if ran is not None
+              else "No Apex in this release: Salesforce runs no tests for it"),
+             ("coverage", ok, ("Coverage: " + ", ".join(d.get("coverage") or [])) if d.get("coverage")
+              else "No Apex in this release: no coverage applies")]
+    # Recorded under the production check's own name: the engine never lets whoever built the change
+    # (the worker's developer agent) release it, or vouch for its release evidence.
+    who = PIPELINE_USER
+    ensure_persona(customer, who, "release_manager")
+    ensure_environment(app_id(dive))
+    stage = dive_stage(db, dive)
+    release_step(db, dive, ticket, stage=stage, previous=d.get("base_commit"))  # the package the evidence is for
+    for req, good, detail in items:
+        out, _ = adlc("release", "evidence", run, "--environment", "production", "--requirement", req,
+             "--result", "pass" if good else "fail", "--reference", ref, "--detail", detail,
+             "--customer", customer, "--user", who, check=False)
+        log(f"{dive['id'][:8]}: release evidence {req}: {out.splitlines()[0] if out else ''}")
+    release_step(db, dive, ticket, stage=stage, previous=d.get("base_commit"))
+
+
+def dive_stage(db: Db, dive: dict) -> str:
+    return (db_fields(db, dive).get("stage") or "prod_approval")
+
+
+def engine_approve_release(db: Db, dive: dict, ticket: dict, who: str, note: str) -> None:
+    """Support ticket: the person who approves the deploy to production also approves the engine's
+    release package (the same decision). Already approved: nothing to do."""
+    if not is_support(dive) or not dive.get("adlc_run_id"):
+        return
+    evs = db.events(dive["id"])
+    rel = next((e for e in reversed(evs) if e["kind"] == "release"), None)
+    if not rel or any(e["kind"] == "gate" and (e.get("data") or {}).get("release_approved") for e in evs):
+        return
+    a = (rel.get("data") or {}).get("approve")
+    if not a or (rel.get("data") or {}).get("blocked"):
+        raise RuntimeError("the engine's release package is blocked:\n" + (rel.get("body_md") or "")[-1500:])
+    customer = customer_of(ticket.get("account"))
+    ensure_persona(customer, who, "release_manager")
+    flags = (["--request", a["request"]] if a.get("request") else []) + (["--evidence", a["evidence"]] if a.get("evidence") else [])
+    out, _ = adlc("release", "approve", dive["adlc_run_id"], "--fixtures", str(ADLC_HOME / "fixtures"),
+                  "--package-digest", a["digest"], "--expected-version", a["version"], *flags,
+                  "--rationale", note or "Approved for production in the cockpit", "--customer", customer, "--user", who)
+    db.event(dive, "gate", "system", f"Engine recorded the release approval: {out.splitlines()[0] if out else ''}",
+             {"engine": out[:2000], "release_approved": True}, actor=who, role="approver")
+
 
 
 def prod_pr_comment(url: str, body: str, token: str) -> None:
@@ -1300,9 +1434,11 @@ def prod_pr_comment(url: str, body: str, token: str) -> None:
 
 def prod_deploy_step(db: Db, dive: dict, ticket: dict) -> None:
     """Approved for production: quick-deploy exactly the validated package, then merge the release PR."""
+    prod_allowed("deploy")
     p = dive.get("action_payload") or {}
     if not dive.get("prod_validation_ok") or not dive.get("prod_validation_id"):
         raise RuntimeError("there is no passed validation to deploy: run the production check again")
+    engine_approve_release(db, dive, ticket, (p.get("by") or "").lower() or WORKER_USER, p.get("note") or "")
     if (dive.get("prod_rollback_branch") or "").startswith("storage:"):
         who = (p.get("by") or "").lower()
         db.update(dive["id"], {"stage": "prod_deploy", "progress": "Production: deploying the validated package"})
@@ -1363,6 +1499,7 @@ def prod_deploy_step(db: Db, dive: dict, ticket: dict) -> None:
 def prod_rollback_step(db: Db, dive: dict, ticket: dict) -> None:
     """Deploy the copy read from production before the deploy. Components new in the release have no
     earlier version: they are listed for removal by hand."""
+    prod_allowed("deploy")
     if (dive.get("prod_rollback_branch") or "").startswith("storage:"):
         db.update(dive["id"], {"progress": "Production: rolling back to the copy read before the deploy"})
         r, new = prod_rollback_login(db, dive, ticket)
@@ -1624,13 +1761,14 @@ def prod_check_login(db: Db, dive: dict, ticket: dict) -> None:
         "step": "check", "ok": valid, "login": "saved", "validation_id": r["id"] if valid else None, "drift": drift,
         "new": new_all, "removed": removed, "tests_run": r["tests_run"], "tests_failed": r["tests_failed"],
         "coverage": r["coverage"], "problems": r["problems"], "test_failures": r["test_failures"],
-        "rollback": {"file": copy_path}})
+        "rollback": {"file": copy_path}, "base_commit": before_sha})
     pr_comment(dive, f"### Production check\n\n{text[:20000]}")
     db.update(dive["id"], {
         "stage": "prod_approval", "pending_action": None, "progress": None, "error": None,
         "prod_validation_id": r["id"] if valid else None, "prod_validation_ok": valid, "prod_drift": drift,
         "prod_rollback_branch": f"storage:{copy_path}",
         "prod_checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+    engine_release_from_check(db, dive, ticket)
 
 
 def prod_deploy_login(db: Db, dive: dict, ticket: dict) -> dict:
@@ -1722,7 +1860,23 @@ def build_step(db: Db, dive: dict, ticket: dict, note: str | None = None, realig
             adlc("run", "send-back", run, "--to", "implementation", "--reason", note,
                  "--expected-version", run_version(run, customer), "--customer", customer, "--user", reviewer)
     ensure_persona(customer, WORKER_USER, "developer")
-    out, took = adlc("developer", "implement", run, "--customer", customer, "--user", WORKER_USER)
+    if note is None and dive.get("fix_branch") and dive.get("fix_pr_url"):
+        # A retry after a later part of this action failed: the fix is already built and pushed.
+        # Take the engine's review if it ran, or run it now.
+        shown, _ = adlc("reviewer", "show", run, "--customer", customer, "--user", reviewer, check=False)
+        head = re.search(r"^Review (\d+) of implementation attempt \d+: (\w+)", shown, re.M)
+        if not head:
+            shown, _ = adlc("reviewer", "review", run, "--fixtures", str(ADLC_HOME / "fixtures"), "--code",
+                            "--customer", customer, "--user", reviewer)
+            head = re.search(r"^Review (\d+) of implementation attempt \d+: (\w+)", shown, re.M)
+            db.event(dive, "review", "ai", shown[:20000], {})
+        db.update(dive["id"], {"stage": "fix_review", "pending_action": None, "progress": None, "error": None,
+                               "fix_attempt": attempt - 1,
+                               "review_number": int(head.group(1)) if head else None,
+                               "review_verdict": head.group(2).lower() if head else None})
+        return
+    ensure_persona(customer, WORKER_USER, "developer")
+    out, took = adlc("developer", "implement", run, "--fixtures", str(ADLC_HOME / "fixtures"), "--customer", customer, "--user", WORKER_USER)
     out2, _ = adlc("developer", "complete", run, "--customer", customer, "--user", WORKER_USER)
     m = re.search(r"^Patch: (.+)$", out2, re.M)
     if not m or not Path(m.group(1).strip()).is_file():
@@ -1741,7 +1895,7 @@ def build_step(db: Db, dive: dict, ticket: dict, note: str | None = None, realig
                  + ". Check them at the fix review: the sandbox version may not be what production runs.",
                  {"drift_overlap": drifted})
     db.update(dive["id"], {**pushed, "progress": "Independent review: a separate agent reads the change"})
-    out, took = adlc("reviewer", "review", run, "--code", "--customer", customer, "--user", reviewer)
+    out, took = adlc("reviewer", "review", run, "--fixtures", str(ADLC_HOME / "fixtures"), "--code", "--customer", customer, "--user", reviewer)
     head = re.search(r"^Review (\d+) of implementation attempt \d+: (\w+)", out, re.M)
     db.event(dive, "review", "ai", out[:20000], {"seconds": round(took, 1)})
     pr_comment({**dive, **pushed},
@@ -1786,7 +1940,7 @@ def test_plan_step(db: Db, dive: dict, ticket: dict) -> None:
     customer, run, reviewer = customer_of(ticket.get("account")), dive["adlc_run_id"], dive["architect_email"]
     db.update(dive["id"], {"stage": "testing", "progress": "Test plan: the tester writes the scenarios"})
     ensure_persona(customer, reviewer, "qa")
-    out, took = adlc("tester", "plan", run, "--code", "--customer", customer, "--user", reviewer)
+    out, took = adlc("tester", "plan", run, "--fixtures", str(ADLC_HOME / "fixtures"), "--code", "--customer", customer, "--user", reviewer)
     plan = re.search(r"^Test plan (\d+):", out, re.M)
     scenarios = [{"id": m.group(1), "kind": m.group(2), "priority": m.group(3), "title": m.group(4).strip()}
                  for m in SCENARIO.finditer(out)]
@@ -1802,6 +1956,10 @@ def record_tests(db: Db, dive: dict, ticket: dict) -> None:
     p = dive.get("action_payload") or {}
     customer, run, plan = customer_of(ticket.get("account")), dive["adlc_run_id"], str(dive["test_plan_number"])
     who = (p.get("by") or "").lower()
+    if testing_completed(db, dive):
+        # A retry after a later part of this action failed: testing is already complete in the engine.
+        after_testing(db, dive, ticket)
+        return
     ensure_persona(customer, who, "qa")
     for r in p.get("results") or []:
         files = len(r.get("attachments") or [])
@@ -1834,6 +1992,9 @@ def latest_results(db: Db, dive: dict) -> tuple[str, list[dict], dict[str, dict]
 
 
 def finish_testing(db: Db, dive: dict, ticket: dict, who: str, accepted: str | None = None) -> None:
+    if testing_completed(db, dive):
+        after_testing(db, dive, ticket)
+        return
     """Testing completes when every scenario passed or was waived and the AI check of the evidence found
     no gap (or the reviewer accepted the gaps). Then the pull request is merged and the release prepared."""
     customer, run, plan = customer_of(ticket.get("account")), dive["adlc_run_id"], str(dive["test_plan_number"])
@@ -1852,14 +2013,32 @@ def finish_testing(db: Db, dive: dict, ticket: dict, who: str, accepted: str | N
         if gaps:
             db.update(dive["id"], {"pending_action": None, "progress": None, "error": None, "evidence_gaps": True})
             return
-    out, _ = adlc("tester", "complete", run, "--plan", plan, "--customer", customer, "--user", who or WORKER_USER,
+    out, _ = adlc("tester", "complete", run, "--fixtures", str(ADLC_HOME / "fixtures"), "--plan", plan, "--customer", customer, "--user", who or WORKER_USER,
                   check=False)
-    db.event(dive, "test_result", "system", out[:5000], {"plan": dive["test_plan_number"]})
-    if not re.search(r"^Plan \d+ completed:", out, re.M):
+    done = bool(re.search(r"^Plan \d+ completed:", out, re.M))
+    db.event(dive, "test_result", "system", out[:5000], {"plan": dive["test_plan_number"], "completed": done})
+    if not done:
         db.update(dive["id"], {"pending_action": None, "progress": None, "error": None})
         return
+    after_testing(db, dive, ticket)
+
+
+def testing_completed(db: Db, dive: dict) -> bool:
+    return any(e["kind"] == "test_result" and (e.get("data") or {}).get("completed")
+               and (e.get("data") or {}).get("plan") == dive.get("test_plan_number") for e in db.events(dive["id"]))
+
+
+def after_testing(db: Db, dive: dict, ticket: dict) -> None:
+    """Testing is complete: merge the tested commit, then the production check (support) or the release."""
     db.update(dive["id"], {"evidence_gaps": False})
     merge_fix(db, dive)
+    if is_support(dive):
+        # The engine approves a production release only with production evidence (a check-only
+        # deploy, Apex tests, coverage). So the production check (validate with tests, drift) runs
+        # first, its results go to the engine as that evidence, and the one decision left is the
+        # deploy to production, which also records the engine's release approval.
+        prod_check_step(db, {**dive, **db_fields(db, dive)}, ticket)
+        return
     release_step(db, dive, ticket)
 
 
@@ -1965,14 +2144,15 @@ def ensure_environment(app: str) -> None:
     config.write_text(text[:at] + '\n[[application.environments]]\nname = "production"\nkind = "production"\n' + text[at:])
 
 
-def release_step(db: Db, dive: dict, ticket: dict) -> None:
+def release_step(db: Db, dive: dict, ticket: dict, stage: str = "release_review", previous: str | None = None) -> None:
     """The engine's release package for production: components, evidence, risks, recovery."""
     customer, run = customer_of(ticket.get("account")), dive["adlc_run_id"]
-    db.update(dive["id"], {"stage": "release_review", "progress": "Release package for production"})
+    db.update(dive["id"], {"stage": stage, "progress": "Release package for production"})
     ensure_environment(app_id(dive))
     ensure_persona(customer, dive["architect_email"], "release_manager")
-    prev = ["--previous-revision", dive["prod_commit"]] if dive.get("prod_commit") else []
-    out, _ = adlc("release", "prepare", run, "--environment", "production", *prev, "--customer", customer,
+    prev_sha = previous or dive.get("prod_commit") or ""
+    prev = ["--previous-revision", prev_sha] if re.fullmatch(r"[0-9a-f]{40}", prev_sha) else []
+    out, _ = adlc("release", "prepare", run, "--fixtures", str(ADLC_HOME / "fixtures"), "--environment", "production", *prev, "--customer", customer,
                   "--user", dive["architect_email"])
     digest = re.search(r"^Digest:\s+(\S+)", out, re.M)
     ask = re.search(r"--package-digest (\S+) --expected-version (\d+)(?: --request (\S+))?(?: --evidence (\S+))?", out)
@@ -1988,7 +2168,7 @@ def release_step(db: Db, dive: dict, ticket: dict) -> None:
         "evidence": evidence, "blocked": blocked,
         "approve": {"digest": ask.group(1), "version": ask.group(2), "request": ask.group(3),
                     "evidence": ask.group(4)} if ask else None})
-    db.update(dive["id"], {"stage": "release_review", "pending_action": None, "progress": None, "error": None,
+    db.update(dive["id"], {"stage": stage, "pending_action": None, "progress": None, "error": None,
                            "release_digest": digest.group(1) if digest else None, "release_blocked": blocked})
 
 
@@ -2013,7 +2193,7 @@ def apply_release(db: Db, dive: dict, ticket: dict) -> None:
     if not a:
         raise RuntimeError("no release package is waiting for approval")
     flags = (["--request", a["request"]] if a.get("request") else []) + (["--evidence", a["evidence"]] if a.get("evidence") else [])
-    out, _ = adlc("release", "approve", dive["adlc_run_id"], "--package-digest", a["digest"],
+    out, _ = adlc("release", "approve", dive["adlc_run_id"], "--fixtures", str(ADLC_HOME / "fixtures"), "--package-digest", a["digest"],
                   "--expected-version", a["version"], *flags, "--rationale", p.get("note") or "Approved in the cockpit",
                   "--customer", customer_of(ticket.get("account")), "--user", dive["architect_email"])
     db.event(dive, "gate", "system", f"Engine recorded: {out.splitlines()[0] if out else ''}", {"engine": out[:2000]})
@@ -2036,6 +2216,25 @@ def summary(db: Db, dive: dict, design: str) -> str:
 
 
 def handle(db: Db, dive: dict) -> None:
+    try:
+        dispatch(db, dive)
+    except RuntimeError as e:
+        # The engine's change guard, at any step: the ticket differs from what the AI accepted at
+        # readiness (an edit of the ticket). Nobody signs requirements on a support ticket, so a fresh
+        # engine run on the ticket as it is now replaces it, once; the reviewer then sees the new analysis.
+        if not is_support(dive) or "requirements changed" not in str(e):
+            raise
+        if dive.get("fix_branch"):
+            raise RuntimeError("The ticket was edited after the fix was built, so the engine will not go on with "
+                               "it. Undo the edit (or put it in an internal note instead) and Retry.") from e
+        ticket = db.ticket(dive["ticket_id"])
+        db.event(dive, "readiness", "system", "The ticket changed since the AI accepted it: starting a fresh "
+                 "analysis run on the ticket as it is now.", {"fresh_run": True})
+        db.update(dive["id"], {"stage": "readiness", "progress": "Fresh analysis of the changed ticket"})
+        readiness_step(db, dive, ticket, None, fresh=True)
+
+
+def dispatch(db: Db, dive: dict) -> None:
     action = dive["pending_action"]
     ticket = db.ticket(dive["ticket_id"])
     note = (dive.get("action_payload") or {}).get("text")

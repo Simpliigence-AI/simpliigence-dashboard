@@ -18,6 +18,7 @@ Background worker, Docker, this folder. A disk at `/data` keeps the engine's sta
 | `ADLC_ENGINE_REF` | engine branch or tag, default `main` |
 | `SANDBOX_PUSH_TOKEN` | sandbox repos only: read them for analysis, push the fix branch and open its pull request, run the sandbox deploy Action (Contents, Pull requests, Actions, Workflows: read and write) |
 | `PROD_REPO_TOKEN` | production repos only: read them for analysis, the release branch and pull request, run the production Action (Contents, Pull requests, Actions, Workflows: read and write) |
+| `PROD_MODE` | `off` (default): the worker touches no production org. `check`: it may read the released components and run the check-only validation in production (nothing changes). `deploy`: it may also deploy and roll back, after a person approves on the ticket |
 | `CODE_REPO_TOKEN` | optional. Not needed for support tickets. Fallback reader if one of the two above is missing, and the reader for the older incident/project repos |
 
 ## Rules the worker keeps

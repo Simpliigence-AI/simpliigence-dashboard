@@ -3,7 +3,7 @@
  * only allowlisted tags, classes, links and percentage offsets are carried over, so nothing stored
  * can run. "#account-section" links open that section in the page.
  */
-import { createElement, useMemo, type ReactNode } from 'react';
+import { createElement, useMemo, type MouseEvent, type ReactNode } from 'react';
 
 const TAGS = new Set(['a', 'b', 'br', 'dd', 'details', 'div', 'dl', 'dt', 'em', 'h4', 'i', 'li', 'ol', 'p', 'small', 'span', 'strong',
   'summary', 'table', 'tbody', 'td', 'tfoot', 'th', 'thead', 'time', 'tr', 'ul']);
@@ -26,11 +26,20 @@ function render(node: Node, key: number, onJump: (id: string) => void): ReactNod
   if (el.dataset.l) props['data-l'] = el.dataset.l;
   if (el.getAttribute('aria-hidden') === 'true') props['aria-hidden'] = true;
   if (cls.includes('scroll')) Object.assign(props, { tabIndex: 0, role: 'region', 'aria-label': el.getAttribute('aria-label') ?? 'Table' });
+  if (el instanceof HTMLTableCellElement) {
+    if (el.colSpan > 1) props.colSpan = el.colSpan;
+    if (el.rowSpan > 1) props.rowSpan = el.rowSpan;
+  }
+  if (tag === 'details' && el.hasAttribute('open')) props.open = true;
   if (tag === 'th') props.scope = el.getAttribute('scope') === 'row' ? 'row' : 'col';
   if (tag === 'a') {
     const href = el.getAttribute('href') ?? '';
     if (/^#[a-z0-9]+-[a-z0-9]+$/.test(href)) {
-      Object.assign(props, { href, onClick: (e: { preventDefault: () => void }) => { e.preventDefault(); onJump(href.slice(1)); } });
+      const [account, section] = href.slice(1).split('-');
+      Object.assign(props, {
+        href: `?account=${account}&section=${section}`,
+        onClick: (e: MouseEvent) => { if (e.metaKey || e.ctrlKey || e.shiftKey) return; e.preventDefault(); onJump(href.slice(1)); },
+      });
     } else if (/^https:\/\//i.test(href)) Object.assign(props, { href, target: '_blank', rel: 'noopener noreferrer' });
     else if (/^mailto:/i.test(href)) props.href = href;
   }

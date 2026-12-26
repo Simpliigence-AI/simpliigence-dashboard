@@ -8,6 +8,8 @@ import { Loader2 } from 'lucide-react';
 import { PageHeader } from '../components/shared/PageHeader';
 import { Button } from '../components/ui';
 import { AccountRichText } from '../components/delivery/AccountRichText';
+import { useCanRevealFinancials, useShowFinancials } from '../hooks/usePageAccess';
+import { useFinancialsRevealStore } from '../store/useFinancialsRevealStore';
 import { loadAccountPages, type AccountPage, type AccountTone } from '../lib/accountPages';
 import './account-management.css';
 
@@ -15,7 +17,26 @@ const DOT: Record<AccountTone, string> = { ok: 'bg-emerald-500', warn: 'bg-amber
 const PILL: Record<AccountTone, string> = { ok: 'done', warn: 'prog', bad: 'late', todo: 'todo' };
 const fmtDay = (iso: string) => new Date(`${iso}T12:00:00`).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' });
 
+/** Pricing runs through every section, so the whole page follows the "Financials hidden" toggle. */
 export default function AccountManagementPage() {
+  const show = useShowFinancials();
+  const canReveal = useCanRevealFinancials();
+  const reveal = useFinancialsRevealStore((s) => s.reveal);
+  if (show) return <Accounts />;
+  return (
+    <div>
+      <PageHeader title="Account Management" />
+      <p className="text-[0.9375rem] text-ink mb-4 max-w-2xl">
+        {canReveal
+          ? 'These pages contain client pricing, so they stay hidden while financials are hidden.'
+          : 'These pages contain client pricing. You need financials access to open them.'}
+      </p>
+      {canReveal && <Button onClick={reveal}>Show financials</Button>}
+    </div>
+  );
+}
+
+function Accounts() {
   const [params, setParams] = useSearchParams();
   const [pages, setPages] = useState<AccountPage[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -91,8 +112,8 @@ export default function AccountManagementPage() {
 
             <nav aria-label={`${account.tab_label} sections`} className="flex flex-wrap gap-x-5 gap-y-1.5 mt-4 py-3 border-y border-line text-sm">
               {account.sections.map((s) => (
-                <a key={s.key} href={`#${account.key}-${s.key}`} className="text-brand-dark hover:underline acct-link"
-                  onClick={(e) => { e.preventDefault(); open(account.key, s.key); }}>{s.title}</a>
+                <a key={s.key} href={`?account=${account.key}&section=${s.key}`} className="text-brand-dark hover:underline acct-link"
+                  onClick={(e) => { if (e.metaKey || e.ctrlKey || e.shiftKey) return; e.preventDefault(); open(account.key, s.key); }}>{s.title}</a>
               ))}
             </nav>
 

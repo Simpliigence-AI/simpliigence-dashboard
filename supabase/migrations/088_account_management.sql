@@ -9,7 +9,9 @@ returns boolean language sql stable security definer set search_path = public, p
                   where lower(au.email) = public.current_user_email_lc()
                     and au.role = 'admin'
                     and coalesce(au.active, true)
-                    and coalesce(au.can_view_financials, false));
+                    -- owners always count as financials viewers, as in OwnerOnly.tsx
+                    and (coalesce(au.can_view_financials, false)
+                         or lower(au.email) in ('raghu.seetharam@simpliigence.com', 'raghu@simpliigence.com')));
 $$;
 revoke all on function public.can_manage_accounts() from public, anon;
 grant execute on function public.can_manage_accounts() to authenticated, service_role;

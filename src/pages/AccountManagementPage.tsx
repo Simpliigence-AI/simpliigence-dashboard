@@ -4,9 +4,12 @@
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { Loader2 } from 'lucide-react';
+import { Loader2, Users } from 'lucide-react';
 import { PageHeader } from '../components/shared/PageHeader';
-import { Button } from '../components/ui';
+import { Button, Drawer } from '../components/ui';
+import { useIsOwner } from '../components/OwnerOnly';
+import { AccountAccessPanel } from '../components/delivery/AccountAccessPanel';
+import { useAccountsAccess } from '../hooks/useAccountsAccess';
 import { AccountRichText } from '../components/delivery/AccountRichText';
 import { useCanRevealFinancials, useShowFinancials } from '../hooks/usePageAccess';
 import { useFinancialsRevealStore } from '../store/useFinancialsRevealStore';
@@ -17,21 +20,43 @@ const DOT: Record<AccountTone, string> = { ok: 'bg-emerald-500', warn: 'bg-amber
 const PILL: Record<AccountTone, string> = { ok: 'done', warn: 'prog', bad: 'late', todo: 'todo' };
 const fmtDay = (iso: string) => new Date(`${iso}T12:00:00`).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' });
 
-/** Pricing runs through every section, so the whole page follows the "Financials hidden" toggle. */
+/**
+ * Open to the people on the access list only (migration 089). Pricing runs through every section,
+ * so nothing shows until the viewer asks for it: with the "Financials hidden" toggle, or on this
+ * page alone for people on the list who have no financials access elsewhere.
+ */
 export default function AccountManagementPage() {
-  const show = useShowFinancials();
+  const access = useAccountsAccess();
+  const isOwner = useIsOwner();
+  const financialsShown = useShowFinancials();
   const canReveal = useCanRevealFinancials();
   const reveal = useFinancialsRevealStore((s) => s.reveal);
-  if (show) return <Accounts />;
+  const [shownHere, setShownHere] = useState(false);
+  const [managing, setManaging] = useState(false);
+
   return (
     <div>
-      <PageHeader title="Account Management" />
-      <p className="text-[0.9375rem] text-ink mb-4 max-w-2xl">
-        {canReveal
-          ? 'These pages contain client pricing, so they stay hidden while financials are hidden.'
-          : 'These pages contain client pricing. You need financials access to open them.'}
-      </p>
-      {canReveal && <Button onClick={reveal}>Show financials</Button>}
+      <PageHeader title="Account Management"
+        action={isOwner && <Button variant="secondary" onClick={() => setManaging(true)}><Users size={16} /> Manage access</Button>} />
+      {access.loading ? (
+        <div className="flex items-center gap-2 py-16 text-sm text-muted"><Loader2 size={16} className="animate-spin" /> Checking access…</div>
+      ) : !access.allowed ? (
+        <p className="text-[0.9375rem] text-ink max-w-2xl">You do not have access to this page. Raghu manages who can see it.</p>
+      ) : financialsShown || (shownHere && !canReveal) ? (
+        <Accounts />
+      ) : (
+        <>
+          <p className="text-[0.9375rem] text-ink mb-4 max-w-2xl">
+            {canReveal
+              ? 'These pages contain client pricing, so they stay hidden while financials are hidden.'
+              : 'These pages contain client pricing. Check who can see your screen before you open them.'}
+          </p>
+          <Button onClick={canReveal ? reveal : () => setShownHere(true)}>{canReveal ? 'Show financials' : 'Show accounts'}</Button>
+        </>
+      )}
+      <Drawer open={managing} onClose={() => setManaging(false)} title="Who can see Account Management">
+        <AccountAccessPanel />
+      </Drawer>
     </div>
   );
 }
@@ -77,7 +102,6 @@ function Accounts() {
 
   return (
     <div>
-      <PageHeader title="Account Management" />
       {error ? (
         <div className="text-sm text-ink" role="alert">
           <p className="mb-3">The accounts could not be loaded: {error}</p>
@@ -86,7 +110,7 @@ function Accounts() {
       ) : !pages ? (
         <div className="flex items-center gap-2 py-16 text-sm text-muted"><Loader2 size={16} className="animate-spin" /> Loading accounts…</div>
       ) : !account ? (
-        <p className="text-sm text-muted">No accounts to show. This page needs admin access with financials turned on.</p>
+        <p className="text-sm text-muted">No accounts to show yet.</p>
       ) : (
         <>
           <div ref={tabs} role="tablist" aria-label="Accounts" onKeyDown={onKey} className="flex flex-wrap gap-x-1 border-b border-line">

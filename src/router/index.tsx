@@ -84,8 +84,8 @@ export const router = createBrowserRouter(
         { path: 'delivery-home', element: <DeliveryHomePage /> },
         { path: 'project-plans', element: <ProjectPlansPage /> },
         { path: 'project-plans/:id', element: <ProjectPlanDetailPage /> },
-        // Client account pages: pricing and contacts, so admin here and admin + financials in RLS (088).
-        { path: 'account-management', element: <RoleOnly allow={['admin']}><AccountManagementPage /></RoleOnly> },
+        // Client account pages: pricing and contacts, so open only to its own access list (089).
+        { path: 'account-management', element: <AccountManagementPage /> },
         { path: 'forecasting', element: <RoleOnly allow={['admin']}><ForecastingPage /></RoleOnly> },
         { path: 'hiring-forecast', element: <Navigate to="/home" replace /> }, // retired — India Hiring Forecast remains
         { path: 'financials', element: <RoleOnly allow={['admin']}><FinancialsPage /></RoleOnly> },

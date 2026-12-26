@@ -35,6 +35,8 @@ export interface NavItem {
   financial?: boolean;
   /** Also shown to non-admins who hold this tab permission. */
   tabKey?: string;
+  /** Shown only to people on the Account Management access list, admins included. */
+  accountsList?: boolean;
   /** Extra words the ⌘K search should match. */
   keywords?: string;
 }
@@ -70,6 +72,7 @@ export const NAV_GROUPS: NavGroup[] = [
       { to: '/team-leave',    icon: CalendarCheck, label: 'Team Leave', desc: 'Approve and view team leave', roles: ['admin', 'manager'] },
       { to: '/delivery-home', icon: Gauge,         label: 'Delivery Home', roles: ['manager', 'employee'], tabKey: 'project-plans', keywords: 'projects homepage meetings calendar' },
       { to: '/project-plans', icon: ListChecks,    label: 'Project Plans', roles: ['manager', 'employee'], tabKey: 'project-plans' },
+      { to: '/account-management', icon: Building2, label: 'Account Management', roles: ['employee'], accountsList: true, keywords: 'client accounts' },
       { to: '/concierge',     icon: Headset,       label: 'Concierge Tickets', roles: ['employee'] },
     ],
   },
@@ -83,7 +86,7 @@ export const NAV_GROUPS: NavGroup[] = [
       { to: '/delivery-home', icon: Gauge,        label: 'Delivery Home',        desc: 'Flags, pods, issues, breaches and upcoming meetings across projects', roles: ['admin'], keywords: 'projects homepage meetings calendar' },
       { to: '/projects',      icon: FolderKanban, label: 'Current Projects',     desc: 'Strategic accounts, SMB, strategic placements and the India T&M roster', roles: ['admin', 'manager'], keywords: 'india roster t&m tnm bench billable placement' },
       { to: '/project-plans', icon: ListChecks,   label: 'Project Plans',        desc: 'Strategic accounts, SMB and placements — plans, issues, check-ins, client portal', roles: ['admin'] },
-      { to: '/account-management', icon: Building2, label: 'Account Management', desc: 'Status, contacts, SOWs, plan, hours, invoices and meetings per client account', roles: ['admin'], keywords: 'project hub client accounts contacts sow invoices project status' },
+      { to: '/account-management', icon: Building2, label: 'Account Management', desc: 'Status, contacts, SOWs, plan, hours, invoices and meetings per client account', accountsList: true, keywords: 'project hub client accounts contacts sow invoices project status' },
       { to: '/concierge',     icon: Headset,      label: 'Concierge',            desc: 'Accounts, tickets, weekly check-ins, AI profile + opportunities', roles: ['admin', 'manager'] },
       { to: '/dialer',        icon: PhoneCall,    label: 'Dialer',               desc: 'Outbound calling with AI call notes', roles: ['admin', 'manager'], keywords: 'phone call softphone' },
       { to: '/team',          icon: Users,        label: 'Project Team',         desc: 'Team allocations by project', roles: ['admin'] },

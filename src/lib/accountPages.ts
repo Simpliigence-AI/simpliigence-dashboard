@@ -20,3 +20,22 @@ export async function loadAccountPages(): Promise<AccountPage[]> {
   if (error) throw new Error(error.message);
   return ((data ?? []) as AccountPage[]).map((a) => ({ ...a, sections: [...a.sections].sort((x, y) => x.position - y.position) }));
 }
+
+/* ── Who can see the pages (migration 089). Owner only, enforced by the database. ── */
+
+export async function loadAccountAccess(): Promise<string[]> {
+  const { data, error } = await supabase.from('account_page_access').select('email').order('email');
+  if (error) throw new Error(error.message);
+  return (data ?? []).map((r) => r.email as string);
+}
+
+export async function addAccountAccess(email: string): Promise<void> {
+  const { error } = await supabase.from('account_page_access').insert({ email: email.toLowerCase() });
+  if (error) throw new Error(error.message);
+}
+
+export async function removeAccountAccess(email: string): Promise<void> {
+  const { data, error } = await supabase.from('account_page_access').delete().eq('email', email).select('email');
+  if (error) throw new Error(error.message);
+  if (!data?.length) throw new Error('Nothing was removed. Reload and try again.');
+}

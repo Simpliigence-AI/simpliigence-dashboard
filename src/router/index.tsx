@@ -40,6 +40,7 @@ const CheckinAdminPage = lazyWithReload(() => import('../pages/admin/CheckinAdmi
 const ProjectPlansPage = lazyWithReload(() => import('../pages/ProjectPlansPage'));
 const ProjectPlanDetailPage = lazyWithReload(() => import('../pages/project-plans/ProjectPlanDetailPage'));
 const DeliveryHomePage = lazyWithReload(() => import('../pages/DeliveryHomePage'));
+const AccountManagementPage = lazyWithReload(() => import('../pages/AccountManagementPage'));
 import { AdminOnly } from '../components/AdminOnly';
 import { EmployeeRedirect } from '../components/EmployeeRedirect';
 import { RoleOnly } from '../components/RoleOnly';
@@ -83,6 +84,8 @@ export const router = createBrowserRouter(
         { path: 'delivery-home', element: <DeliveryHomePage /> },
         { path: 'project-plans', element: <ProjectPlansPage /> },
         { path: 'project-plans/:id', element: <ProjectPlanDetailPage /> },
+        // Client account pages: pricing and contacts, so admin here and admin + financials in RLS (088).
+        { path: 'account-management', element: <RoleOnly allow={['admin']}><AccountManagementPage /></RoleOnly> },
         { path: 'forecasting', element: <RoleOnly allow={['admin']}><ForecastingPage /></RoleOnly> },
         { path: 'hiring-forecast', element: <Navigate to="/home" replace /> }, // retired — India Hiring Forecast remains
         { path: 'financials', element: <RoleOnly allow={['admin']}><FinancialsPage /></RoleOnly> },

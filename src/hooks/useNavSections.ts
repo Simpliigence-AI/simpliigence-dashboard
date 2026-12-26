@@ -49,7 +49,7 @@ export function useNavSections(): NavGroup[] {
         items: g.items.filter((item) => {
           if (item.roles && !item.roles.includes(navRole)) return false;
           if (item.tabKey && navRole !== 'admin' && !tabAllowed[item.tabKey]) return false;
-          if (item.accountsList && !accountsAllowed) return false;
+          if (item.accountsList) return accountsAllowed; // its own list is the only gate
           if (item.financial && !showFinancials) return false;
           if (item.href) return true;
           return !blockedByMatrix(item.to);

@@ -16,7 +16,7 @@ import { AiJobsTray } from '../components/ai/AiJobsTray';
 /** Paths that role='employee' is allowed to visit. Anything else redirects
  *  them to /my-time. Keeps the URL-typing escape hatch closed without having
  *  to wrap every route individually with RoleOnly. */
-const EMPLOYEE_ALLOWED_PATHS = new Set<string>(['/my-time', '/leave', '/concierge']);
+const EMPLOYEE_ALLOWED_PATHS = new Set<string>(['/my-time', '/leave', '/concierge', '/account-management']);
 
 const SIDEBAR_KEY = 'sidebar-collapsed';
 const SIDEBAR_HIDDEN_KEY = 'sidebar-hidden';

@@ -9,6 +9,7 @@
 import { MONTHS } from '../../types/forecast';
 import type { Month, ForecastAssignment } from '../../types/forecast';
 import type { ActualHourEntry } from '../../types/actualHours';
+import { isProjectTime } from '../../lib/projectTime';
 
 /** Per-(employee, project) bucket shaped like ForecastAssignment so the
  *  team-page AllocationStrip can render it without modification. */
@@ -29,7 +30,10 @@ export interface ActualEmployeeGroup {
   name: string;
   email: string | null;
   assignments: ActualAssignment[];
+  /** Everything logged, project or not. */
   totalHours: number;
+  /** Project time only — what utilization is worked out from. */
+  projectHours: number;
 }
 
 export function emptyMonthCounter(): Record<Month, number> {
@@ -154,7 +158,10 @@ export function aggregateActuals(entries: ActualHourEntry[]): ActualEmployeeGrou
       (s, a) => s + MONTHS.reduce((ss, m) => ss + a.monthlyTotals[m], 0),
       0,
     );
-    out.push({ name, email: emailByEmp.get(name) ?? null, assignments, totalHours });
+    const projectHours = assignments
+      .filter((a) => isProjectTime(a.project))
+      .reduce((s, a) => s + MONTHS.reduce((ss, m) => ss + a.monthlyTotals[m], 0), 0);
+    out.push({ name, email: emailByEmp.get(name) ?? null, assignments, totalHours, projectHours });
   }
   return out.sort((a, b) => b.totalHours - a.totalHours);
 }

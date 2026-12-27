@@ -78,7 +78,7 @@ export default function ActualPeopleView() {
           {filtered.map((g) => {
             const isSel = selected?.name === g.name;
             const yearCap = 12 * 160;
-            const utilPct = Math.min((g.totalHours / yearCap) * 100, 130);
+            const utilPct = Math.min((g.projectHours / yearCap) * 100, 130);
             return (
               <button
                 key={g.name}
@@ -159,9 +159,10 @@ export default function ActualPeopleView() {
 
               <div className="flex items-center gap-3">
                 <StatBlock label="YTD" value={Math.round(selected.totalHours)} unit="hrs" />
+                <StatBlock label="Project" value={Math.round(selected.projectHours)} unit="hrs" />
                 <StatBlock
                   label="Util"
-                  value={Math.round((selected.totalHours / (12 * 160)) * 100)}
+                  value={Math.round((selected.projectHours / (12 * 160)) * 100)}
                   unit="%"
                 />
               </div>
@@ -211,6 +212,7 @@ export default function ActualPeopleView() {
             </div>
 
             <p className="mt-5 text-[11px] text-muted/70 leading-relaxed">
+              Util counts project hours only. Internal time, leave, holidays, presales and the demo org are listed above but not counted.{' '}
               Read-only view of timesheet entries from Zoho People. To edit forecast plans, head to the Project Team page.
             </p>
           </div>

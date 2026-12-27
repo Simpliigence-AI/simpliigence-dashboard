@@ -23,6 +23,11 @@
  *    under the table as a data-quality item rather than silently splitting
  *    into a second half-empty row.
  *
+ * Both sides count project time only: internal options, leave, holidays,
+ * presales and the demo org are left out (see lib/projectTime.ts). Dividing
+ * all logged hours by the project allocation is what showed 110% for someone
+ * who had spent 75% on projects. The Month tooltip still names the hours left out.
+ *
  * Only from COMPARISON_START_DATE onward, either way — /my-time became how
  * hours are recorded in Aug 2026, and earlier months hold almost no entries,
  * so showing them would read as a shortfall when it is really missing data.
@@ -35,6 +40,7 @@ import { useTimeEntryStore } from '../../store/useTimeEntryStore';
 import { useAuthStore } from '../../store/useAuthStore';
 import type { Month, ForecastAssignment } from '../../types/forecast';
 import type { TimeEntry, TimeEntryStatus } from '../../types/timeEntry';
+import { isProjectTime } from '../../lib/projectTime';
 import { buildEmailResolver, type Resolver } from '../../lib/resolveEmployeeEmail';
 import {
   emptyMonthCounter,
@@ -124,7 +130,7 @@ function deltaColor(forecast: number, actual: number): string {
   return 'bg-rose-50 text-rose-700';
 }
 
-function tooltip(label: string, forecast: number, actual: number): string {
+function tooltip(label: string, forecast: number, actual: number, other = 0): string {
   const delta = actual - forecast;
   const pct = forecast > 0 ? Math.round((actual / forecast - 1) * 100) : null;
   const pctStr = pct === null ? 'n/a (no forecast)' : `${pct > 0 ? '+' : ''}${pct}%`;
@@ -133,6 +139,7 @@ function tooltip(label: string, forecast: number, actual: number): string {
     `  Forecast: ${forecast.toFixed(1)} hrs`,
     `  Actual:   ${actual.toFixed(1)} hrs`,
     `  Δ:        ${delta > 0 ? '+' : ''}${delta.toFixed(1)} hrs (${pctStr})`,
+    ...(other > 0 ? [`  Not counted: ${other.toFixed(1)} hrs internal, leave or other non-project time`] : []),
   ].join('\n');
 }
 
@@ -145,7 +152,11 @@ export default function ForecastVsActualView({ search = '' }: ForecastVsActualPr
   // file. App.tsx hydrates this store on init alongside everything else, and
   // the realtime subscription refreshes it, so /actual-hours already has it.
   const entries = useTimeEntryStore((s) => s.entries);
-  const assignments = useForecastStore((s) => s.assignments);
+  const allAssignments = useForecastStore((s) => s.assignments);
+  const assignments = useMemo(
+    () => allAssignments.filter((a) => isProjectTime(a.project)),
+    [allAssignments],
+  );
   const directory = useAuthStore((s) => s.directory);
   const [sub, setSub] = useState<ForecastSubTab>(() => loadForecastSub());
   useEffect(() => {
@@ -165,8 +176,8 @@ export default function ForecastVsActualView({ search = '' }: ForecastVsActualPr
     [entries],
   );
 
-  /** The only actuals this tab counts. */
-  const actualRows = useMemo(
+  /** Submitted and approved hours, project or not. */
+  const countedRows = useMemo(
     () => windowEntries
       .filter((e) => COUNTED_STATUSES.has(e.status) && e.hours > 0 && !!e.employeeEmail)
       .map((e): ActualRow => ({
@@ -179,6 +190,21 @@ export default function ForecastVsActualView({ search = '' }: ForecastVsActualPr
       })),
     [windowEntries],
   );
+
+  /** The only actuals this tab compares: project time. */
+  const actualRows = useMemo(() => countedRows.filter((r) => isProjectTime(r.project)), [countedRows]);
+
+  /** Non-project hours per person per month, for the Month tooltip only. */
+  const otherByKey = useMemo(() => {
+    const map = new Map<string, Record<Month, number>>();
+    for (const r of countedRows) {
+      if (isProjectTime(r.project)) continue;
+      let bucket = map.get(r.key);
+      if (!bucket) { bucket = emptyMonthCounter(); map.set(r.key, bucket); }
+      bucket[monthOf(r.workDate)] += r.hours;
+    }
+    return map;
+  }, [countedRows]);
 
   const actualsByKey = useMemo(() => {
     const map = new Map<string, ActualRow[]>();
@@ -268,17 +294,17 @@ export default function ForecastVsActualView({ search = '' }: ForecastVsActualPr
       </div>
 
       <p className="mb-3 text-[10px] text-muted/70">
-        Actuals are the hours people entered on My Time, totalled per person per month.
+        Actuals are the project hours people entered on My Time. Internal time, leave, holidays, presales and the demo org are not counted.
         {' '}{COMPARISON_WINDOW_LABEL} only — My Time became the record of hours in {COMPARISON_START_LABEL}.
       </p>
 
-      {actualRows.length === 0 && (
+      {countedRows.length === 0 && (
         <NoActuals entries={entries} windowEntries={windowEntries} />
       )}
 
       <Legend />
 
-      {sub === 'month' && <FCMonthView {...subViewProps} />}
+      {sub === 'month' && <FCMonthView {...subViewProps} otherByKey={otherByKey} />}
       {sub === 'week' && <FCWeekView {...subViewProps} />}
       {sub === 'project' && <FCProjectView {...subViewProps} />}
 
@@ -385,7 +411,9 @@ interface SubViewProps {
 }
 
 /* ─── Month sub-view ───────────────────────────────────────────── */
-function FCMonthView({ people, assignments, keyOfName, actualsByKey }: SubViewProps) {
+function FCMonthView({ people, assignments, keyOfName, actualsByKey, otherByKey }: SubViewProps & {
+  otherByKey: Map<string, Record<Month, number>>;
+}) {
   const forecastByKey = useMemo(() => {
     const map = new Map<string, Record<Month, number>>();
     for (const a of assignments) {
@@ -434,7 +462,7 @@ function FCMonthView({ people, assignments, keyOfName, actualsByKey }: SubViewPr
                   const f = fcastMonthly[m];
                   const a = actMonthly[m];
                   return (
-                    <FCTriplet key={m} forecast={f} actual={a} delta={a - f} title={tooltip(`${p.name} — ${m}`, f, a)} showUtil />
+                    <FCTriplet key={m} forecast={f} actual={a} delta={a - f} title={tooltip(`${p.name} — ${m}`, f, a, otherByKey.get(p.key)?.[m])} showUtil />
                   );
                 })}
               </tr>

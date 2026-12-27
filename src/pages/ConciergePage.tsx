@@ -38,6 +38,7 @@ import { ConciergeNav } from './concierge/ConciergeNav';
 import { AccountsTable } from './concierge/AccountsTable';
 import { AccountConsent } from './concierge/AccountConsent';
 import { AccountProdLogin } from './concierge/AccountProdLogin';
+import { DriftSyncButton } from './concierge/DriftSync';
 import { useAuthStore } from '../store/useAuthStore';
 import type {
   ConciergeAccount,
@@ -599,6 +600,12 @@ function AccountDrawer({
                 />
               </div>
             </div>
+            {!!account.prodRepoUrl?.trim() && !!account.sandboxRepoUrl?.trim() && (
+              <div className="flex flex-wrap items-center gap-2">
+                <DriftSyncButton key={`drift-${account.id}`} accountName={account.name} />
+                <span className="text-xs text-muted">See what differs and pick what to bring to the sandbox.</span>
+              </div>
+            )}
             <AccountConsent key={account.id} accountId={account.id} accountName={account.name} />
             <AccountProdLogin key={`prod-${account.id}`} accountName={account.name} hasProdRepo={!!account.prodRepoUrl?.trim()} />
           </section>

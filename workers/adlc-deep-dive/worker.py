@@ -48,6 +48,8 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
+import drift as drift_sync
+
 ADLC_HOME = Path(os.environ.get("ADLC_HOME", "/data/adlc"))
 CODE_DIR = Path(os.environ.get("CODE_DIR", "/data/code"))
 WORKER_USER = "cockpit-worker"
@@ -563,8 +565,9 @@ def account_repos_check(db: Db, dive: dict, base: Path) -> Path:
         raise RuntimeError("no code to analyse: the account has no production or sandbox repo")
     if prod is not None and sandbox is not None:
         a, b = files_of(base / "prod"), files_of(base / "sandbox")
-        drift = sorted(p for p in set(a) | set(b) if a.get(p) != b.get(p))
-        fields.update(code_same=not drift, code_diff_files=len(drift), drift_files=drift[:500])
+        # Salesforce metadata only: backup reports and workflows differ in every pair of repos.
+        drift = sorted(p for p in set(a) | set(b) if a.get(p) != b.get(p) and "force-app/" in f"/{p}")
+        fields.update(code_same=not drift, code_diff_files=len(drift), drift_files=drift)
         summary = ("Production and sandbox have the same code."
                    if not drift else
                    f"Sandbox has drifted from production in {len(drift)} file{'s' if len(drift) != 1 else ''}. "
@@ -1276,7 +1279,8 @@ def prod_token() -> str:
     return token
 
 
-def ensure_repo_files(owner: str, repo: str, base: str, files: dict[str, Path], token: str) -> None:
+def ensure_repo_files(owner: str, repo: str, base: str, files: dict[str, Path], token: str,
+                      why: str = "production steps for support tickets") -> None:
     """The worker's copies of these files on the repo's default branch (added, or updated when changed)."""
     for path, src in files.items():
         want = src.read_text()
@@ -1290,11 +1294,11 @@ def ensure_repo_files(owner: str, repo: str, base: str, files: dict[str, Path], 
         if cur and base64.b64decode(cur.get("content") or "").decode(errors="replace") == want:
             continue
         try:
-            github("PUT", api, {"message": f"ADLC: {path} (production steps for support tickets)",
+            github("PUT", api, {"message": f"ADLC: {path} ({why})",
                                 "content": base64.b64encode(want.encode()).decode(), "branch": base,
                                 **({"sha": cur["sha"]} if cur else {})}, token=token)
         except RuntimeError as e:
-            raise RuntimeError(f"could not add {path} to {owner}/{repo} ({e}). The production repo token needs "
+            raise RuntimeError(f"could not add {path} to {owner}/{repo} ({e}). The repo's token needs "
                                "Contents and Workflows: read and write.")
 
 
@@ -1303,8 +1307,15 @@ def run_action(db: Db, dive: dict, owner: str, repo: str, base: str, workflow: s
     """Start a workflow on the repo's default branch and follow it to the end. Returns the run, the
     ADLC-PROD lines of its log, and whether it succeeded."""
     tag = f"{dive['id'][:8]}-{int(time.time())}"
-    github("POST", f"/repos/{owner}/{repo}/actions/workflows/{workflow}/dispatches",
-           {"ref": base, "inputs": {**inputs, "dive": tag}}, token=token)
+    for pause in (0, 10, 20, 30, 60):
+        time.sleep(pause)  # a workflow file that was just added answers 404 for a little while
+        try:
+            github("POST", f"/repos/{owner}/{repo}/actions/workflows/{workflow}/dispatches",
+                   {"ref": base, "inputs": {**inputs, "dive": tag}}, token=token)
+            break
+        except RuntimeError as e:
+            if ": 404 " not in str(e) or pause == 60:
+                raise
     run, started = None, time.monotonic()
     while time.monotonic() - started < wait:
         time.sleep(15)
@@ -1326,7 +1337,7 @@ def run_action(db: Db, dive: dict, owner: str, repo: str, base: str, workflow: s
     text = github_log(f"/repos/{owner}/{repo}/actions/jobs/{jobs[0]['id']}/logs", token=token) if jobs else ""
     lines = [l.split("ADLC-PROD ", 1)[1].strip() for l in text.splitlines()
              if "ADLC-PROD " in l and "echo" not in l and "console.log" not in l and "lines.push" not in l
-             and "sed " not in l]
+             and "sed " not in l and "stdout.write" not in l]
     if not lines and run.get("conclusion") != "success":
         lines = [f"problem {l.strip()}" for l in text.splitlines()[-20:]]
     return run, lines, run.get("conclusion") == "success"
@@ -2627,6 +2638,10 @@ def main() -> None:
     except Exception as e:
         log(f"recovering interrupted steps failed: {e}")
     try:
+        drift_sync.recover(sys.modules[__name__], db)
+    except Exception as e:
+        log(f"recovering drift jobs failed: {e}")
+    try:
         backfill_reports(db)
     except Exception as e:
         log(f"readiness report backfill failed: {e}")
@@ -2648,6 +2663,11 @@ def main() -> None:
         try:
             dive = db.claim()
             if dive is None:
+                try:  # nothing waits on a ticket: the next drift comparison or sync
+                    if drift_sync.next_job(sys.modules[__name__], db):
+                        continue
+                except Exception as e:
+                    log(f"drift job failed: {e}")
                 time.sleep(POLL)
                 continue
             handle(db, dive)

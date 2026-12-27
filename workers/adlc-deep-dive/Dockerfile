@@ -9,7 +9,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends git ca-certific
     && rm -rf /var/lib/apt/lists/* && pip install --no-cache-dir uv \
     && npm install -g @anthropic-ai/claude-code @salesforce/cli && npm cache clean --force
 WORKDIR /app
-COPY worker.py entrypoint.sh ./
+COPY worker.py drift.py entrypoint.sh ./
 COPY github ./github
 RUN chmod +x entrypoint.sh
 ENV PYTHONUNBUFFERED=1 ADLC_HOME=/data/adlc CODE_DIR=/data/code

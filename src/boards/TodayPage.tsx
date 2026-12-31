@@ -30,6 +30,8 @@ function Bars({ rows, dark }: { rows: [string, number, string][]; dark?: boolean
   ))}</div>;
 }
 
+const goLiveIn = (d: number) => (d === 0 ? 'Goes live today' : `Goes live in ${d} ${d === 1 ? 'day' : 'days'}`);
+
 export default function TodayPage() {
   const user = useAuthStore((s) => s.currentUser);
   const me = user?.email?.toLowerCase() ?? '';
@@ -66,7 +68,7 @@ export default function TodayPage() {
   const needs: { item: CarryItem; why: string; bad: boolean }[] = [
     ...(can.tickets ? open.filter((t) => (t.assigneeEmail ?? '').toLowerCase() === me && high(t.priority)).slice(0, 2).map((t) => ({ item: { kind: 'ticket' as const, id: t.id, label: `#${t.ticketNumber} ${t.subject}`, sub: t.account }, why: 'High priority, assigned to you', bad: true })) : []),
     ...(can.tickets ? open.filter((t) => !t.assigneeEmail && high(t.priority)).slice(0, 2).map((t) => ({ item: { kind: 'ticket' as const, id: t.id, label: `#${t.ticketNumber} ${t.subject}`, sub: t.account }, why: 'High priority, unassigned', bad: true })) : []),
-    ...(can.projects ? current.filter((p) => { const d = daysSince(p.goLiveDate); return d != null && d <= 0 && d > -15 && stageOf(p) !== 'Live'; }).slice(0, 2).map((p) => ({ item: { kind: 'project' as const, id: p.id, label: p.name }, why: `Goes live in ${-(daysSince(p.goLiveDate) ?? 0)} days`, bad: false })) : []),
+    ...(can.projects ? current.filter((p) => { const d = daysSince(p.goLiveDate); return d != null && d <= 0 && d > -15 && stageOf(p) !== 'Live'; }).slice(0, 2).map((p) => ({ item: { kind: 'project' as const, id: p.id, label: p.name }, why: goLiveIn(-(daysSince(p.goLiveDate) ?? 0)), bad: false })) : []),
     ...(can.roles ? roles.filter((x) => x.h.health === 'overdue').slice(0, 2).map((x) => ({ item: { kind: 'role' as const, id: x.r.id, label: x.r.title, sub: x.account }, why: `${x.account}: ${x.h.label.toLowerCase()}`, bad: true })) : []),
   ];
   const mon = new Date(); mon.setDate(mon.getDate() - ((mon.getDay() || 7) - 1));

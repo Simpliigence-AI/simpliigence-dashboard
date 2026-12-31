@@ -4,11 +4,11 @@ import { useNavigate } from 'react-router-dom';
 import { useStaffingStore } from '../store/useStaffingStore';
 import { useCarryStore, type CarryItem } from '../store/useCarryStore';
 import { ACTIVE_CANDIDATE_STAGES, ARCHIVED_STATUSES, type PipelineStage } from '../types/staffing';
+import { ROLE_STAGES as STAGES, profileStage, roleStage } from '../lib/roleStage';
 import { computeReqHealth, daysSince, type ReqHealth } from '../lib/reqHealth';
 import { BoardHead, Chip, Line, Pill, Stop, Strip, WorkCard, type PillTone } from './parts';
 import { Drop } from './dnd';
 
-const STAGES: PipelineStage[] = ['Sourcing', 'Profiles Shared', 'Interview', 'Shortlisted', 'Client Round', 'Closed/Selected', 'Onboarding'];
 const TONE: Record<ReqHealth, PillTone> = { overdue: 'bad', push: 'warn', fast: 'good', ok: 'info' };
 const ORDER: ReqHealth[] = ['overdue', 'push', 'fast', 'ok'];
 
@@ -28,8 +28,9 @@ export default function IndiaBoard() {
     for (const s of statuses) if (s.status_date > (lastStatus.get(s.requisition_id) ?? '')) lastStatus.set(s.requisition_id, s.status_date);
     return requisitions.filter((r) => !ARCHIVED_STATUSES.includes(r.status_field)).map((r) => {
       const stages = byReq.get(r.id) ?? [];
+      const reached = profileStage(stages, r.new_positions || 1);
       return {
-        r, account: nameOf.get(r.account_id) ?? 'Unknown', profiles: stages.filter((s) => (ACTIVE_CANDIDATE_STAGES as string[]).includes(s)).length,
+        r, reached, at: roleStage(r.stage, reached), account: nameOf.get(r.account_id) ?? 'Unknown', profiles: stages.filter((s) => (ACTIVE_CANDIDATE_STAGES as string[]).includes(s)).length,
         health: computeReqHealth({ statusField: r.status_field || 'Open', closeByDate: r.close_by_date || '', ageing: Math.max(0, daysSince(r.start_date) ?? 0), candidateStages: stages, lastStatusDate: lastStatus.get(r.id) ?? '' }),
       };
     }).sort((a, b) => ORDER.indexOf(a.health.health) - ORDER.indexOf(b.health.health) || a.account.localeCompare(b.account));
@@ -51,7 +52,9 @@ export default function IndiaBoard() {
 
   const move = (item: CarryItem, stage: PipelineStage) => {
     const r = requisitions.find((x) => x.id === item.id);
-    if (!r || r.stage === stage) return;
+    const role = roles.find((x) => x.r.id === item.id);
+    if (!r || !role || role.at === stage) return;
+    if (STAGES.indexOf(stage) < STAGES.indexOf(role.reached)) { fail(`${r.title} has a profile at ${role.reached}. Move the profile back first.`); return; }
     const prev = r.stage;
     updateRequisition(r.id, { stage });
     say(`${r.title} moved to ${stage}`, () => updateRequisition(r.id, { stage: prev }));
@@ -80,7 +83,7 @@ export default function IndiaBoard() {
       </Strip>
       <Line min={196}>
         {STAGES.map((stage, i) => {
-          const cards = shown.filter((x) => (x.r.stage || 'Sourcing') === stage);
+          const cards = shown.filter((x) => x.at === stage);
           return (
             <Stop key={stage} id={`rstage:${stage}`} name={stage} count={cards.length} last={i === STAGES.length - 1} accepts={['role']} onDrop={(it) => move(it, stage)}>
               {cards.map(({ r, account: acct, profiles, health }) => (

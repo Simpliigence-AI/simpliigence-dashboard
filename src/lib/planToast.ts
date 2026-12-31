@@ -4,7 +4,7 @@
 export function toast(msg: string, tone: 'error' | 'ok' = 'error') {
   const el = document.createElement('div');
   el.textContent = msg;
-  el.className = `fixed bottom-4 right-4 z-50 max-w-sm rounded-lg text-white text-sm px-4 py-3 shadow-lg ${tone === 'ok' ? 'bg-green' : 'bg-rose'}`;
+  el.className = `fixed bottom-[calc(var(--dock-h,0px)+1rem)] right-4 z-50 max-w-sm rounded-lg text-white text-sm px-4 py-3 shadow-lg ${tone === 'ok' ? 'bg-green' : 'bg-rose'}`;
   document.body.appendChild(el);
   setTimeout(() => el.remove(), tone === 'ok' ? 2500 : 5000);
 }

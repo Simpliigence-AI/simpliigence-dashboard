@@ -11,7 +11,7 @@ import {
   ClipboardList, Globe, TrendingUp, Clock, Timer, CheckSquare, CalendarCheck,
   Contact, BarChart3, PieChart, Building2, Handshake, Radar,
   ClipboardCheck, Home, FileEdit, UserCog, Activity, History, ShieldCheck,
-  PhoneCall, ListChecks, Briefcase, AppWindow, Gauge, Calculator,
+  PhoneCall, ListChecks, Briefcase, AppWindow, Gauge, Calculator, Sun, Boxes, Rocket,
   type LucideIcon,
 } from 'lucide-react';
 
@@ -37,6 +37,8 @@ export interface NavItem {
   tabKey?: string;
   /** Shown only to people on the Account Management access list, admins included. */
   accountsList?: boolean;
+  /** Only exists in the new look (lib/newLook). */
+  newLook?: boolean;
   /** Extra words the ⌘K search should match. */
   keywords?: string;
 }
@@ -57,6 +59,7 @@ export const NAV_GROUPS: NavGroup[] = [
     key: 'home', label: 'Home', tagline: 'Start here', accent: 'blue', icon: Home,
     roles: ['admin', 'manager'],
     items: [
+      { to: '/today',    icon: Sun,             label: 'Today', newLook: true, keywords: 'my board' },
       { to: '/home',     icon: Home,            label: 'Home' },
       { to: '/',         icon: LayoutDashboard, label: 'Dashboard', desc: 'Company-wide KPIs and quick links' },
       { to: '/checkins', icon: ClipboardCheck,  label: 'Check-ins', desc: 'Monthly scorecards and KPI check-ins' },
@@ -66,6 +69,7 @@ export const NAV_GROUPS: NavGroup[] = [
     key: 'mywork', label: 'My Work', tagline: 'Your time, leave and approvals', accent: 'sky', icon: Timer,
     roles: ['admin', 'manager', 'employee'],
     items: [
+      { to: '/today',         icon: Sun,           label: 'Today', roles: ['employee'], newLook: true },
       { to: '/my-time',       icon: Timer,         label: 'My Time',    desc: 'Log and edit your own time entries', keywords: 'timesheet' },
       { to: '/leave',         icon: CalendarCheck, label: 'Leave',      desc: 'Request and track your leave', keywords: 'pto vacation' },
       { to: '/my-team-time',  icon: CheckSquare,   label: 'Team Time',  desc: 'Approve time for your reports', roles: ['admin', 'manager'], keywords: 'approve timesheet' },
@@ -89,6 +93,8 @@ export const NAV_GROUPS: NavGroup[] = [
       { to: '/account-management', icon: Building2, label: 'Account Management', desc: 'Status, contacts, SOWs, plan, hours, invoices and meetings per client account', accountsList: true, keywords: 'project hub client accounts contacts sow invoices project status' },
       { to: '/concierge',     icon: Headset,      label: 'Concierge',            desc: 'Accounts, tickets, weekly check-ins, AI profile + opportunities', roles: ['admin', 'manager'] },
       { to: '/dialer',        icon: PhoneCall,    label: 'Dialer',               desc: 'Outbound calling with AI call notes', roles: ['admin', 'manager'], keywords: 'phone call softphone' },
+      { to: '/pod-floor',     icon: Boxes,        label: 'Pod Floor', roles: ['admin'], newLook: true, keywords: 'pods people allocation bench' },
+      { to: '/runway',        icon: Rocket,       label: 'Runway', roles: ['admin'], newLook: true, keywords: 'go-live timeline dates calendar' },
       { to: '/team',          icon: Users,        label: 'Project Team',         desc: 'Team allocations by project', roles: ['admin'] },
       { to: '/actual-hours',  icon: Clock,        label: 'Actual Hours',         desc: 'Recorded billable hours by person + project', roles: ['admin'] },
       { to: '/forecasting',   icon: TrendingUp,   label: 'Utilization Forecast', desc: 'Bench + billable forecast across the roster', roles: ['admin'] },

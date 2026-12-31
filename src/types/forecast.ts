@@ -103,6 +103,8 @@ export interface ZohoPipelineProject {
   governanceProjectId?: string | null;
   /** Governance's own name for this project, kept for display in the sync dialog. */
   governanceProjectName?: string | null;
+  /** Stage set by hand on the Current Projects board; null = read from the plan (lib/projectStage). */
+  deliveryStage?: 'Plan' | 'Design' | 'Build' | 'UAT' | 'Live' | null;
   /** ISO timestamp of the last successful plan pull. */
   governanceSyncedAt?: string | null;
 }

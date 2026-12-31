@@ -19,7 +19,7 @@ export function FeedbackButton() {
   return (
     <>
       <button type="button" onClick={() => setOpen(true)}
-        className="fixed bottom-4 z-40 hidden md:inline-flex items-center gap-1.5 rounded-full border border-line bg-surface px-3 py-1.5 text-xs font-semibold text-muted shadow hover:text-primary hover:border-primary"
+        className="fixed bottom-[calc(var(--dock-h,0px)+1rem)] z-20 hidden md:inline-flex items-center gap-1.5 rounded-full border border-line bg-surface px-3 py-1.5 text-xs font-semibold text-muted shadow hover:text-primary hover:border-primary"
         style={{ left: 'calc(var(--sidebar-w, 240px) + 16px)' }}
         title="Report a problem or suggest an improvement for this page">
         <MessageSquarePlus size={13} /> Feedback

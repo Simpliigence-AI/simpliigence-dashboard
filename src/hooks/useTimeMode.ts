@@ -1,5 +1,6 @@
 import { useEffect } from 'react';
 import { useThemeStore } from '../store/useThemeStore';
+import { useNewLook } from '../lib/newLook';
 
 /**
  * Theme mode used across the app.
@@ -20,8 +21,15 @@ import { useThemeStore } from '../store/useThemeStore';
  */
 export type { Mode as TimeMode } from '../store/useThemeStore';
 
-export function useTimeMode(): 'light' | 'dark' {
+/** The mode on screen. The new look stays light unless the person chose dark; it doesn't follow the clock. */
+export function useScreenMode(): 'light' | 'dark' {
   const mode = useThemeStore((s) => s.mode);
+  const auto = useThemeStore((s) => s.preference === 'auto');
+  return useNewLook() && auto ? 'light' : mode;
+}
+
+export function useTimeMode(): 'light' | 'dark' {
+  const mode = useScreenMode();
   const tick = useThemeStore((s) => s.tick);
 
   useEffect(() => {

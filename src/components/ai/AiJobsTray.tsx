@@ -35,7 +35,7 @@ export function AiJobsTray() {
 
   if (!jobs.length) return null;
   return (
-    <div className="fixed bottom-16 right-4 z-50 w-80 space-y-2" role="status" aria-live="polite">
+    <div className="fixed bottom-[calc(var(--dock-h,0px)+4rem)] right-4 z-50 w-80 space-y-2" role="status" aria-live="polite">
       {jobs.map((j) => (
         <div key={j.id} className="flex items-start gap-2 rounded-lg border border-line bg-surface p-3 text-xs shadow-lg">
           {j.status === 'running' ? <Loader2 size={14} className="mt-0.5 animate-spin text-primary" />

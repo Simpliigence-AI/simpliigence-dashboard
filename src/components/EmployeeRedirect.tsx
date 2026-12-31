@@ -9,6 +9,7 @@ import { useState } from 'react';
 import { Navigate } from 'react-router-dom';
 import { useAuthStore } from '../store/useAuthStore';
 import { getStartPage, takeStartPageTurn } from '../lib/startPage';
+import { useNewLook } from '../lib/newLook';
 
 export function EmployeeRedirect({ children }: { children: React.ReactNode }) {
   const role = useAuthStore((s) => s.currentUser?.role);
@@ -24,9 +25,10 @@ export function EmployeeRedirect({ children }: { children: React.ReactNode }) {
 /** First visit to "/" in a browser session goes to the person's chosen start page (lib/startPage). */
 function StartPage({ children }: { children: React.ReactNode }) {
   const userId = useAuthStore((s) => s.currentUser?.id);
+  const newLook = useNewLook();
   // Decided once on mount: a later re-render must not redirect the Dashboard away.
   const [target] = useState(() => {
-    const to = getStartPage(userId);
+    const to = getStartPage(userId) ?? (newLook ? '/today' : null);
     return to && to !== '/' && takeStartPageTurn() ? to : null;
   });
   if (target) return <Navigate to={target} replace />;

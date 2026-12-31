@@ -18,6 +18,7 @@ import { useAccountsAccess } from './useAccountsAccess';
 import { normalizePageKey } from '../lib/pageCatalog';
 import { NAV_GROUPS, type NavGroup, type NavRole } from '../lib/navConfig';
 import { PARTNER_NAV } from '../lib/partner';
+import { useNewLook } from '../lib/newLook';
 
 export function useNavSections(): NavGroup[] {
   const role = useAuthStore((s) => s.currentUser?.role);
@@ -29,6 +30,7 @@ export function useNavSections(): NavGroup[] {
   const plansPerm = useTabPermission('project-plans');
 
   const accountsAllowed = useAccountsAccess().allowed;
+  const newLook = useNewLook();
 
   const navRole: NavRole = isAdmin ? 'admin' : role === 'employee' ? 'employee' : 'manager';
   const tabAllowed: Record<string, boolean> = { 'project-plans': plansPerm.canView };
@@ -47,6 +49,7 @@ export function useNavSections(): NavGroup[] {
       .map((g) => ({
         ...g,
         items: g.items.filter((item) => {
+          if (item.newLook && !newLook) return false;
           if (item.roles && !item.roles.includes(navRole)) return false;
           if (item.tabKey && navRole !== 'admin' && !tabAllowed[item.tabKey]) return false;
           if (item.accountsList) return accountsAllowed; // its own list is the only gate
@@ -58,5 +61,5 @@ export function useNavSections(): NavGroup[] {
       .filter((g) => g.items.length > 0);
     // tabAllowed is derived from plansPerm.canView
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [role, navRole, plansPerm.canView, accountsAllowed, showFinancials, isOwner, currentEmail, accessEntries]);
+  }, [role, navRole, plansPerm.canView, accountsAllowed, showFinancials, isOwner, currentEmail, accessEntries, newLook]);
 }

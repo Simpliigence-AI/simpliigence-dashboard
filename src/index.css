@@ -117,6 +117,34 @@
   color-scheme: light;
 }
 
+/* New look (lib/newLook): Simpliigence's own navy, blue and amber on the same tokens, so every page
+ * picks it up. --dock-h lifts floating buttons and toasts above the carry tray. */
+:root[data-look='new'][data-mode='light'] {
+  --color-paper: #f7f9fb;
+  --color-surface-2: #eaeff6;
+  --color-line: #dfe6ef;
+  --color-ink: #0e2340;
+  --color-muted: #55627a;
+  --color-brand: #1661cb;
+  --color-brand-dark: #1f4a90;
+  --color-brand-soft: #e3ecf9;
+  --color-navy: #0e2340;
+  --color-navy-2: #1f4a90;
+  --color-primary: #1661cb;
+  --color-primary-dark: #1f4a90;
+}
+:root[data-look='new'][data-mode='dark'] {
+  --color-paper: #0b1a30;
+  --color-surface: #14284a;
+  --color-surface-2: #0f2140;
+  --color-line: #2b4570;
+  --color-ink: #f4f7fb;
+  --color-muted: #a9bad3;
+  --color-navy: #0e2340;
+  --color-brand-soft: #1d3a66;
+}
+:root[data-dock='on'] { --dock-h: 76px; }
+
 body {
   margin: 0;
   font-family: 'Inter', system-ui, -apple-system, sans-serif;

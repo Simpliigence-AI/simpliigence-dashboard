@@ -44,7 +44,7 @@ export function QuickAddSpeedDial({ accounts, onAddAccount, onAddRequisition }: 
 
   return (
     <>
-      <div ref={menuRef} className="fixed bottom-6 right-6 z-40 flex flex-col items-end gap-2">
+      <div ref={menuRef} className="fixed bottom-[calc(var(--dock-h,0px)+1.5rem)] right-6 z-40 flex flex-col items-end gap-2">
         {open && (
           <>
             <button

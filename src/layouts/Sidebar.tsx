@@ -20,7 +20,7 @@ import { createPortal } from 'react-dom';
 import { NavLink, useLocation } from 'react-router-dom';
 import {
   Settings, Zap, PanelLeftClose, PanelLeftOpen, ChevronDown, LogOut, ExternalLink,
-  Sun, Moon, SunMoon, Eye, EyeOff, Search, ChevronsLeft,
+  Sun, Moon, SunMoon, Eye, EyeOff, Search, ChevronsLeft, LayoutGrid,
 } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import { signOut } from '../lib/auth';
@@ -32,6 +32,7 @@ import { useIsPartner } from '../lib/partner';
 import { PartnerBrand } from '../components/PartnerBrand';
 import { NAV_ACCENT, navMatches, type NavGroup, type NavItem } from '../lib/navConfig';
 import { CommandPalette } from '../components/CommandPalette';
+import { setNewLook } from '../lib/newLook';
 import type { SidebarWidth } from '../hooks/useSidebarWidth';
 
 interface SidebarProps {
@@ -197,6 +198,14 @@ export function Sidebar({ collapsed, onToggle, mobileOpen = false, onMobileClose
           {revealed && canReveal ? <Eye size={17} className="flex-shrink-0" /> : <EyeOff size={17} className="flex-shrink-0" />}
           {!eff && <span className="flex-1 text-left">{revealed && canReveal ? 'Financials shown' : 'Financials hidden'}</span>}
         </button>}
+
+        {!isPartner && (
+          <button type="button" onClick={() => setNewLook(true)} title="Pinned screens on top, drag-and-drop boards. You can switch back any time."
+            className={`w-full flex items-center ${eff ? 'justify-center px-2' : 'gap-3 px-3'} py-2 rounded-lg text-sm font-medium text-sidebar-text hover:text-white hover:bg-sidebar-hover transition-colors`}>
+            <LayoutGrid size={17} className="flex-shrink-0" />
+            {!eff && <span className="flex-1 text-left">Try the new look</span>}
+          </button>
+        )}
 
         {/* User */}
         {email && (

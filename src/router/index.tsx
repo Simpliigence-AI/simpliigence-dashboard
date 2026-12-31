@@ -41,6 +41,9 @@ const ProjectPlansPage = lazyWithReload(() => import('../pages/ProjectPlansPage'
 const ProjectPlanDetailPage = lazyWithReload(() => import('../pages/project-plans/ProjectPlanDetailPage'));
 const DeliveryHomePage = lazyWithReload(() => import('../pages/DeliveryHomePage'));
 const AccountManagementPage = lazyWithReload(() => import('../pages/AccountManagementPage'));
+const TodayPage = lazyWithReload(() => import('../boards/TodayPage'));
+const PodFloorPage = lazyWithReload(() => import('../boards/PodFloorPage'));
+const RunwayPage = lazyWithReload(() => import('../boards/RunwayPage'));
 import { AdminOnly } from '../components/AdminOnly';
 import { EmployeeRedirect } from '../components/EmployeeRedirect';
 import { RoleOnly } from '../components/RoleOnly';
@@ -56,6 +59,11 @@ export const router = createBrowserRouter(
       children: [
         // Home — employees redirect to /my-time, everyone else sees the dashboard
         { index: true, element: <EmployeeRedirect><DashboardPage /></EmployeeRedirect> },
+
+        // New look only (AppLayout sends the classic look to Home).
+        { path: 'today', element: <TodayPage /> },
+        { path: 'pod-floor', element: <RoleOnly allow={['admin']}><PodFloorPage /></RoleOnly> },
+        { path: 'runway', element: <RoleOnly allow={['admin']}><RunwayPage /></RoleOnly> },
 
         // Check-ins — monthly scorecards across every corporate function.
         // Page-level: anyone with the tab can read and work their card; the

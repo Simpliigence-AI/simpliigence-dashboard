@@ -181,9 +181,12 @@ function pipelineRowToProject(row: any): ZohoPipelineProject {
     governanceProjectId: row.governance_project_id || null,
     governanceProjectName: row.governance_project_name || null,
     governanceSyncedAt: row.governance_synced_at || null,
+    deliveryStage: row.delivery_stage ?? null,
   };
 }
 
+// delivery_stage is left out on purpose: only setProjectStage writes it, so a stale copy of a
+// project saved from elsewhere can't undo a stage someone set.
 function projectToRow(p: ZohoPipelineProject) {
   return {
     id: p.id,
@@ -1724,6 +1727,14 @@ export const db = {
     const { error } = await supabase.from('pipeline_projects').upsert(projectToRow(p), { onConflict: 'id' });
     if (error) console.warn('[supabase] upsert pipeline project failed:', error);
     return error?.message ?? null;
+  },
+
+  /** Stage from the Current Projects board. Resolves with an error message, or null. */
+  async setProjectStage(id: string, stage: string | null): Promise<string | null> {
+    const { data, error } = await supabase.from('pipeline_projects')
+      .update({ delivery_stage: stage, updated_by: CLIENT_ID, updated_at: new Date().toISOString() }).eq('id', id).select('id');
+    if (error) return error.message;
+    return data?.length ? null : 'you need edit access to Current Projects';
   },
 
   async upsertPipelineProjects(projects: ZohoPipelineProject[]) {

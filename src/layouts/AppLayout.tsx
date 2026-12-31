@@ -1,4 +1,4 @@
-import { useState, useEffect, Suspense } from 'react';
+import { useState, useEffect, Suspense, type ComponentType } from 'react';
 import { isPartnerPathAllowed, PARTNER_HOME } from '../lib/partner';
 import { startPartnerFrench } from '../lib/partnerFrench';
 import { Outlet, useLocation, Navigate } from 'react-router-dom';
@@ -12,11 +12,23 @@ import { useTimeMode } from '../hooks/useTimeMode';
 import { FeedbackButton } from '../components/FeedbackButton';
 import { useSidebarWidth } from '../hooks/useSidebarWidth';
 import { AiJobsTray } from '../components/ai/AiJobsTray';
+import { lazyWithReload } from '../lib/lazyWithReload';
+import { useBoardView, useNewLook } from '../lib/newLook';
+
+const NewLookShell = lazyWithReload(() => import('./newlook/NewLookShell'));
+/** New look: screens that open as a drag-and-drop board, with the full page one click away. */
+const BOARDS: Record<string, ComponentType> = {
+  '/projects': lazyWithReload(() => import('../boards/ProjectsBoard')),
+  '/concierge': lazyWithReload(() => import('../boards/ConciergeBoard')),
+  '/india-staffing': lazyWithReload(() => import('../boards/IndiaBoard')),
+  '/my-time': lazyWithReload(() => import('../boards/TimeBoard')),
+};
+const NEW_LOOK_PATHS = new Set(['/today', '/pod-floor', '/runway']);
 
 /** Paths that role='employee' is allowed to visit. Anything else redirects
  *  them to /my-time. Keeps the URL-typing escape hatch closed without having
  *  to wrap every route individually with RoleOnly. */
-const EMPLOYEE_ALLOWED_PATHS = new Set<string>(['/my-time', '/leave', '/concierge', '/account-management']);
+const EMPLOYEE_ALLOWED_PATHS = new Set<string>(['/today', '/my-time', '/leave', '/concierge', '/account-management']);
 
 const SIDEBAR_KEY = 'sidebar-collapsed';
 const SIDEBAR_HIDDEN_KEY = 'sidebar-hidden';
@@ -110,8 +122,65 @@ export default function AppLayout() {
     try { localStorage.setItem(SIDEBAR_KEY, String(collapsed)); } catch {}
   }, [collapsed]);
 
+  const newLook = useNewLook();
+  const isAdmin = useAuthStore((s) => !!s.currentUser?.isAdmin);
+  const [boardView, setBoardView] = useBoardView(location.pathname);
+  // A link with a query (?ticket=, ?tab=, ?account=) is aimed at the full page.
+  const Board = newLook && !location.search && (location.pathname !== '/projects' || isAdmin) ? BOARDS[location.pathname] : undefined;
+
   // Close the mobile drawer whenever the route changes
   useEffect(() => { setMobileOpen(false); }, [location.pathname]);
+
+  const page = gateOnAuth ? (
+            <div className="text-sm text-muted/70 text-center py-20">Checking permissions…</div>
+          ) : !newLook && NEW_LOOK_PATHS.has(location.pathname) ? (
+            <Navigate to="/home" replace />
+          ) : isEmployeeBlocked ? (
+            <Navigate to="/my-time" replace />
+          ) : role === 'partner' && !isPartnerPathAllowed(location.pathname) ? (
+            <Navigate to={PARTNER_HOME} replace />
+          ) : (
+            <Suspense fallback={<PageSkeleton />}>
+              {Board && boardView === 'board' ? <Board /> : <Outlet />}
+            </Suspense>
+          );
+
+  const floating = (
+    <>
+        <FeedbackButton />
+        {needsCandidates && !candidatesLoaded && (
+          <div role="status" className="fixed bottom-[calc(var(--dock-h,0px)+1rem)] right-4 z-20 inline-flex items-center gap-2 rounded-full border border-line bg-surface px-3.5 py-2 text-xs font-semibold text-ink/80 shadow-lg">
+            <span className="h-3 w-3 animate-spin rounded-full border-2 border-primary border-t-transparent" /> Loading candidate profiles…
+          </div>
+        )}
+        <AiJobsTray />
+    </>
+  );
+
+  if (newLook) {
+    return (
+      <Suspense fallback={<div className="p-8"><PageSkeleton /></div>}>
+        <NewLookShell board={(!!Board && boardView === 'board') || NEW_LOOK_PATHS.has(location.pathname)}>
+          <RouteTracker />
+          <main>
+            <DemoBanner />
+            <div className="p-4 md:px-8 md:pb-8 md:pt-6">
+              {Board && (
+                <div role="group" aria-label="How to show this screen" className="mb-4 flex w-fit gap-1 rounded-xl bg-surface-2 p-1">
+                  {(['board', 'full'] as const).map((v) => (
+                    <button key={v} type="button" aria-pressed={boardView === v} onClick={() => setBoardView(v)}
+                      className={`h-9 rounded-lg px-3.5 text-[13px] font-semibold ${boardView === v ? 'bg-surface text-ink shadow-sm' : 'text-muted hover:text-ink'}`}>{v === 'board' ? 'Board' : 'Full page'}</button>
+                  ))}
+                </div>
+              )}
+              {page}
+            </div>
+            {floating}
+          </main>
+        </NewLookShell>
+      </Suspense>
+    );
+  }
 
   return (
     <div className="flex min-h-screen" style={{ '--sidebar-w': `${sidebarWidth.width}px` } as React.CSSProperties}>
@@ -163,25 +232,9 @@ export default function AppLayout() {
         )}
 
         <div className={`p-4 pt-16 md:p-6 md:pt-6 lg:p-8 bg-surface min-h-screen ${hidden ? 'md:pl-16 lg:pl-16' : ''}`}>
-          {gateOnAuth ? (
-            <div className="text-sm text-muted/70 text-center py-20">Checking permissions…</div>
-          ) : isEmployeeBlocked ? (
-            <Navigate to="/my-time" replace />
-          ) : role === 'partner' && !isPartnerPathAllowed(location.pathname) ? (
-            <Navigate to={PARTNER_HOME} replace />
-          ) : (
-            <Suspense fallback={<PageSkeleton />}>
-              <Outlet />
-            </Suspense>
-          )}
+          {page}
         </div>
-        <FeedbackButton />
-        {needsCandidates && !candidatesLoaded && (
-          <div role="status" className="fixed bottom-4 right-4 z-20 inline-flex items-center gap-2 rounded-full border border-line bg-surface px-3.5 py-2 text-xs font-semibold text-ink/80 shadow-lg">
-            <span className="h-3 w-3 animate-spin rounded-full border-2 border-primary border-t-transparent" /> Loading candidate profiles…
-          </div>
-        )}
-        <AiJobsTray />
+        {floating}
       </main>
     </div>
   );

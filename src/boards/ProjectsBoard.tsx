@@ -14,7 +14,7 @@ const norm = (s: string) => s.trim().toLowerCase();
 const CAPACITY = 160;
 
 function goLiveNote(p: ZohoPipelineProject): { tone: PillTone; text: string } {
-  if (!p.goLiveDate) return { tone: 'info', text: 'No go-live date' };
+  if (!p.goLiveDate) return { tone: 'info', text: p.endDate ? `Ends ${new Date(`${p.endDate.slice(0, 10)}T00:00:00`).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}` : 'No go-live date' };
   const d = Math.round((new Date(`${p.goLiveDate}T00:00:00`).getTime() - new Date().setHours(0, 0, 0, 0)) / 86400_000);
   if (d < 0) return { tone: 'good', text: 'Live' };
   return { tone: d <= 14 ? 'bad' : d <= 45 ? 'warn' : 'info', text: d === 0 ? 'Live today' : `Live in ${d}d` };

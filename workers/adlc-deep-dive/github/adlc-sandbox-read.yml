@@ -1,0 +1,114 @@
+name: ADLC sandbox read
+
+# ---------------------------------------------------------------------------
+# Before a drift sync replaces components in the SANDBOX org, this reads those
+# components from the org and reports the ones that changed since the last
+# backup commit, so nobody's newer work is overwritten. Read-only: it retrieves,
+# and neither deploys nor pushes anything. Same JWT login as the nightly backup.
+#
+# The ADLC deep dive worker adds this file to the sandbox repo's default branch
+# and updates it when its own copy changes.
+# ---------------------------------------------------------------------------
+
+run-name: ADLC sandbox read ${{ inputs.dive }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      dive:
+        description: Reference (set by the worker)
+        required: true
+      ref:
+        description: The sync commit (set by the worker)
+        required: true
+      paths:
+        description: Component source paths, one per line (set by the worker)
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  read:
+    name: Read the picked components from the sandbox
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Checkout the sync commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          path: .adlc-sync
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install Salesforce CLI
+        run: npm install --global @salesforce/cli
+
+      - name: Log in to the sandbox (JWT)
+        env:
+          SF_JWT_PRIVATE_KEY: ${{ secrets.SF_JWT_PRIVATE_KEY }}
+          SF_CONSUMER_KEY: ${{ secrets.SF_CONSUMER_KEY }}
+          SF_USERNAME: ${{ secrets.SF_USERNAME }}
+          SF_LOGIN_URL: ${{ secrets.SF_LOGIN_URL }}
+        run: |
+          umask 077
+          printf '%s' "$SF_JWT_PRIVATE_KEY" > "$RUNNER_TEMP/server.key"
+          sf org login jwt --client-id "$SF_CONSUMER_KEY" --jwt-key-file "$RUNNER_TEMP/server.key" \
+            --username "$SF_USERNAME" --instance-url "$SF_LOGIN_URL" --alias sandbox --set-default
+          rm -f "$RUNNER_TEMP/server.key"
+          sf data query --query "SELECT IsSandbox FROM Organization" --json > "$RUNNER_TEMP/org.json"
+          node -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); process.exit(r.result.records[0].IsSandbox === true ? 0 : 1)' "$RUNNER_TEMP/org.json" \
+            || { echo "The org these secrets log in to is not a sandbox. Nothing read."; exit 1; }
+
+      - name: Read and compare
+        env:
+          PATHS: ${{ inputs.paths }}
+        run: |
+          mv .adlc-sync "$RUNNER_TEMP/sync"
+          here="$PWD"
+          old=(); new=()
+          while IFS= read -r p; do
+            p="$(printf '%s' "$p" | tr -d '\r')"
+            [ -z "$p" ] && continue
+            case "$p" in *..*|/*) echo "refused path: $p"; exit 1 ;; esac
+            if [ -e "$p" ]; then old+=(--source-dir "$p"); else new+=(--source-dir "$p"); fi
+          done <<< "$PATHS"
+          cat > "$RUNNER_TEMP/report.js" <<'JS'
+          const [file, kind, root] = process.argv.slice(2);
+          const r = JSON.parse(require('fs').readFileSync(file, 'utf8'));
+          const res = r.result || {};
+          const files = res.files || [];
+          // A component that is no longer in the org is fine; a retrieve that did not run is not.
+          if (!files.length && (r.status || !r.result)) {
+            process.stdout.write('ADLC-PROD problem the sandbox could not be read: ' + (r.message || 'no answer') + '\n');
+            process.exit(1);
+          }
+          if (kind === 'new') {
+            for (const f of files) {
+              if (f.state === 'Failed' || f.error || !f.filePath) continue;
+              process.stdout.write('ADLC-PROD exists ' + f.filePath.replace(root + '/', '') + '\n');
+            }
+          }
+          JS
+          if [ ${#old[@]} -gt 0 ]; then
+            sf project retrieve start "${old[@]}" --target-org sandbox --wait 30 --ignore-conflicts --json > "$RUNNER_TEMP/old.json" || true
+            node "$RUNNER_TEMP/report.js" "$RUNNER_TEMP/old.json" old "$here"
+            git add -A .
+            git -c core.quotepath=off diff --cached --name-only | sed 's/^/ADLC-PROD drift /'
+          fi
+          if [ ${#new[@]} -gt 0 ]; then
+            cd "$RUNNER_TEMP/sync"
+            sf project retrieve start "${new[@]}" --target-org sandbox --wait 30 --ignore-conflicts --json > "$RUNNER_TEMP/new.json" || true
+            node "$RUNNER_TEMP/report.js" "$RUNNER_TEMP/new.json" new "$PWD"
+          fi
+          printf 'ADLC-PROD read %s\n' done

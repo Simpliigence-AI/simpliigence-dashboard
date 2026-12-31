@@ -30,6 +30,11 @@ Background worker, Docker, this folder. A disk at `/data` keeps the engine's sta
   pushed only to a branch of the sandbox repo, with a draft pull request. Never to production, and
   not while sandbox has drifted from production. The engine's independent review then reads it,
   and the reviewer decides the fix review in the cockpit.
+- Drift sync (`drift.py`): when no ticket step waits, the worker takes the next comparison or sync asked
+  for on the account page or a ticket. A comparison lists every component that differs, with a comment. A
+  sync deploys the picked production versions to the sandbox, never the other way: the sandbox is read
+  first (`adlc-sandbox-read.yml`), then validated, then deployed. Only people in `concierge_drift_syncers`
+  can start one.
 - A client's code goes to the model only when the account's written consent is recorded
   (`concierge_accounts.dd_consent_*`); a demo account (name ending "-demo") is exempt.
 - No word-by-word code search: the incident is judged as written; impact uses the names the

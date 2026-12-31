@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { SectionTools } from './TicketSection';
 import { supabase } from '../../lib/supabase';
 import { markdownToHtml, proseClass } from '../../lib/markdown';
+import { DriftSyncButton } from './DriftSync';
 import { Button } from '../../components/ui/Button';
 import { Input, Select, Textarea } from '../../components/ui/Input';
 import { useAuthStore } from '../../store/useAuthStore';
@@ -326,7 +327,8 @@ export function CodeDeepDivePanel({ ticketId, ticketNumber, accountName, attachm
       {dive && (
         <div className="mt-3 space-y-3">
           <Stepper stage={dive.stage} steps={isSupport ? SUPPORT_STEPS : STEPS} />
-          <CodeSource dive={dive} />
+          <CodeSource dive={dive} accountName={accountName} ticketId={ticketId}
+            fixFiles={(latest('pull_request')?.data as { files?: string[] } | undefined)?.files} />
 
           {running && (
             <div className="flex items-center gap-2 rounded border border-violet-200 bg-surface px-3 py-2 text-sm text-ink">
@@ -653,7 +655,7 @@ function Stepper({ stage, steps }: { stage: Stage; steps: { stage: Stage[]; labe
   );
 }
 
-function CodeSource({ dive }: { dive: Dive }) {
+function CodeSource({ dive, accountName, ticketId, fixFiles }: { dive: Dive; accountName: string; ticketId: string; fixFiles?: string[] }) {
   if (!dive.code_summary && !dive.incident_fingerprint && !dive.project_fingerprint) return null;
   return (
     <div className="rounded border border-violet-200 bg-surface px-3 py-2 text-xs">
@@ -678,6 +680,9 @@ function CodeSource({ dive }: { dive: Dive }) {
             {dive.drift_files.map((f) => <li key={f}>{f}</li>)}
           </ul>
         </details>
+      )}
+      {dive.prod_repo_url && dive.sandbox_repo_url && dive.code_same === false && (
+        <div className="mt-2"><DriftSyncButton accountName={accountName} ticketId={ticketId} fixFiles={fixFiles} /></div>
       )}
     </div>
   );
